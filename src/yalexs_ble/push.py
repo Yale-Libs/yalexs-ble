@@ -43,9 +43,11 @@ from .const import (
     StatusReply,
 )
 from .lock import (
+    KEYCODE_ACCESS_ALWAYS,
     KEYCODE_CREDENTIAL_ALL,
     Lock,
     validate_credential_type,
+    validate_keycode_access,
     validate_keycode_slot,
     validate_parameter_id,
     validate_parameter_value,
@@ -1319,15 +1321,41 @@ class PushLock:
             "get_keycode", lambda lock: lock.get_keycode(slot)
         )
 
-    async def set_keycode(self, slot: int, pin: str) -> None:
-        """Program a PIN into a keypad slot with an always-valid schedule.
+    async def set_keycode(
+        self,
+        slot: int,
+        pin: str,
+        *,
+        access_type: int = KEYCODE_ACCESS_ALWAYS,
+        start_time: int = 0,
+        end_time: int = 0,
+    ) -> None:
+        """Program a PIN into a keypad slot.
 
         Sends KeyCode_Set, KeyCode_Access, and KeyCode_Commit; the slot is not
         cleared first, and clear_keycode does that for a caller that wants it.
+
+        Schedule fields (written to ``KEYCODE_ACCESS``):
+
+        | Schedule | ``access_type`` | ``start_time`` / ``end_time`` |
+        |---|---|---|
+        | Always | ``0x80`` | ``0`` / ``0`` |
+        | Temporary | ``0x81`` | UTC epoch seconds |
+        | Recurring | ``0x01``-``0x7F`` (Sun=0..Sat=6) | Seconds of day (0-86399) |
         """
         validate_keycode_slot(slot)
         encode_keycode_pin(pin)
-        await self._run_on_lock("set_keycode", lambda lock: lock.set_keycode(slot, pin))
+        validate_keycode_access(access_type, start_time, end_time)
+        await self._run_on_lock(
+            "set_keycode",
+            lambda lock: lock.set_keycode(
+                slot,
+                pin,
+                access_type=access_type,
+                start_time=start_time,
+                end_time=end_time,
+            ),
+        )
 
     async def clear_keycode(self, slot: int, pin: str | None = None) -> None:
         """Clear a keypad slot; the key is pin, or seven 0xFF when pin is None."""
