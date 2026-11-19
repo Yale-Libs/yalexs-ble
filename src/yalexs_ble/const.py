@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 from enum import Enum, IntEnum, IntFlag
-from typing import NotRequired, Self, TypedDict, TypeVar, cast
+from typing import Self, TypedDict, TypeVar, cast
 
 # A monotonic timestamp ~one day in the past, used as a "never happened /
 # no deadline" sentinel. Makes no assumption about the clock's epoch.
@@ -39,18 +39,6 @@ FIRMWARE_REVISION_CHARACTERISTIC = "00002a26-0000-1000-8000-00805f9b34fb"
 # such as "SL-103-EU", so the tables match an entry or a suffixed variant.
 # ASL-01 and ASL-02 have no door sensor, so the list wins over the door_sense option.
 NO_DOOR_SENSE_MODELS = {"ASL-02", "ASL-01"}
-
-# BLE model numbers seen in the field that pair with one brand's app alone. The
-# Assure locks, their MD-01 module and the smart safe pair with either and are in
-# neither list: only the pairing tells theirs.
-AUGUST_MODEL_PREFIX = "ASL-"
-YALE_MODELS = {
-    "SL-103",  # Linus L2
-    "Yale Linus L2",  # Linus L2 Nordic
-    "CERES",  # Smart code handle
-    "MD-04I",  # Conexis L1 and L2
-}
-YALE_MODEL_PREFIXES = ("YUR/",)  # Unity
 
 # With BATTERY_TIMEOUT_COOLDOWN it may be possible to remove these exclusions
 NO_BATTERY_SUPPORT_MODELS = {
@@ -561,15 +549,6 @@ class LockInfo:
         """Check if the lock answers battery status requests."""
         return not self._model_in(NO_BATTERY_SUPPORT_MODELS)
 
-    @property
-    def brand(self) -> Brand | None:
-        """The one brand the model ships under; None for a model sold under both."""
-        if self.model.startswith(AUGUST_MODEL_PREFIX):
-            return Brand.AUGUST
-        if self.model.startswith(YALE_MODEL_PREFIXES) or self._model_in(YALE_MODELS):
-            return Brand.YALE
-        return None
-
     def _model_in(self, models: set[str]) -> bool:
         """True for a listed model or a suffixed variant of one, not a longer number."""
         return any(
@@ -591,6 +570,3 @@ class YaleXSBLEDiscovery(TypedDict):
     serial: str
     key: str
     slot: int
-    # A Brand value: the app the lock is paired with, which alone tells the
-    # brand of a model that ships under both.
-    brand: NotRequired[str]

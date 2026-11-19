@@ -6,7 +6,7 @@ A consumer of yalexs-ble, such as an integration, sets each `PushLock`'s options
 
 The consumer knows the lock: its brand, its model, and what it has, such as a door sensor, a keypad or the Unity parameters. In Home Assistant the consumer is the `yalexs_ble` integration, which knows each lock from its user's choices. In a designed flow, not yet built, it also learns each lock from the cloud's record of the lock, which the `yale` and `august` integrations read.
 
-The brand is the consumer's to know, and going forward the library does not infer it. In this version `LockInfo.brand` and `PushLock.brand` still infer the brand from the model, and a later PR removes them. Until then, `PushLock.brand` returns the brand that `LockInfo.brand` gives for the model, otherwise the `brand` given to the constructor, otherwise August.
+The brand is the consumer's to know: `PushLock` and `LockInfo` neither take nor infer it.
 
 The consumer passes the behavior it expects down to the library with `configure()`, and the library operates the lock as configured. The library already leaves the meaning to the consumer for the lock's parameters and status: `set_parameter` writes the value the consumer gives, and `get_status` returns a `StatusReply` with the value the lock reports. For the lock (`0x02`), door (`0x2E`), door-and-lock (`0x2F`) and battery (`0x0F`) status types, the library also updates the published lock state from the reply.
 
