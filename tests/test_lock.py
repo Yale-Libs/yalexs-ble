@@ -56,6 +56,7 @@ from yalexs_ble.const import (
     LockInfo,
     LockStateValue,
     LockStatus,
+    LogRead,
     OpCode,
     OperationError,
     RtcWrite,
@@ -1145,7 +1146,7 @@ async def test_a_get_log_is_not_answered_by_a_status_frame() -> None:
 
     session.client.write_gatt_char = AsyncMock(side_effect=deliver)
 
-    assert await lock.get_log() == DOOR_ACTIVITY_FRAME
+    assert (await lock.get_log())[0] == DOOR_ACTIVITY_FRAME
     assert emitted == [[LockStatus.UNLOCKED]]
 
 
@@ -1454,11 +1455,21 @@ def test_op_code_holds_the_vendor_table() -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_log_sends_getlog_and_returns_the_matched_reply() -> None:
-    """One GETLOG is sent and the reply its matcher takes is returned unchanged."""
-    lock, session = _keycode_lock([KEYPAD_LOCK_BUTTON])
-    assert await lock.get_log() is KEYPAD_LOCK_BUTTON
-    assert [command[0x01] for command in session.sent] == [Commands.GETLOG.value]
+@pytest.mark.usefixtures("host_clock")
+async def test_get_log_sends_getlog_and_returns_the_reply_with_its_exchange_times() -> (
+    None
+):
+    """One GETLOG is sent and its reply is returned with the times of the exchange."""
+    lock, session = _connected_lock()
+    session.client.write_gatt_char = _answered_by(session, KEYPAD_LOCK_BUTTON)
+
+    assert await lock.get_log() == (
+        KEYPAD_LOCK_BUTTON,
+        ExchangeTimes(HOST_START, HOST_START),
+    )
+    assert [
+        write.args[1][0x01] for write in session.client.write_gatt_char.await_args_list
+    ] == [Commands.GETLOG.value]
 
 
 @pytest.mark.asyncio
@@ -1820,6 +1831,7 @@ def test_an_error_is_reachable_from_the_package_root(error: type[Exception]) -> 
     ("name", "value"),
     [
         ("ExchangeTimes", ExchangeTimes),
+        ("LogRead", LogRead),
         ("NotRunningError", NotRunningError),
         ("OperationFailedError", OperationFailedError),
         ("ResultUnknownError", ResultUnknownError),

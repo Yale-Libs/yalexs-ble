@@ -207,6 +207,7 @@ _OPTIONS: dict[str, tuple[str, type]] = {
     "battery_reporting": ("_battery_reporting", bool),
     "clock": ("_clock", bool),
     "door_sense": ("_door_sense_override", bool),
+    "log_records": ("_log_records", bool),
     "parameters": ("_parameters", bool),
     "secure_mode": ("_secure_mode", bool),
     "status": ("_status", bool),
@@ -520,7 +521,6 @@ class PushLock:
         self._activity_drain = ActivityDrain(
             lock_name=lambda: self.name,
             address=lambda: self.address,
-            brand=lambda: self.brand,
             status=lambda: (self.lock_status, self.door_status),
             may_start=lambda: self._running and self.is_connected,
             hold_for_read=self._hold_for_drain_read,
@@ -701,7 +701,7 @@ class PushLock:
     def register_log_record_callback(
         self, callback: LogRecordCallback
     ) -> Callable[[], None]:
-        """Register an async callback for every log record and its backlog flag.
+        """Register an async callback for every GetLog reply, as a LogRead.
 
         Returns the remover.
         """
@@ -720,6 +720,7 @@ class PushLock:
         # No library code acts on these: an accepted name tells a consumer that
         # this version has the calls the name stands for.
         self._clock: bool | None = None
+        self._log_records: bool | None = None
         self._parameters: bool | None = None
         self._secure_mode: bool | None = None
         self._status: bool | None = None

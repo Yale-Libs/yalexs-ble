@@ -1141,10 +1141,10 @@ class Lock:
         return response[0x04:0x10]
 
     @raise_if_not_connected
-    async def get_log(self) -> bytes:
-        """Pop the oldest record from the lock's activity log."""
+    async def get_log(self) -> tuple[bytes, ExchangeTimes]:
+        """Pop the oldest record from the lock's activity log, with the read's times."""
         assert self.session is not None  # nosec
-        return await self.session.execute(
+        return await self.session.execute_timed(
             self.session.build_command(Commands.GETLOG.value),
             "get_log",
             _GETLOG_MATCHER,

@@ -239,6 +239,15 @@ class RtcWrite:
     times: ExchangeTimes
 
 
+@dataclass(frozen=True, slots=True)
+class LogRead:
+    """One reply to a GetLog, with its backlog flag and the times of the read."""
+
+    reply: bytes
+    backlog: bool
+    times: ExchangeTimes
+
+
 @dataclass
 class LockState:
     lock: LockStatus

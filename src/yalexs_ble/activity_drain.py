@@ -7,8 +7,15 @@ from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any, Protocol, TypeVar
 
 from . import activity_capture
-from .activity_log import GetLogError, LogRecord, parse_log_event_packet
-from .const import NEVER_TIME, Brand, DoorStatus, LockStatus
+from .const import (
+    GET_LOG_ERROR_DIRTY_BIT,
+    LOG_TYPE_GET_LOG_ERROR,
+    NEVER_TIME,
+    DoorStatus,
+    ExchangeTimes,
+    LockStatus,
+    LogRead,
+)
 from .lock import Lock
 from .session import RETRYABLE_EXCEPTIONS, DisconnectedError, ResponseError
 from .util import _exc_cause
@@ -32,8 +39,7 @@ ACTIVITY_DRAIN_WINDOW = 2.0
 # Seconds after which the drain warns that a log record callback has not returned.
 LOG_RECORD_CALLBACK_WARNING_TIME = 2.0
 
-# Receives each decoded activity log record and its backlog flag.
-LogRecordCallback = Callable[[LogRecord, bool], Awaitable[None]]
+LogRecordCallback = Callable[[LogRead], Awaitable[None]]
 
 
 class _ReadHold(Protocol):
@@ -48,7 +54,7 @@ class _ActivityDrainReadError(Exception):
     """Raised by a drain read that failed, once the failure is logged."""
 
 
-async def _get_log(lock: Lock) -> bytes:
+async def _get_log(lock: Lock) -> tuple[bytes, ExchangeTimes]:
     """Read the lock's oldest activity log record."""
     return await lock.get_log()
 
@@ -61,14 +67,13 @@ def _drainable_count(count: int) -> int:
 
 
 class ActivityDrain:
-    """Read a lock's activity log and deliver each record to every callback."""
+    """Read a lock's activity log and deliver each GetLog reply to every callback."""
 
     def __init__(
         self,
         *,
         lock_name: Callable[[], str],
         address: Callable[[], str],
-        brand: Callable[[], Brand],
         status: Callable[[], tuple[LockStatus, DoorStatus]],
         may_start: Callable[[], bool],
         hold_for_read: _ReadHold,
@@ -77,7 +82,6 @@ class ActivityDrain:
         """Init the drain."""
         self._lock_name = lock_name
         self._address = address
-        self._brand = brand
         self._status = status
         self._may_start = may_start
         self._hold_for_read = hold_for_read
@@ -103,7 +107,7 @@ class ActivityDrain:
         return bool(self._callbacks)
 
     def register(self, callback: LogRecordCallback) -> Callable[[], None]:
-        """Register an async callback for every log record and its backlog flag."""
+        """Register an async callback for every GetLog reply, as a LogRead."""
         arms_backlog = not self._callbacks
         self._callbacks.append(callback)
         if arms_backlog:
@@ -171,12 +175,14 @@ class ActivityDrain:
             raise _ActivityDrainReadError from err
 
     async def _drain(self) -> bool:
-        """Read the activity log to its end and deliver every record to every callback.
+        """Read the log to its end and deliver every GetLog reply to every callback.
 
         Returns False when a read fails or the log does not end within the read budget.
         """
 
-        async def clear_pending_and_read(lock: Lock) -> int | bytes:
+        async def clear_pending_and_read(
+            lock: Lock,
+        ) -> int | tuple[bytes, ExchangeTimes]:
             # Under the lock: a change staged while another task held it is
             # covered, and a backlog armed while this drain waited is counted.
             self._pending = False
@@ -222,8 +228,10 @@ class ActivityDrain:
             self._failures = 0
         return ended
 
-    async def _deliver(self, read: tuple[bytes, float] | None, budget: int) -> bool:
-        """Decode and deliver read and each GetLog reply after it until the drain ends.
+    async def _deliver(
+        self, read: tuple[tuple[bytes, ExchangeTimes], float] | None, budget: int
+    ) -> bool:
+        """Deliver read and each GetLog reply after it until the drain ends.
 
         A GetLogError whose dirty bit is clear ends the drain when its read started
         after the drain window's end, and otherwise resets budget to
@@ -234,23 +242,24 @@ class ActivityDrain:
         drain_task = asyncio.current_task()
         assert drain_task is not None  # nosec
         while read is not None:
-            reply, started = read
+            (reply, times), started = read
             replies += 1
-            record = parse_log_event_packet(reply, self._brand())
-            end = False
-            if isinstance(record, GetLogError):
+            log_type = reply[0x04]
+            if log_type == LOG_TYPE_GET_LOG_ERROR:
                 # A set dirty bit means a record write raced this read: read on.
-                end = not record.dirty_bit
+                end = not reply[0x05] & GET_LOG_ERROR_DIRTY_BIT
                 backlog = False
                 if end:
                     self._backlog_remaining = 0
             else:
+                end = False
                 self._window_end = NEVER_TIME
                 # None means a backlog was armed mid-read; this record is in it.
                 backlog = self._backlog_remaining != 0
                 if self._backlog_remaining:
                     self._backlog_remaining -= 1
-            self._log_capture(record, backlog)
+            log_read = LogRead(reply, backlog, times)
+            self._log_capture(log_read)
             # The drain holds the operation lock only for each read, so a callback that
             # does not return blocks this drain and every later one but no command or
             # update cycle.
@@ -265,10 +274,10 @@ class ActivityDrain:
                     self._lock_name(),
                     getattr(callback, "__qualname__", None) or repr(callback),
                     LOG_RECORD_CALLBACK_WARNING_TIME,
-                    record.log_type,
+                    log_type,
                 )
                 try:
-                    await callback(record, backlog)
+                    await callback(log_read)
                 except (Exception, asyncio.CancelledError) as err:  # pylint: disable=broad-except
                     # A cancel request on the drain task ends the drain.
                     if (
@@ -280,7 +289,7 @@ class ActivityDrain:
                         "%s: Unexpected error in a log record callback"
                         " (log_type 0x%02X)",
                         self._lock_name(),
-                        record.log_type,
+                        log_type,
                         exc_info=True,
                     )
                 finally:
@@ -332,8 +341,8 @@ class ActivityDrain:
         self._failures = 0
         self._earliest_time = time.monotonic() + ACTIVITY_DRAIN_FAILURE_BACKOFF
 
-    def _log_capture(self, record: LogRecord, backlog: bool) -> None:
-        """Pass record to activity_capture.log_record with the lock's status."""
+    def _log_capture(self, read: LogRead) -> None:
+        """Pass read to activity_capture.log_record with the lock's status."""
         since_change = None
         if self._last_settled_lock_change_time != NEVER_TIME:
             since_change = time.monotonic() - self._last_settled_lock_change_time
@@ -341,8 +350,8 @@ class ActivityDrain:
         activity_capture.log_record(
             self._address(),
             self._lock_name(),
-            record.raw,
-            backlog,
+            read.reply,
+            read.backlog,
             since_change,
             lock_status,
             door_status,

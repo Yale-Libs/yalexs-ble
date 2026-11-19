@@ -49,16 +49,17 @@ A door state the lock pushes, and a battery reading above 3.0 V, update the publ
 
 Before the lock info is read, `PushLock.door_sense` and `PushLock.battery_reporting` each return the option's value, or `False` when the option is `None`. Once the lock info is read, the model decides an option left at `None`, and `door_sense` returns `False` for a model on `NO_DOOR_SENSE_MODELS` whatever the option says.
 
-No library code acts on the other six keys. `PushLock.options` returns each one's value, `None` by default, and a key's acceptance tells a consumer that the installed library has the key's calls:
+No library code acts on the other seven keys. `PushLock.options` returns each one's value, `None` by default, and a key's acceptance tells a consumer that the installed library has the key's calls:
 
-| Key                | Calls on `PushLock`                          |
-| ------------------ | -------------------------------------------- |
-| `clock`            | `sync_rtc`, `set_rtc`, `set_timezone_info`   |
-| `parameters`       | `get_parameter`, `set_parameter`             |
-| `secure_mode`      | `securemode`                                 |
-| `status`           | `get_status`                                 |
-| `unity_parameters` | `get_unity_parameter`, `set_unity_parameter` |
-| `unlatch`          | `unlatch`                                    |
+| Key                | Calls on `PushLock`                                              |
+| ------------------ | ---------------------------------------------------------------- |
+| `clock`            | `sync_rtc`, `set_rtc`, `set_timezone_info`                       |
+| `log_records`      | `register_log_record_callback`, whose callback takes a `LogRead` |
+| `parameters`       | `get_parameter`, `set_parameter`                                 |
+| `secure_mode`      | `securemode`                                                     |
+| `status`           | `get_status`                                                     |
+| `unity_parameters` | `get_unity_parameter`, `set_unity_parameter`                     |
+| `unlatch`          | `unlatch`                                                        |
 
 A key that names calls never names more: a call added later gets a key of its own. A key is removed when any of its calls is, and a new key then names the calls that remain.
 
