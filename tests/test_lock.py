@@ -1275,6 +1275,26 @@ async def test_set_keycode_runs_set_access_commit_in_order() -> None:
 
 
 @pytest.mark.asyncio
+async def test_set_keycode_writes_the_credential_type_into_every_frame() -> None:
+    """Frames as the Yale Home app sends them to a Smart Code Handle (type 0x05)."""
+    lock, session = _keycode_lock([0] * len(SET_KEYCODE_STEPS))
+    await lock.set_keycode(3, "112233", credential_type=0x05)
+    set_, access, commit = session.sent
+    assert set_[0x04:0x0B] == bytes.fromhex("112233ffffffff")
+    assert set_[0x0C] == 0x05
+    assert (access[0x0C], access[0x0D]) == (0x80, 0x05)
+    assert commit[0x04:0x0B] == bytes.fromhex("112233ffffffff")
+    assert (commit[0x0B], commit[0x0C], commit[0x0D]) == (3, 0x05, 0x00)
+
+
+@pytest.mark.asyncio
+async def test_clear_keycode_with_a_credential_type() -> None:
+    lock, session = _keycode_lock([0])
+    await lock.clear_keycode(3, credential_type=0x05)
+    assert session.sent[0][0x0C] == 0x05
+
+
+@pytest.mark.asyncio
 async def test_set_keycode_odd_length_pin_and_high_slot() -> None:
     lock, session = _keycode_lock([0] * len(SET_KEYCODE_STEPS))
     await lock.set_keycode(0x0102, "12345")

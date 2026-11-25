@@ -863,13 +863,19 @@ class Lock:
             raise KeycodeError(opcode, VALUE_TO_OPERATION_ERROR.get(result, result))
         return reply
 
-    def _keycode_slot_command(self, opcode: int, pin: bytes, slot: int) -> bytearray:
+    def _keycode_slot_command(
+        self,
+        opcode: int,
+        pin: bytes,
+        slot: int,
+        credential_type: int = KEYCODE_CREDENTIAL_PIN,
+    ) -> bytearray:
         """Build the CLEAR or COMMIT frame: PIN, slot and credential type."""
         assert self.session is not None  # nosec
         cmd = self.session.build_command(opcode)
         util._copy(cmd, pin, destLocation=0x04)
         cmd[0x0B] = slot & 0xFF
-        cmd[0x0C] = KEYCODE_CREDENTIAL_PIN
+        cmd[0x0C] = credential_type
         cmd[0x0D] = slot >> 8
         return cmd
 
@@ -884,14 +890,22 @@ class Lock:
         return util.decode_keycode_pin(response[0x06:0x0D])
 
     @raise_if_not_connected
-    async def clear_keycode(self, slot: int, pin: str | None = None) -> None:
+    async def clear_keycode(
+        self,
+        slot: int,
+        pin: str | None = None,
+        *,
+        credential_type: int = KEYCODE_CREDENTIAL_PIN,
+    ) -> None:
         """Clear a keypad slot; the key is pin, or seven 0xFF when pin is None."""
         validate_keycode_slot(slot)
         if pin is None:
             key = b"\xff" * util.KEYCODE_PIN_BYTES
         else:
             key = util.encode_keycode_pin(pin)
-        cmd = self._keycode_slot_command(Commands.KEYCODE_CLEAR, key, slot)
+        cmd = self._keycode_slot_command(
+            Commands.KEYCODE_CLEAR, key, slot, credential_type
+        )
         await self._send_keycode(cmd)
 
     @raise_if_not_connected
@@ -900,6 +914,7 @@ class Lock:
         slot: int,
         pin: str,
         *,
+        credential_type: int = KEYCODE_CREDENTIAL_PIN,
         access_type: int = KEYCODE_ACCESS_ALWAYS,
         start_time: int = 0,
         end_time: int = 0,
@@ -907,7 +922,7 @@ class Lock:
         """Program a PIN into a keypad slot.
 
         Sends KeyCode_Set, KeyCode_Access, and KeyCode_Commit; the slot is not
-        cleared first.
+        cleared first. ``credential_type`` goes into all three frames.
 
         Schedule fields (written to ``KEYCODE_ACCESS``):
 
@@ -924,17 +939,19 @@ class Lock:
 
         cmd = self.session.build_command(Commands.KEYCODE_SET)
         util._copy(cmd, encoded, destLocation=0x04)
-        cmd[0x0C] = KEYCODE_CREDENTIAL_PIN
+        cmd[0x0C] = credential_type
         await self._send_keycode(cmd)
 
         cmd = self.session.build_command(Commands.KEYCODE_ACCESS)
         cmd[0x04:0x08] = util._int_to_bytes(start_time, 4)
         cmd[0x08:0x0C] = util._int_to_bytes(end_time, 4)
         cmd[0x0C] = access_type
-        cmd[0x0D] = KEYCODE_CREDENTIAL_PIN
+        cmd[0x0D] = credential_type
         await self._send_keycode(cmd)
 
-        cmd = self._keycode_slot_command(Commands.KEYCODE_COMMIT, encoded, slot)
+        cmd = self._keycode_slot_command(
+            Commands.KEYCODE_COMMIT, encoded, slot, credential_type
+        )
         await self._send_keycode(cmd)
 
     @raise_if_not_connected
