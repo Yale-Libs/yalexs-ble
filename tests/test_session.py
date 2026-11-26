@@ -2113,16 +2113,27 @@ async def test_a_write_that_raises_or_hangs_ends_the_link_only_while_it_is_up(
     ("error", "level"),
     [
         (BleakError("disconnect refused"), logging.DEBUG),
-        (TimeoutError(), logging.ERROR),
+        (TimeoutError(), logging.DEBUG),
+        (AttributeError("no attribute"), logging.DEBUG),
+        (EOFError("eof"), logging.DEBUG),
+        (BrokenPipeError("pipe"), logging.DEBUG),
+        (RuntimeError("backend fault"), logging.ERROR),
     ],
-    ids=["bleak_error", "timeout"],
+    ids=[
+        "bleak_error",
+        "timeout",
+        "attribute_error",
+        "eof_error",
+        "broken_pipe",
+        "runtime_error",
+    ],
 )
-async def test_a_raised_disconnect_after_a_failed_write_logs_debug_only_for_bleak_error(
+async def test_a_raised_disconnect_after_a_failed_write_logs_debug_for_a_known_failure(
     error: Exception,
     level: int,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A BleakError from the disconnect is logged at DEBUG and other errors at ERROR."""
+    """A BLEAK_RETRY_EXCEPTIONS error is logged at DEBUG and other errors at ERROR."""
     session = _make_session([])
     session.client.write_gatt_char = AsyncMock(side_effect=BleakError("write failed"))
     session.client.disconnect = AsyncMock(side_effect=error)

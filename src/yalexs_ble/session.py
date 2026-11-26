@@ -9,7 +9,7 @@ from time import monotonic
 
 from async_interrupt import interrupt
 from bleak import BleakClient
-from bleak_retry_connector import BleakError
+from bleak_retry_connector import BLEAK_RETRY_EXCEPTIONS, BleakError
 from cryptography.hazmat.primitives.ciphers import (
     Cipher,
     CipherContext,
@@ -413,7 +413,7 @@ class Session:
         _LOGGER.debug("%s: Disconnecting after a failed write", self.name)
         try:
             await self.client.disconnect()
-        except BleakError:
+        except BLEAK_RETRY_EXCEPTIONS:
             _LOGGER.debug(
                 "%s: Disconnect after a failed write raised", self.name, exc_info=True
             )

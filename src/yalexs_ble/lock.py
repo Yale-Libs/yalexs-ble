@@ -9,6 +9,7 @@ from typing import Any, TypeVar, cast
 
 from bleak import BleakError
 from bleak_retry_connector import (
+    BLEAK_RETRY_EXCEPTIONS,
     MAX_CONNECT_ATTEMPTS,
     BleakClientWithServiceCache,
     BLEDevice,
@@ -275,10 +276,9 @@ class Lock:
         # Called on every LOCK/UNLOCK op-response, ours or not.
         self._op_response_callback = op_response_callback
         self._disconnected = False
+        self._connect_unfinished = False
         self._disconnect_callback = disconnect_callback
         self._disconnected_futures: set[asyncio.Future[None]] = set()
-        # Both sessions add their failed-write disconnects to this set, so
-        # disconnect() still waits for one after the sessions are dropped.
         self._failed_write_disconnects: set[asyncio.Task[None]] = set()
 
     def set_name(self, name: str) -> None:
@@ -300,6 +300,7 @@ class Lock:
             "%s: Connecting to the lock",
             self.name,
         )
+        self._connect_unfinished = True
         try:
             self.client = await establish_connection(
                 BleakClientWithServiceCache,
@@ -354,6 +355,7 @@ class Lock:
                 await self._handle_missing_characteristic(error_desc)
             raise
         await self.session.start_notify()
+        self._connect_unfinished = False
 
     async def _handle_missing_characteristic(self, char_uuid: str) -> None:
         """Handle missing characteristic."""
@@ -961,13 +963,22 @@ class Lock:
         # While a failed write's disconnect runs, the answer to a second request can
         # end the next client's link to the address.
         if self._link_up and not self._running_failed_write_disconnects():
+            shutdown_cancelled = False
             try:
-                await self._shutdown_connection()
-            finally:
-                # A write that fails with the link up during the shutdown starts a
-                # disconnect after the check above.
-                if not self._running_failed_write_disconnects():
-                    await self._request_disconnect()
+                try:
+                    await self._shutdown_connection()
+                except asyncio.CancelledError:
+                    shutdown_cancelled = True
+                    raise
+                finally:
+                    if (
+                        not shutdown_cancelled
+                        and not self._running_failed_write_disconnects()
+                    ):
+                        await self._request_disconnect()
+            except Exception:
+                await self._wait_for_disconnect_after_failed_write()
+                raise
         await self._wait_for_disconnect_after_failed_write()
 
     @property
@@ -976,11 +987,11 @@ class Lock:
         return bool(self.client and self.client.is_connected)
 
     async def _request_disconnect(self) -> None:
-        """Send a disconnect request, logging a BleakError it raises."""
+        """Request a disconnect, logging a BLEAK_RETRY_EXCEPTIONS error it raises."""
         assert self.client is not None  # nosec
         try:
             await self.client.disconnect()
-        except BleakError:
+        except BLEAK_RETRY_EXCEPTIONS:
             _LOGGER.debug(
                 "%s: Failed to disconnect from lock", self.name, exc_info=True
             )
@@ -990,10 +1001,9 @@ class Lock:
         return {task for task in self._failed_write_disconnects if not task.done()}
 
     async def _wait_for_disconnect_after_failed_write(self) -> None:
-        """Wait for running failed-write disconnects, then disconnect a link left up."""
+        """Wait for running failed-write disconnects; disconnect a link they left up."""
         if pending := self._running_failed_write_disconnects():
             await asyncio.wait(pending)
-            # A disconnect that raised can leave the link up.
             if self._link_up:
                 await self._request_disconnect()
 
@@ -1031,11 +1041,12 @@ class Lock:
 
     @property
     def is_connected(self) -> bool:
-        """Return True if the lock is connected."""
+        """Return True if the lock is connected and its last connect() completed."""
         return bool(
             self.client
             and self.client.is_connected
             and self.session
             and self.secure_session
             and not self._disconnected
+            and not self._connect_unfinished
         )
