@@ -299,6 +299,11 @@ class Lock:
     def set_name(self, name: str) -> None:
         self.name = name
 
+    def mark_stopped(self) -> None:
+        """Make the session that sends commands refuse every later write."""
+        if self.session:
+            self.session.mark_stopped()
+
     def disconnected(self, *args: Any, **kwargs: Any) -> None:
         _LOGGER.debug("%s: Disconnected from lock callback", self.name)
         self._disconnected = True

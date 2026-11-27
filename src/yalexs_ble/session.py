@@ -63,6 +63,14 @@ class KeycodeError(YaleXSBLEError):
         super().__init__(f"{command} failed: {name} (0x{error:02X})")
 
 
+class NotRunningError(YaleXSBLEError):
+    """The PushLock was not running, so the call's command was not sent."""
+
+
+class ResultUnknownError(YaleXSBLEError):
+    """The PushLock stopped during a command that may have reached the lock."""
+
+
 class DisconnectedError(YaleXSBLEError):
     """Disconnected during response."""
 
@@ -156,6 +164,7 @@ class Session:
         self._last_callback_time = -86400.0
         self._enable_cooldown = False
         self._disconnect_task: asyncio.Task[None] | None = None
+        self._stopped = False
         self.loop = asyncio.get_running_loop()
 
     def set_key(self, key: bytes | bytearray) -> None:
@@ -171,6 +180,10 @@ class Session:
     def enable_cooldown(self) -> None:
         """Enable cooldown after each request."""
         self._enable_cooldown = True
+
+    def mark_stopped(self) -> None:
+        """Refuse every later write on this session."""
+        self._stopped = True
 
     def decrypt(self, data: bytes | bytearray) -> bytes:
         if self.cipher_decrypt is not None:
@@ -420,9 +433,11 @@ class Session:
             _LOGGER.exception("%s: Disconnect after a failed write raised", self.name)
 
     def _check_link_for_write(self) -> None:
-        """Raise if the link is down or a write on this session has failed."""
+        """Raise if the link is down, stopped, or a write on this session has failed."""
         if not self.client.is_connected:
             raise DisconnectedError(f"{self.name}: disconnected")
+        if self._stopped:
+            raise DisconnectedError(f"{self.name}: stopped")
         if self._disconnect_task is not None:
             raise DisconnectedError(f"{self.name}: a write on this session failed")
 
@@ -432,8 +447,6 @@ class Session:
         command_name: str,
         response_matcher: Callable[[bytes], bool] | None = None,
     ) -> tuple[bytes, ExchangeTimes]:
-        self._check_link_for_write()
-
         # The loop never exhausts: the last attempt re-raises, so the only
         # ways out are break and raise.
         for attempt in range(3):  # pragma: no branch
@@ -445,6 +458,7 @@ class Session:
                     if attempt:
                         await self._wait_for_cooldown_or_answer(future)
                     if not future.done():
+                        self._check_link_for_write()
                         request_written = time()
                         await self._write_command(command, command_name)
                         _LOGGER.debug("%s: Waiting for response", self.name)

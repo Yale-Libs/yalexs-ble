@@ -54,9 +54,11 @@ from .session import (
     BluetoothError,
     DisconnectedError,
     NoAdvertisementError,
+    NotRunningError,
     OperationFailedError,
     OperationIncompleteError,
     ResponseError,
+    ResultUnknownError,
     YaleXSBLEError,
 )
 from .util import (
@@ -984,6 +986,7 @@ class PushLock:
         self._operation_issued_at = NEVER_TIME
         self._operation_answered = False
         self._operation_failure = None
+        self._command_may_have_reached_lock = False
 
     @operation_lock
     async def _run_lock_operation(self, operation: _LockOperation) -> None:
@@ -1363,14 +1366,20 @@ class PushLock:
         self, name: str, operation: Callable[[Lock], Awaitable[_T]]
     ) -> _T:
         """Run a command that moves no motor; a failure is logged once at warning."""
-        if not self._running:
-            raise RuntimeError(f"{self.name}: {name} not possible because not running")
+        self._command_may_have_reached_lock = False
         try:
-            outcome = await self._attempt_on_lock(name, operation)
+            try:
+                outcome = await self._attempt_on_lock(name, operation)
+            except DisconnectedError as err:
+                if self._running:
+                    raise
+                raise self._stopped_error(name) from err
             if isinstance(outcome, TimeoutError):
                 raise TimeoutError(  # noqa: TRY301
                     f"{self.name}: lock did not answer {name}"
                 ) from outcome
+        except NotRunningError:
+            raise
         except Exception as err:
             # A ResponseError's message can hold the rejected frame's hex.
             detail = "" if isinstance(err, ResponseError) else f": {err}"
@@ -1387,10 +1396,11 @@ class PushLock:
         """Run one attempt; a TimeoutError from the command's wait is returned."""
         # Not reconnected to resend after a stop.
         if not self._running:
-            raise RuntimeError(
-                f"{self.name}: stopped during {name}; its result is unknown"
-            )
+            raise self._stopped_error(name)
         lock = await self._ensure_connected()
+        if not self._running:
+            raise self._stopped_error(name)
+        self._command_may_have_reached_lock = True
         try:
             result = await operation(lock)
         except TimeoutError as err:
@@ -1399,6 +1409,16 @@ class PushLock:
         self._record_auth_success()
         self._complete_operation(time.monotonic())
         return result
+
+    def _stopped_error(self, name: str) -> NotRunningError | ResultUnknownError:
+        """Return the error for a call stopped before or during name."""
+        if not self._command_may_have_reached_lock:
+            return NotRunningError(
+                f"{self.name}: {name} not possible because not running"
+            )
+        return ResultUnknownError(
+            f"{self.name}: stopped during {name}; its result is unknown"
+        )
 
     def _complete_operation(self, now: float) -> None:
         """Mark an operation as complete and reset timers."""
@@ -2113,6 +2133,8 @@ class PushLock:
 
     def _cancel(self) -> None:
         self._running = False
+        if self._client:
+            self._client.mark_stopped()
         self._cancel_future_update()
         if not self._operation_in_flight:
             # Kept while a command is in flight so a jam reported during it

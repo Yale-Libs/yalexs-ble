@@ -78,10 +78,13 @@ from yalexs_ble.session import (
     AuthError,
     DisconnectedError,
     KeycodeError,
+    NotRunningError,
     OperationFailedError,
     OperationIncompleteError,
     ResponseError,
+    ResultUnknownError,
     Session,
+    YaleXSBLEError,
 )
 from yalexs_ble.util import _simple_checksum
 
@@ -3592,7 +3595,18 @@ async def test_push_lock_keycode_error_propagates_without_retry() -> None:
 
 
 @pytest.mark.asyncio
-async def test_push_lock_keycode_requires_running(
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("get_keycode", (1,)),
+        ("set_keycode", (1, "135790")),
+        ("clear_keycode", (1,)),
+        ("get_status", (StatusType.RTC,)),
+    ],
+)
+async def test_push_lock_commands_require_running(
+    method: str,
+    args: tuple[object, ...],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     push_lock, _ = _keycode_push_lock()
@@ -3602,9 +3616,10 @@ async def test_push_lock_keycode_requires_running(
         patch.object(
             push_lock, "_ensure_connected", new_callable=AsyncMock
         ) as ensure_connected,
-        pytest.raises(RuntimeError, match="not running"),
+        pytest.raises(NotRunningError, match="not running") as raised,
     ):
-        await push_lock.get_keycode(1)
+        await getattr(push_lock, method)(*args)
+    assert isinstance(raised.value, YaleXSBLEError)
     ensure_connected.assert_not_awaited()
     assert not caplog.records
 
@@ -3625,15 +3640,337 @@ async def test_push_lock_keycode_stopped_in_flight_is_not_sent_again(
         caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
         patch.object(push_lock, "_ensure_connected", ensure_connected),
         patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
-        pytest.raises(RuntimeError, match="stopped during clear_keycode"),
+        pytest.raises(
+            ResultUnknownError, match="stopped during clear_keycode"
+        ) as raised,
     ):
         await push_lock.clear_keycode(1)
 
+    assert isinstance(raised.value, YaleXSBLEError)
     ensure_connected.assert_awaited_once()
     lock.clear_keycode.assert_awaited_once_with(1)
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
-    assert "clear_keycode failed: RuntimeError" in warnings[0].getMessage()
+    assert "clear_keycode failed: ResultUnknownError" in warnings[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_push_lock_keycode_after_a_call_stopped_in_flight_is_not_running() -> (
+    None
+):
+    """A call after a call stopped in flight raises NotRunningError and sends
+    nothing."""
+    push_lock, lock = _keycode_push_lock()
+
+    async def _stopped_in_flight(_slot: int) -> None:
+        push_lock._running = False
+        raise DisconnectedError("stopping")
+
+    lock.clear_keycode.side_effect = _stopped_in_flight
+    ensure_connected = AsyncMock(return_value=lock)
+    with (
+        patch.object(push_lock, "_ensure_connected", ensure_connected),
+        patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
+    ):
+        with pytest.raises(ResultUnknownError, match="stopped during clear_keycode"):
+            await push_lock.clear_keycode(1)
+        with pytest.raises(
+            NotRunningError, match="clear_keycode not possible because not running"
+        ):
+            await push_lock.clear_keycode(1)
+
+    ensure_connected.assert_awaited_once()
+    lock.clear_keycode.assert_awaited_once_with(1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [BleakError("no link"), AuthError("bad key")])
+async def test_push_lock_keycode_stopped_while_connecting_is_not_running(
+    error: Exception,
+) -> None:
+    push_lock, lock = _keycode_push_lock()
+
+    async def _stopped_while_connecting() -> Lock:
+        push_lock._running = False
+        raise error
+
+    ensure_connected = AsyncMock(side_effect=_stopped_while_connecting)
+    try:
+        with (
+            patch.object(push_lock, "_ensure_connected", ensure_connected),
+            patch.object(
+                push_lock, "_async_handle_disconnected", new_callable=AsyncMock
+            ),
+            patch("yalexs_ble.push.asyncio.sleep", AsyncMock()),
+            pytest.raises(
+                NotRunningError,
+                match="clear_keycode not possible because not running",
+            ),
+        ):
+            await push_lock.clear_keycode(1)
+    finally:
+        _AUTH_FAILURE_HISTORY.auth_success(push_lock.address)
+
+    ensure_connected.assert_awaited_once()
+    lock.clear_keycode.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_push_lock_keycode_stopped_during_a_successful_connect_is_not_sent() -> (
+    None
+):
+    """A stop while the connect is awaited ends the call before the command."""
+    push_lock, lock = _keycode_push_lock()
+    push_lock._ble_device = MagicMock()
+    # The link being made has no session yet.
+    push_lock._client = push_lock._get_lock_instance()
+
+    async def _stopped_while_connecting() -> MagicMock:
+        push_lock._cancel()
+        return lock
+
+    with (
+        patch.object(
+            push_lock,
+            "_ensure_connected",
+            AsyncMock(side_effect=_stopped_while_connecting),
+        ),
+        patch.object(
+            push_lock, "_async_handle_disconnected", new_callable=AsyncMock
+        ) as handle_disconnected,
+        pytest.raises(
+            NotRunningError, match="clear_keycode not possible because not running"
+        ),
+    ):
+        await push_lock.clear_keycode(1)
+    await asyncio.sleep(0)
+
+    handle_disconnected.assert_not_awaited()
+    lock.clear_keycode.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("connects", [True, False], ids=["connected", "not-connected"])
+async def test_push_lock_keycode_stopped_during_a_later_connect_is_unknown(
+    connects: bool,
+) -> None:
+    """A stop during a later connect raises ResultUnknownError."""
+    push_lock, lock = _keycode_push_lock()
+    lock.clear_keycode.side_effect = BleakError("link dropped after the write")
+    attempts = 0
+
+    async def _stopped_while_reconnecting() -> MagicMock:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2:
+            push_lock._cancel()
+            if not connects:
+                raise BleakError("no link")
+        return lock
+
+    ensure_connected = AsyncMock(side_effect=_stopped_while_reconnecting)
+    with (
+        patch.object(push_lock, "_ensure_connected", ensure_connected),
+        patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
+        pytest.raises(
+            ResultUnknownError,
+            match="stopped during clear_keycode; its result is unknown",
+        ),
+    ):
+        await push_lock.clear_keycode(1)
+    await asyncio.sleep(0)
+
+    assert ensure_connected.await_count == 2
+    lock.clear_keycode.assert_awaited_once_with(1)
+
+
+@contextmanager
+def _stopped_during_the_cooldown_wait(
+    push_lock: PushLock, session: Session
+) -> Iterator[None]:
+    """Make session wait out its cooldown before a write, and stop push_lock then."""
+    clock = [1000.0]
+    session.enable_cooldown()
+    session._last_callback_time = clock[0] - 0.2
+
+    async def sleep(delay: float) -> None:
+        if push_lock._running:
+            push_lock._cancel()
+        clock[0] += delay
+
+    with (
+        patch("yalexs_ble.session.monotonic", lambda: clock[0]),
+        patch("yalexs_ble.session.asyncio.sleep", sleep),
+    ):
+        yield
+
+
+@pytest.mark.asyncio
+async def test_push_lock_keycode_stopped_during_the_cooldown_wait_is_not_written() -> (
+    None
+):
+    """A stop during the cooldown wait before the write leaves the result unknown."""
+    push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:76")
+    push_lock._client = lock
+    client.write_gatt_char = AsyncMock()
+
+    with (
+        _stopped_during_the_cooldown_wait(push_lock, session),
+        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+        patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
+        patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
+        pytest.raises(ResultUnknownError, match="stopped during clear_keycode"),
+    ):
+        await push_lock.clear_keycode(1)
+    await asyncio.sleep(0)
+
+    client.write_gatt_char.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_push_lock_keycode_stopped_before_a_re_send_is_not_written_again() -> (
+    None
+):
+    """A stop during the wait before a re-send refuses the re-send."""
+    push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:77")
+    push_lock._client = lock
+    session.enable_cooldown()
+    corrupt = _with_checksum("bb390000c800135790ffffffff0000000000")
+    corrupt[-1] ^= 0x01
+    client.write_gatt_char = AsyncMock(
+        side_effect=_write_delivering(session, [corrupt])
+    )
+    clock = [1000.0]
+
+    async def stop_during_the_wait(_futures: object, timeout: float) -> None:
+        if push_lock._running:
+            push_lock._cancel()
+        clock[0] += timeout
+
+    with (
+        patch("yalexs_ble.session.monotonic", lambda: clock[0]),
+        patch("yalexs_ble.session.asyncio.wait", stop_during_the_wait),
+        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+        patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
+        patch("yalexs_ble.push.asyncio.sleep", AsyncMock()),
+        pytest.raises(ResultUnknownError, match="stopped during get_keycode"),
+    ):
+        await push_lock.get_keycode(200)
+    await asyncio.sleep(0)
+
+    client.write_gatt_char.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_push_lock_keycode_after_a_restart_is_written_on_a_fresh_link() -> None:
+    """A start() before the stop's disconnect leaves the next attempt a fresh link."""
+    push_lock, old_lock, _session, old_client = _keycode_real_session(
+        "aa:bb:cc:dd:ee:78"
+    )
+    old_client.write_gatt_char = AsyncMock()
+    push_lock._client = old_lock
+    fresh_lock = MagicMock(
+        connect=AsyncMock(), disconnect=AsyncMock(), clear_keycode=AsyncMock()
+    )
+    push_lock._cancel()
+    with (
+        patch("yalexs_ble.push.get_device", AsyncMock(return_value=None)),
+        patch.object(push_lock, "_schedule_future_update_with_debounce"),
+    ):
+        await push_lock.start()
+
+    with (
+        patch.object(push_lock, "_get_lock_instance", return_value=fresh_lock),
+        patch("yalexs_ble.push.asyncio.sleep", AsyncMock()),
+        patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
+    ):
+        await push_lock.clear_keycode(1)
+
+    old_client.write_gatt_char.assert_not_awaited()
+    fresh_lock.clear_keycode.assert_awaited_once_with(1)
+    push_lock._cancel()
+    await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_push_lock_keycode_stopped_before_the_last_write_is_unknown() -> None:
+    """A stop that refuses the last attempt's write ends in ResultUnknownError."""
+    push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:79")
+    push_lock._client = lock
+    client.write_gatt_char = AsyncMock()
+    ensure_connected = AsyncMock(
+        side_effect=[*[BleakError("no link")] * (DEFAULT_ATTEMPTS - 1), lock]
+    )
+
+    with (
+        _stopped_during_the_cooldown_wait(push_lock, session),
+        patch.object(push_lock, "_ensure_connected", ensure_connected),
+        patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
+        patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
+        pytest.raises(
+            ResultUnknownError, match="stopped during clear_keycode"
+        ) as raised,
+    ):
+        await push_lock.clear_keycode(1)
+    await asyncio.sleep(0)
+
+    assert isinstance(raised.value.__cause__, DisconnectedError)
+    assert ensure_connected.await_count == DEFAULT_ATTEMPTS
+    client.write_gatt_char.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_push_lock_keycode_stopped_after_the_last_write_is_unknown(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A stop after the last attempt's write ends in ResultUnknownError."""
+    push_lock, lock = _keycode_push_lock()
+    writes = 0
+
+    async def _stopped_in_flight_on_the_last_attempt(_slot: int) -> None:
+        nonlocal writes
+        writes += 1
+        if writes < DEFAULT_ATTEMPTS:
+            raise BleakError("link dropped after the write")
+        push_lock._cancel()
+        raise DisconnectedError("stopping")
+
+    lock.clear_keycode.side_effect = _stopped_in_flight_on_the_last_attempt
+    with (
+        caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
+        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+        patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
+        pytest.raises(
+            ResultUnknownError, match="stopped during clear_keycode"
+        ) as raised,
+    ):
+        await push_lock.clear_keycode(1)
+    await asyncio.sleep(0)
+
+    assert isinstance(raised.value.__cause__, DisconnectedError)
+    assert lock.clear_keycode.await_count == DEFAULT_ATTEMPTS
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "clear_keycode failed: ResultUnknownError" in warnings[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_push_lock_keycode_disconnects_on_a_running_lock_keep_their_type() -> (
+    None
+):
+    """Attempts that all disconnect on a running PushLock raise DisconnectedError."""
+    push_lock, lock = _keycode_push_lock()
+    lock.clear_keycode.side_effect = DisconnectedError("link dropped")
+
+    with (
+        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+        patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
+        patch("yalexs_ble.push.asyncio.sleep", AsyncMock()),
+        pytest.raises(DisconnectedError, match="link dropped"),
+    ):
+        await push_lock.clear_keycode(1)
+
+    assert lock.clear_keycode.await_count == DEFAULT_ATTEMPTS
 
 
 def _timeout_of(seconds: float) -> Callable[[float], Any]:
