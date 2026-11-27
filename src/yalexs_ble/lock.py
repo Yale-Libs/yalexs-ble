@@ -331,7 +331,11 @@ class Lock:
                 max_attempts=max_attempts,
             )
         except (TimeoutError, BleakError) as err:
-            _LOGGER.error("%s: Failed to connect to the lock: %s", self.name, err)
+            _LOGGER.error(
+                "%s: Failed to connect to the lock: %s",
+                self.name,
+                util._exc_cause(err),
+            )
             raise
         _LOGGER.debug("%s: Connected", self.name)
 
@@ -553,7 +557,7 @@ class Lock:
                                 "%s: Failed to read characteristic %s: %s",
                                 self.name,
                                 char_uuid,
-                                err,
+                                util._exc_cause(err),
                             )
             except TimeoutError:
                 timed_out = True
@@ -1053,16 +1057,13 @@ class Lock:
         except (AuthError, DisconnectedError):
             # Lock already disconnected us
             return
-        except (TimeoutError, BleakError, EOFError) as err:
+        except (TimeoutError, BleakError, EOFError, YaleXSBLEError) as err:
             if not util.is_disconnected_error(err):
                 _LOGGER.debug(
-                    "%s: Failed to cleanly disconnect from lock: %s", self.name, err
+                    "%s: Failed to cleanly disconnect from lock: %s",
+                    self.name,
+                    util._exc_cause(err),
                 )
-            return
-        except YaleXSBLEError as err:
-            _LOGGER.debug(
-                "%s: Failed to cleanly disconnect from lock: %s", self.name, err
-            )
             return
         if response and response[0] != 0x8B:
             _LOGGER.debug(

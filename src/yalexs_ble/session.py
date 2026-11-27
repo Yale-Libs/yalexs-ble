@@ -591,7 +591,9 @@ class Session:
             try:
                 await self._start_notify(self._notify)
             except BleakError as err:
-                _LOGGER.debug("%s: Failed to start notify: %s", self.name, err)
+                _LOGGER.debug(
+                    "%s: Failed to start notify: %s", self.name, util._exc_cause(err)
+                )
                 if "not found" in str(err):
                     raise AuthError(f"{self.name}: {err}") from err
                 raise
@@ -618,9 +620,13 @@ class Session:
         try:
             await self.client.stop_notify(self.read_characteristic)
         except EOFError as err:
-            _LOGGER.debug("%s: D-Bus stopping notify: %s", self.name, err)
+            _LOGGER.debug(
+                "%s: D-Bus stopping notify: %s", self.name, util._exc_cause(err)
+            )
         except BleakError as err:
-            _LOGGER.debug("%s: Bleak error stopping notify: %s", self.name, err)
+            _LOGGER.debug(
+                "%s: Bleak error stopping notify: %s", self.name, util._exc_cause(err)
+            )
 
     def _cooldown_remaining(self) -> float:
         """Return the seconds of cooldown left, 0 or less when none is running."""
