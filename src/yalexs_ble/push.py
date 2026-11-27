@@ -995,14 +995,17 @@ class PushLock:
         self._operation_outcome = None
         self._operation_answered = False
         self._operation_failure = None
+        self._command_may_have_reached_lock = False
         self._operation_in_flight = True
         # Taken under the operation lock, so a command queued behind another
         # counts from when it runs.
         self._operation_issued_at = time.monotonic()
         try:
             await self._execute_lock_operation(operation)
-        except Exception:
+        except Exception as err:
             self._operation_outcome = LockStatus.UNKNOWN
+            if isinstance(err, DisconnectedError) and not self._running:
+                raise self._stopped_error("Lock operation") from err
             raise
         finally:
             self._finalize_operation()
@@ -1199,13 +1202,14 @@ class PushLock:
     async def _execute_lock_operation(self, operation: _LockOperation) -> None:
         """Execute a lock operation."""
         if not self._running:
-            raise RuntimeError(
-                f"{self.name}: Lock operation not possible because not running"
-            )
+            raise self._stopped_error("Lock operation")
         op_attr = operation.op_attr
         _LOGGER.debug("%s: Starting %s", self.name, op_attr)
         try:
             lock = await self._ensure_connected()
+            if not self._running:
+                raise self._stopped_error("Lock operation")  # noqa: TRY301
+            self._command_may_have_reached_lock = True
             self._end_a_retry_under_precedence(self._operation_failure)
             self._cancel_future_update()
             # Opened before the write: a status handled while the write is
@@ -2135,6 +2139,13 @@ class PushLock:
         self._running = False
         if self._client:
             self._client.mark_stopped()
+        if (future := self._first_update_future) is not None and not future.done():
+            future.set_exception(
+                NotRunningError(f"{self.name}: stopped before the first update")
+            )
+            # Retrieved so asyncio does not log it as never retrieved when no wait
+            # awaits the future.
+            future.exception()
         self._cancel_future_update()
         if not self._operation_in_flight:
             # Kept while a command is in flight so a jam reported during it
@@ -2159,16 +2170,17 @@ class PushLock:
     async def wait_for_first_update(self, timeout: float) -> None:
         """Wait for the first update."""
         if not self._running:
-            raise RuntimeError("Not running")
-        if not self._first_update_future:
+            raise NotRunningError(
+                f"{self.name}: wait_for_first_update not possible because not running"
+            )
+        if (future := self._first_update_future) is None:
             raise RuntimeError("Already waited for first update")
         try:
-            async with asyncio_timeout(timeout):
-                await self._first_update_future
-        except (TimeoutError, asyncio.CancelledError) as ex:
-            self._first_update_future.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._first_update_future
+            async with asyncio_timeout(timeout) as deadline:
+                await future
+        except TimeoutError as ex:
+            if not deadline.expired():
+                raise
             raise NoAdvertisementError(
                 "No advertisement received before timeout"
             ) from ex
@@ -2261,13 +2273,14 @@ class PushLock:
         self._update_task = asyncio.create_task(self._execute_deferred_update())
 
     def _set_update_state(self, exception: Exception | None) -> None:
-        """Set the update state."""
-        if not self._first_update_future:
+        """Resolve _first_update_future with the outcome while it is pending."""
+        future = self._first_update_future
+        if future is None or future.done():
             return
         if exception:
-            self._first_update_future.set_exception(exception)
+            future.set_exception(exception)
         else:
-            self._first_update_future.set_result(None)
+            future.set_result(None)
 
     async def _execute_deferred_update(self) -> None:  # noqa: PLR0915
         """Execute deferred update."""
