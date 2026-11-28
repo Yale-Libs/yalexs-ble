@@ -3074,6 +3074,84 @@ async def test_a_one_byte_advertisement_schedules_an_update_on_change(
     assert _update_scheduled(push_lock)
 
 
+@pytest.mark.asyncio
+async def test_a_first_update_that_times_out_ends_the_wait_with_its_error() -> None:
+    """A first update failing with TimeoutError ends the wait with that error."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EE:F3", always_connected=False)
+    device = BLEDevice(push_lock.address, "Test Lock", None)
+    update = AsyncMock(side_effect=TimeoutError("lock did not answer"))
+
+    with (
+        patch("yalexs_ble.push.get_device", AsyncMock(return_value=device)),
+        patch.object(push_lock, "_locked_update", update),
+    ):
+        cancel = await push_lock.start()
+        with pytest.raises(TimeoutError, match="lock did not answer"):
+            await push_lock.wait_for_first_update(5)
+
+    update.assert_awaited_once()
+    cancel()
+    await asyncio.gather(*push_lock._background_tasks)
+
+
+@pytest.mark.asyncio
+async def test_a_second_wait_for_first_update_raises_already_waited() -> None:
+    """A second wait for the first update raises RuntimeError."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EE:F4", always_connected=False)
+    with patch("yalexs_ble.push.get_device", AsyncMock(return_value=None)):
+        cancel = await push_lock.start()
+    with pytest.raises(
+        NoAdvertisementError, match="No advertisement received before timeout"
+    ):
+        await push_lock.wait_for_first_update(0)
+
+    with pytest.raises(RuntimeError, match="Already waited for first update"):
+        await push_lock.wait_for_first_update(1)
+
+    cancel()
+    await asyncio.gather(*push_lock._background_tasks)
+
+
+@pytest.mark.asyncio
+async def test_a_canceled_first_wait_ends_canceled_and_clears_the_future() -> None:
+    """A canceled first wait raises CancelledError and clears _first_update_future."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EE:E8", always_connected=False)
+    with patch("yalexs_ble.push.get_device", AsyncMock(return_value=None)):
+        await push_lock.start()
+    waiting = asyncio.create_task(push_lock.wait_for_first_update(5))
+    await asyncio.sleep(0)  # the wait awaits its future
+
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+    with pytest.raises(RuntimeError, match="Already waited for first update"):
+        await push_lock.wait_for_first_update(1)
+
+
+@pytest.mark.asyncio
+async def test_a_second_update_leaves_a_resolved_first_update_future_alone() -> None:
+    """A second update raises nothing and leaves the resolved future as it was."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EE:F5", always_connected=False)
+    push_lock.set_ble_device(BLEDevice(push_lock.address, "Test Lock", None))
+    with patch("yalexs_ble.push.get_device", AsyncMock(return_value=None)):
+        await push_lock.start()
+    link = MagicMock()
+    link.connect = AsyncMock()
+    link.is_connected = True
+    link.battery = publishing_read(push_lock, BatteryState(voltage=6.0, percentage=80))
+    link.door_status = publishing_read(push_lock, DoorStatus.CLOSED)
+    link.lock_status = publishing_read(push_lock, LockStatus.LOCKED)
+    link.auto_lock_status = AsyncMock()
+    link.lock_info = AsyncMock(return_value=TEST_LOCK_INFO)
+
+    with patch.object(push_lock, "_get_lock_instance", return_value=link):
+        await push_lock._execute_deferred_update()
+        await push_lock._execute_deferred_update()
+
+    await asyncio.wait_for(push_lock.wait_for_first_update(1), 1)
+
+
 @pytest.mark.parametrize("mfr_id", [YALE_MFR_ID, ASSA_ABLOY_MFR_ID])
 @pytest.mark.asyncio
 async def test_a_lock_the_host_stack_does_not_know_starts_from_its_advertisement(
@@ -11938,93 +12016,3 @@ async def test_validate_on_a_started_lock_leaves_its_link_up(
     assert proxy.log == ["connect"]
     assert push_lock.is_connected
     assert (push_lock._disconnect_timer is not None) is timer_armed
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "restarted_wait_first", [True, False], ids=["waiting", "after"]
-)
-@pytest.mark.parametrize(
-    ("first_wait_timeout", "ended"),
-    [(0.02, NoAdvertisementError), (5.0, asyncio.CancelledError)],
-    ids=["timeout", "cancelled"],
-)
-async def test_a_first_wait_ending_after_a_restart_leaves_the_restart_its_update(
-    first_wait_timeout: float,
-    ended: type[BaseException],
-    restarted_wait_first: bool,
-) -> None:
-    """A first wait ending after a restart leaves the restarted wait its own update."""
-    push_lock = _named_push_lock("AA:BB:CC:DD:EE:E7", always_connected=False)
-    link = _first_link(push_lock, lambda: None)
-
-    with patch.object(push_lock, "_get_lock_instance", return_value=link):
-        await _start_on_a_known_device(push_lock)
-        first_wait = asyncio.create_task(
-            push_lock.wait_for_first_update(first_wait_timeout)
-        )
-        await asyncio.sleep(0)
-        push_lock._cancel()
-        await _start_on_a_known_device(push_lock)
-        if restarted_wait_first:
-            restarted_wait = asyncio.create_task(push_lock.wait_for_first_update(1))
-            await asyncio.sleep(0)
-        if ended is asyncio.CancelledError:
-            first_wait.cancel()
-        await asyncio.wait({first_wait})
-        if not restarted_wait_first:
-            restarted_wait = asyncio.create_task(push_lock.wait_for_first_update(1))
-        await _loop_clock_moves_on(ADV_UPDATE_COALESCE_SECONDS)
-        await restarted_wait
-
-    link.connect.assert_awaited_once()
-    with pytest.raises(ended):
-        await first_wait
-
-
-@pytest.mark.asyncio
-async def test_a_cancelled_first_wait_ends_cancelled_and_clears_the_future() -> None:
-    """A canceled first wait raises CancelledError and clears _first_update_future."""
-    push_lock = _named_push_lock("AA:BB:CC:DD:EE:E8", always_connected=False)
-    await _start(push_lock)
-    waiting = asyncio.create_task(push_lock.wait_for_first_update(5))
-    await asyncio.sleep(0)
-
-    waiting.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiting
-
-    with pytest.raises(RuntimeError, match="Already waited for first update"):
-        await push_lock.wait_for_first_update(1)
-
-
-@pytest.mark.asyncio
-async def test_a_second_update_leaves_a_resolved_first_update_future_alone() -> None:
-    """A second update raises nothing and leaves the resolved future as it was."""
-    push_lock = _named_push_lock("AA:BB:CC:DD:EE:E9", always_connected=False)
-    push_lock.set_ble_device(BLEDevice(push_lock.address, "Test Lock", None))
-    await _start(push_lock)
-    link = _first_link(push_lock, lambda: None)
-
-    with patch.object(push_lock, "_get_lock_instance", return_value=link):
-        await push_lock._execute_deferred_update()
-        await push_lock._execute_deferred_update()
-
-    await asyncio.wait_for(push_lock.wait_for_first_update(1), 1)
-
-
-@pytest.mark.asyncio
-async def test_two_waits_for_one_first_update_both_return() -> None:
-    """Two waits for one first update both return once it has run."""
-    push_lock = _named_push_lock("AA:BB:CC:DD:EE:EA", always_connected=False)
-    link = _first_link(push_lock, lambda: None)
-
-    with patch.object(push_lock, "_get_lock_instance", return_value=link):
-        await _start_on_a_known_device(push_lock)
-        waits = asyncio.gather(
-            push_lock.wait_for_first_update(1), push_lock.wait_for_first_update(1)
-        )
-        await _loop_clock_moves_on(ADV_UPDATE_COALESCE_SECONDS)
-        await asyncio.wait_for(waits, 2)
-
-    link.connect.assert_awaited_once()

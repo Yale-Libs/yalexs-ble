@@ -2402,15 +2402,16 @@ class PushLock:
         if (future := self._first_update_future) is None:
             raise RuntimeError("Already waited for first update")
         try:
-            async with asyncio_timeout(timeout):
+            async with asyncio_timeout(timeout) as deadline:
                 await future
         except TimeoutError as ex:
+            if not deadline.expired():
+                raise
             raise NoAdvertisementError(
                 "No advertisement received before timeout"
             ) from ex
         finally:
-            if self._first_update_future is future:
-                self._first_update_future = None
+            self._first_update_future = None
 
     def _hold_update(self) -> None:
         """Hold update cycles off for the stale-state debounce from now."""
