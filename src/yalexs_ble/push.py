@@ -316,7 +316,7 @@ class _PendingTasks:
 _PENDING_TEARDOWNS = _PendingTasks()
 
 # We allow this long for a close, its failed-write disconnects, and a stop's drain.
-CLOSE_LIMIT = 40.0
+CLOSE_LIMIT = 50.0
 
 _PENDING_CLOSES = _PendingTasks()
 
@@ -861,7 +861,7 @@ class PushLock:
 
     def _reset_disconnect_timer(self) -> None:
         """Reset disconnect timer."""
-        if self._always_connected and self._running:
+        if self._always_connected or not self._running:
             return
         self._cancel_disconnect_timer()
         self._expected_disconnect = False

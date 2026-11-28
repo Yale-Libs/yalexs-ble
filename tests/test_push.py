@@ -11313,10 +11313,6 @@ async def test_a_timeout_error_raised_in_a_close_reaches_its_caller(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A TimeoutError a close raises before CLOSE_LIMIT is raised, not given up on."""
-
-    async def stop_notify(_client: EspClient, _char: Any) -> None:
-        raise TimeoutError
-
     proxy = EspProxy()
     with (
         esp_backend(proxy),
@@ -11325,7 +11321,9 @@ async def test_a_timeout_error_raised_in_a_close_reaches_its_caller(
         push_lock = await _running_on_the_proxy("AA:BB:CC:DD:EF:15")
         push_lock._running = False
         with (
-            patch.object(EspClient, "stop_notify", stop_notify),
+            patch.object(
+                Lock, "_shutdown_connection", AsyncMock(side_effect=TimeoutError)
+            ),
             pytest.raises(TimeoutError),
         ):
             await asyncio.wait_for(push_lock._execute_disconnect(), 1)
@@ -12016,3 +12014,29 @@ async def test_validate_on_a_started_lock_leaves_its_link_up(
     assert proxy.log == ["connect"]
     assert push_lock.is_connected
     assert (push_lock._disconnect_timer is not None) is timer_armed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "always_connected", [False, True], ids=["demand-connection", "always-connected"]
+)
+@pytest.mark.parametrize(
+    "event",
+    [
+        lambda push_lock: push_lock._state_callback([LockStatus.LOCKED]),
+        lambda push_lock: push_lock._complete_operation(time.monotonic()),
+    ],
+    ids=["status push", "command finished"],
+)
+async def test_a_stopped_lock_arms_no_disconnect_timer(
+    always_connected: bool, event: Callable[[PushLock], None]
+) -> None:
+    """A status push or a finished command after a stop arms no disconnect timer."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EF:5A", always_connected=always_connected)
+    await _start(push_lock)
+    push_lock._cancel()
+
+    event(push_lock)
+
+    assert push_lock._disconnect_timer is None
+    await asyncio.gather(*push_lock._background_tasks)

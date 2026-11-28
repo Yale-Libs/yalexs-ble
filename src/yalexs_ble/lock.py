@@ -1010,16 +1010,27 @@ class Lock:
     async def _shutdown_connection(self) -> None:
         """Shutdown the connection."""
         _LOGGER.debug("%s: Shutting down the connection", self.name)
-        if self.session:
-            await self.session.stop_notify()
         if not self.is_secure or not self.secure_session or self._disconnected:
+            if self.session:
+                await self.session.stop_notify()
             return
         cmd = self.secure_session.build_command(0x05)
         cmd[0x11] = 0x00
+        assert self.session is not None  # nosec
         response = None
         try:
-            response = await self.secure_session.execute(cmd, "shutdown")
-            await self.secure_session.stop_notify()
+            # The shutdown write waits for a command in flight, which needs the
+            # command session's notifications for its answer.
+            try:
+                response = await self.secure_session.execute(cmd, "shutdown")
+                await self.secure_session.stop_notify()
+            except Exception:
+                try:
+                    await self.session.stop_notify()
+                except Exception as err:
+                    _LOGGER.debug("%s: Failed to stop notify: %s", self.name, err)
+                raise
+            await self.session.stop_notify()
         except (AuthError, DisconnectedError):
             # Lock already disconnected us
             return
