@@ -2,7 +2,7 @@ import asyncio
 import logging
 import struct
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
@@ -3916,6 +3916,15 @@ async def test_start_does_not_inherit_a_backoff() -> None:
     await asyncio.sleep(0)
 
 
+def _failure_lines(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    """The level and message of each record at WARNING or above or naming a failure."""
+    return [
+        (r.levelno, r.getMessage())
+        for r in caplog.records
+        if r.levelno >= logging.WARNING or " failed: " in r.getMessage()
+    ]
+
+
 def _keycode_push_lock() -> tuple[PushLock, MagicMock]:
     """A running PushLock whose connected Lock is a mock."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:30", always_connected=False)
@@ -3981,11 +3990,7 @@ async def test_push_lock_commands_require_running(
         await getattr(push_lock, method)(*args)
     assert isinstance(raised.value, YaleXSBLEError)
     ensure_connected.assert_not_awaited()
-    assert [
-        (r.levelno, r.getMessage())
-        for r in caplog.records
-        if r.levelno >= logging.WARNING or " failed: " in r.getMessage()
-    ] == [
+    assert _failure_lines(caplog) == [
         (
             logging.DEBUG,
             f"{push_lock.name}: {name} failed: NotRunningError: {raised.value}",
@@ -4018,46 +4023,67 @@ async def test_push_lock_keycode_stopped_in_flight_is_not_sent_again(
     assert isinstance(raised.value, YaleXSBLEError)
     ensure_connected.assert_awaited_once()
     lock.clear_keycode.assert_awaited_once_with(1)
-    failures = [r.getMessage() for r in caplog.records if " failed: " in r.getMessage()]
-    assert len(failures) == 1
-    assert "clear_keycode failed: ResultUnknownError" in failures[0]
+    assert _failure_lines(caplog) == [
+        (
+            logging.DEBUG,
+            f"Test Lock: clear_keycode failed: ResultUnknownError: {raised.value}",
+        )
+    ]
+
+
+_STOP_PATHS = [
+    pytest.param(
+        "clear_keycode", lambda p: p.clear_keycode(1), "clear_keycode", id="keycode"
+    ),
+    pytest.param(
+        "force_lock", lambda p: p.lock(), "Lock operation", id="lock-operation"
+    ),
+]
 
 
 @pytest.mark.asyncio
-async def test_push_lock_keycode_after_a_call_stopped_in_flight_is_not_running() -> (
-    None
-):
+@pytest.mark.parametrize(("attr", "call", "name"), _STOP_PATHS)
+async def test_a_call_after_a_call_stopped_in_flight_is_not_running(
+    attr: str, call: Callable[[PushLock], Awaitable[None]], name: str
+) -> None:
     """A call after a call stopped in flight raises NotRunningError and sends
     nothing."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock = _operational_push_lock()
 
-    async def _stopped_in_flight(_slot: int) -> None:
+    async def _stopped_in_flight(*_args: Any, **_kwargs: Any) -> None:
         push_lock._running = False
         raise DisconnectedError("stopping")
 
-    lock.clear_keycode.side_effect = _stopped_in_flight
-    ensure_connected = AsyncMock(return_value=lock)
+    mock_lock = MagicMock(**{attr: AsyncMock(side_effect=_stopped_in_flight)})
+    ensure_connected = AsyncMock(return_value=mock_lock)
     with (
         patch.object(push_lock, "_ensure_connected", ensure_connected),
         patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
     ):
-        with pytest.raises(ResultUnknownError, match="stopped during clear_keycode"):
-            await push_lock.clear_keycode(1)
+        with pytest.raises(ResultUnknownError, match=f"stopped during {name}"):
+            await call(push_lock)
         with pytest.raises(
-            NotRunningError, match="clear_keycode not possible because not running"
+            NotRunningError, match=f"{name} not possible because not running"
         ):
-            await push_lock.clear_keycode(1)
+            await call(push_lock)
 
     ensure_connected.assert_awaited_once()
-    lock.clear_keycode.assert_awaited_once_with(1)
+    getattr(mock_lock, attr).assert_awaited_once()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("attr", "call", "name"), _STOP_PATHS)
 @pytest.mark.parametrize("error", [BleakError("no link"), AuthError("bad key")])
-async def test_push_lock_keycode_stopped_while_connecting_is_not_running(
+async def test_a_call_stopped_while_connecting_is_not_running(
+    attr: str,
+    call: Callable[[PushLock], Awaitable[None]],
+    name: str,
     error: Exception,
 ) -> None:
-    push_lock, lock = _keycode_push_lock()
+    """A stop during a connect that then fails raises NotRunningError and sends
+    nothing."""
+    push_lock = _operational_push_lock()
+    mock_lock = MagicMock(**{attr: AsyncMock()})
 
     async def _stopped_while_connecting() -> Lock:
         push_lock._running = False
@@ -4072,31 +4098,32 @@ async def test_push_lock_keycode_stopped_while_connecting_is_not_running(
             ),
             patch("yalexs_ble.push.asyncio.sleep", AsyncMock()),
             pytest.raises(
-                NotRunningError,
-                match="clear_keycode not possible because not running",
+                NotRunningError, match=f"{name} not possible because not running"
             ),
         ):
-            await push_lock.clear_keycode(1)
+            await call(push_lock)
     finally:
         _AUTH_FAILURE_HISTORY.auth_success(push_lock.address)
 
     ensure_connected.assert_awaited_once()
-    lock.clear_keycode.assert_not_awaited()
+    getattr(mock_lock, attr).assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_push_lock_keycode_stopped_during_a_successful_connect_is_not_sent() -> (
-    None
-):
+@pytest.mark.parametrize(("attr", "call", "name"), _STOP_PATHS)
+async def test_a_call_stopped_during_a_successful_connect_is_not_sent(
+    attr: str, call: Callable[[PushLock], Awaitable[None]], name: str
+) -> None:
     """A stop while the connect is awaited ends the call before the command."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:7a")
     push_lock._ble_device = MagicMock()
     # The link being made has no session yet.
     push_lock._client = push_lock._get_lock_instance()
+    mock_lock = MagicMock(**{attr: AsyncMock()})
 
     async def _stopped_while_connecting() -> MagicMock:
         push_lock._cancel()
-        return lock
+        return mock_lock
 
     with (
         patch.object(
@@ -4108,24 +4135,30 @@ async def test_push_lock_keycode_stopped_during_a_successful_connect_is_not_sent
             push_lock, "_async_handle_disconnected", new_callable=AsyncMock
         ) as handle_disconnected,
         pytest.raises(
-            NotRunningError, match="clear_keycode not possible because not running"
+            NotRunningError, match=f"{name} not possible because not running"
         ),
     ):
-        await push_lock.clear_keycode(1)
+        await call(push_lock)
     await asyncio.sleep(0)
 
     handle_disconnected.assert_not_awaited()
-    lock.clear_keycode.assert_not_awaited()
+    getattr(mock_lock, attr).assert_not_awaited()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("attr", "call", "name"), _STOP_PATHS)
 @pytest.mark.parametrize("connects", [True, False], ids=["connected", "not-connected"])
-async def test_push_lock_keycode_stopped_during_a_later_connect_is_unknown(
+async def test_a_call_stopped_during_a_later_connect_is_unknown(
+    attr: str,
+    call: Callable[[PushLock], Awaitable[None]],
+    name: str,
     connects: bool,
 ) -> None:
     """A stop during a later connect raises ResultUnknownError."""
-    push_lock, lock = _keycode_push_lock()
-    lock.clear_keycode.side_effect = BleakError("link dropped after the write")
+    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:7b")
+    mock_lock = MagicMock(
+        **{attr: AsyncMock(side_effect=BleakError("link dropped after the write"))}
+    )
     attempts = 0
 
     async def _stopped_while_reconnecting() -> MagicMock:
@@ -4135,7 +4168,7 @@ async def test_push_lock_keycode_stopped_during_a_later_connect_is_unknown(
             push_lock._cancel()
             if not connects:
                 raise BleakError("no link")
-        return lock
+        return mock_lock
 
     ensure_connected = AsyncMock(side_effect=_stopped_while_reconnecting)
     with (
@@ -4143,14 +4176,14 @@ async def test_push_lock_keycode_stopped_during_a_later_connect_is_unknown(
         patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
         pytest.raises(
             ResultUnknownError,
-            match="stopped during clear_keycode; its result is unknown",
+            match=f"stopped during {name}; its result is unknown",
         ),
     ):
-        await push_lock.clear_keycode(1)
+        await call(push_lock)
     await asyncio.sleep(0)
 
     assert ensure_connected.await_count == 2
-    lock.clear_keycode.assert_awaited_once_with(1)
+    getattr(mock_lock, attr).assert_awaited_once()
 
 
 @contextmanager
@@ -4175,11 +4208,13 @@ def _stopped_during_the_cooldown_wait(
 
 
 @pytest.mark.asyncio
-async def test_push_lock_keycode_stopped_during_the_cooldown_wait_is_not_written() -> (
-    None
-):
+@pytest.mark.parametrize(("attr", "call", "name"), _STOP_PATHS)
+async def test_a_call_stopped_during_the_cooldown_wait_is_not_written(
+    attr: str, call: Callable[[PushLock], Awaitable[None]], name: str
+) -> None:
     """A stop during the cooldown wait before the write leaves the result unknown."""
-    push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:76")
+    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:7c")
+    lock, session, client = _lock_on_a_real_session(push_lock)
     push_lock._client = lock
     client.write_gatt_char = AsyncMock()
 
@@ -4188,9 +4223,9 @@ async def test_push_lock_keycode_stopped_during_the_cooldown_wait_is_not_written
         patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
         patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
-        pytest.raises(ResultUnknownError, match="stopped during clear_keycode"),
+        pytest.raises(ResultUnknownError, match=f"stopped during {name}"),
     ):
-        await push_lock.clear_keycode(1)
+        await call(push_lock)
     await asyncio.sleep(0)
 
     client.write_gatt_char.assert_not_awaited()
@@ -4231,15 +4266,17 @@ async def test_push_lock_keycode_stopped_before_a_re_send_is_not_written_again()
 
 
 @pytest.mark.asyncio
-async def test_push_lock_keycode_after_a_restart_is_written_on_a_fresh_link() -> None:
+@pytest.mark.parametrize(("attr", "call", "name"), _STOP_PATHS)
+async def test_a_call_after_a_restart_is_written_on_a_fresh_link(
+    attr: str, call: Callable[[PushLock], Awaitable[None]], name: str
+) -> None:
     """A start() before the stop's disconnect leaves the next attempt a fresh link."""
-    push_lock, old_lock, _session, old_client = _keycode_real_session(
-        "aa:bb:cc:dd:ee:78"
-    )
+    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:7d")
+    old_lock, _session, old_client = _lock_on_a_real_session(push_lock)
     old_client.write_gatt_char = AsyncMock()
     push_lock._client = old_lock
     fresh_lock = MagicMock(
-        connect=AsyncMock(), disconnect=AsyncMock(), clear_keycode=AsyncMock()
+        connect=AsyncMock(), disconnect=AsyncMock(), **{attr: AsyncMock()}
     )
     push_lock._cancel()
     with (
@@ -4253,18 +4290,22 @@ async def test_push_lock_keycode_after_a_restart_is_written_on_a_fresh_link() ->
         patch("yalexs_ble.push.asyncio.sleep", AsyncMock()),
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
     ):
-        await push_lock.clear_keycode(1)
+        await call(push_lock)
 
     old_client.write_gatt_char.assert_not_awaited()
-    fresh_lock.clear_keycode.assert_awaited_once_with(1)
+    getattr(fresh_lock, attr).assert_awaited_once()
     push_lock._cancel()
     await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
-async def test_push_lock_keycode_stopped_before_the_last_write_is_unknown() -> None:
+@pytest.mark.parametrize(("attr", "call", "name"), _STOP_PATHS)
+async def test_a_call_stopped_before_the_last_write_is_unknown(
+    attr: str, call: Callable[[PushLock], Awaitable[None]], name: str
+) -> None:
     """A stop that refuses the last attempt's write ends in ResultUnknownError."""
-    push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:79")
+    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:7e")
+    lock, session, client = _lock_on_a_real_session(push_lock)
     push_lock._client = lock
     client.write_gatt_char = AsyncMock()
     ensure_connected = AsyncMock(
@@ -4276,11 +4317,9 @@ async def test_push_lock_keycode_stopped_before_the_last_write_is_unknown() -> N
         patch.object(push_lock, "_ensure_connected", ensure_connected),
         patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
-        pytest.raises(
-            ResultUnknownError, match="stopped during clear_keycode"
-        ) as raised,
+        pytest.raises(ResultUnknownError, match=f"stopped during {name}") as raised,
     ):
-        await push_lock.clear_keycode(1)
+        await call(push_lock)
     await asyncio.sleep(0)
 
     assert isinstance(raised.value.__cause__, DisconnectedError)
@@ -4318,9 +4357,12 @@ async def test_push_lock_keycode_stopped_after_the_last_write_is_unknown(
 
     assert isinstance(raised.value.__cause__, DisconnectedError)
     assert lock.clear_keycode.await_count == DEFAULT_ATTEMPTS
-    failures = [r.getMessage() for r in caplog.records if " failed: " in r.getMessage()]
-    assert len(failures) == 1
-    assert "clear_keycode failed: ResultUnknownError" in failures[0]
+    assert _failure_lines(caplog) == [
+        (
+            logging.DEBUG,
+            f"Test Lock: clear_keycode failed: ResultUnknownError: {raised.value}",
+        )
+    ]
 
 
 @pytest.mark.asyncio
@@ -4369,11 +4411,7 @@ async def test_push_lock_command_failure_debug_line_names_the_type_and_any_messa
 
     assert raised.value is error
     assert lock.clear_keycode.await_count == DEFAULT_ATTEMPTS
-    assert [
-        (r.levelno, r.getMessage())
-        for r in caplog.records
-        if r.levelno >= logging.WARNING or " failed: " in r.getMessage()
-    ] == [(logging.DEBUG, message)]
+    assert _failure_lines(caplog) == [(logging.DEBUG, message)]
 
 
 def _timeout_of(seconds: float) -> Callable[[float], Any]:
@@ -4434,12 +4472,13 @@ async def test_push_lock_keycode_timeout_keeps_the_connection(
     timed_disconnect.assert_not_called()
     handle_disconnected.assert_not_called()
     assert client.write_gatt_char.await_count == 1
-    failures = [r.getMessage() for r in caplog.records if " failed: " in r.getMessage()]
-    assert len(failures) == 1
-    assert (
-        "set_keycode failed: TimeoutError: Test Lock: lock did not answer"
-        in failures[0]
-    )
+    assert _failure_lines(caplog) == [
+        (
+            logging.DEBUG,
+            "Test Lock: set_keycode failed: TimeoutError: "
+            "Test Lock: lock did not answer set_keycode",
+        )
+    ]
 
 
 @pytest.mark.asyncio
@@ -4604,11 +4643,7 @@ async def test_push_lock_keycode_checksum_failure_debug_line_shows_the_frame(
     ):
         await push_lock.get_keycode(200)
 
-    assert [
-        (r.levelno, r.getMessage())
-        for r in caplog.records
-        if r.levelno >= logging.WARNING or " failed: " in r.getMessage()
-    ] == [
+    assert _failure_lines(caplog) == [
         (
             logging.DEBUG,
             f"Test Lock: get_keycode failed: ResponseError: {raised.value}",
@@ -4698,11 +4733,7 @@ async def test_push_lock_keycode_failure_logs_one_debug_line(
     ):
         await push_lock.get_keycode(200)
 
-    assert [
-        (r.levelno, r.getMessage())
-        for r in caplog.records
-        if r.levelno >= logging.WARNING or " failed: " in r.getMessage()
-    ] == [
+    assert _failure_lines(caplog) == [
         (
             logging.DEBUG,
             "Test Lock: get_keycode failed: ValueError: Malformed PIN field",
@@ -5549,213 +5580,6 @@ async def test_a_lock_operation_stopped_between_attempts_is_not_sent_again() -> 
     ensure_connected.assert_awaited_once()
     mock_lock.force_lock.assert_awaited_once()
     assert push_lock.lock_status == LockStatus.LOCKING
-
-
-@pytest.mark.asyncio
-async def test_a_lock_operation_after_one_stopped_in_flight_is_not_running() -> None:
-    """A lock operation after one stopped in flight raises NotRunningError and sends
-    nothing."""
-    push_lock = _operational_push_lock()
-
-    async def _stopped_in_flight(**_: Any) -> None:
-        push_lock._running = False
-        raise DisconnectedError("stopping")
-
-    mock_lock = MagicMock(force_lock=AsyncMock(side_effect=_stopped_in_flight))
-    ensure_connected = AsyncMock(return_value=mock_lock)
-    with (
-        patch.object(push_lock, "_ensure_connected", ensure_connected),
-        patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
-    ):
-        with pytest.raises(ResultUnknownError, match="stopped during Lock operation"):
-            await push_lock.lock()
-        with pytest.raises(
-            NotRunningError, match="Lock operation not possible because not running"
-        ):
-            await push_lock.lock()
-
-    ensure_connected.assert_awaited_once()
-    mock_lock.force_lock.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("error", [BleakError("no link"), AuthError("bad key")])
-async def test_a_lock_operation_stopped_while_connecting_is_not_running(
-    error: Exception,
-) -> None:
-    """A stop after an attempt that failed to connect raises NotRunningError and sends
-    nothing."""
-    push_lock = _operational_push_lock()
-
-    async def _stopped_while_connecting() -> Lock:
-        push_lock._running = False
-        raise error
-
-    ensure_connected = AsyncMock(side_effect=_stopped_while_connecting)
-    try:
-        with (
-            patch.object(push_lock, "_ensure_connected", ensure_connected),
-            patch.object(
-                push_lock, "_async_handle_disconnected", new_callable=AsyncMock
-            ),
-            patch("yalexs_ble.push.asyncio.sleep", AsyncMock()),
-            pytest.raises(
-                NotRunningError,
-                match="Lock operation not possible because not running",
-            ),
-        ):
-            await push_lock.lock()
-    finally:
-        _AUTH_FAILURE_HISTORY.auth_success(push_lock.address)
-
-    ensure_connected.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_a_lock_operation_stopped_during_a_successful_connect_is_not_sent() -> (
-    None
-):
-    """A stop while the connect is awaited ends the operation before the command."""
-    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:7a")
-    mock_lock = MagicMock(force_lock=AsyncMock())
-
-    async def _stopped_while_connecting() -> MagicMock:
-        push_lock._cancel()
-        return mock_lock
-
-    with (
-        patch.object(
-            push_lock,
-            "_ensure_connected",
-            AsyncMock(side_effect=_stopped_while_connecting),
-        ),
-        patch.object(
-            push_lock, "_async_handle_disconnected", new_callable=AsyncMock
-        ) as handle_disconnected,
-        pytest.raises(
-            NotRunningError, match="Lock operation not possible because not running"
-        ),
-    ):
-        await push_lock.lock()
-    await asyncio.sleep(0)
-
-    handle_disconnected.assert_not_awaited()
-    mock_lock.force_lock.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("connects", [True, False], ids=["connected", "not-connected"])
-async def test_a_lock_operation_stopped_during_a_later_connect_is_unknown(
-    connects: bool,
-) -> None:
-    """A stop during a later connect raises ResultUnknownError."""
-    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:7b")
-    mock_lock = MagicMock(
-        force_lock=AsyncMock(side_effect=BleakError("link dropped after the write"))
-    )
-    attempts = 0
-
-    async def _stopped_while_reconnecting() -> MagicMock:
-        nonlocal attempts
-        attempts += 1
-        if attempts == 2:
-            push_lock._cancel()
-            if not connects:
-                raise BleakError("no link")
-        return mock_lock
-
-    ensure_connected = AsyncMock(side_effect=_stopped_while_reconnecting)
-    with (
-        patch.object(push_lock, "_ensure_connected", ensure_connected),
-        patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
-        pytest.raises(
-            ResultUnknownError,
-            match="stopped during Lock operation; its result is unknown",
-        ),
-    ):
-        await push_lock.lock()
-    await asyncio.sleep(0)
-
-    assert ensure_connected.await_count == 2
-    mock_lock.force_lock.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_a_lock_operation_stopped_during_the_cooldown_wait_is_not_written() -> (
-    None
-):
-    """A stop during the cooldown wait before the write leaves the result unknown."""
-    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:7c")
-    lock, session, client = _lock_on_a_real_session(push_lock)
-    push_lock._client = lock
-    client.write_gatt_char = AsyncMock()
-
-    with (
-        _stopped_during_the_cooldown_wait(push_lock, session),
-        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
-        patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
-        pytest.raises(ResultUnknownError, match="stopped during Lock operation"),
-    ):
-        await push_lock.lock()
-    await asyncio.sleep(0)
-
-    client.write_gatt_char.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_a_lock_operation_after_a_restart_is_written_on_a_fresh_link() -> None:
-    """A start() before the stop's disconnect leaves the next attempt a fresh link."""
-    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:7d")
-    old_lock, _session, old_client = _lock_on_a_real_session(push_lock)
-    old_client.write_gatt_char = AsyncMock()
-    push_lock._client = old_lock
-    fresh_lock = MagicMock(
-        connect=AsyncMock(), disconnect=AsyncMock(), force_lock=AsyncMock()
-    )
-    push_lock._cancel()
-    with (
-        patch("yalexs_ble.push.get_device", AsyncMock(return_value=None)),
-        patch.object(push_lock, "_schedule_future_update_with_debounce"),
-    ):
-        await push_lock.start()
-
-    with (
-        patch.object(push_lock, "_get_lock_instance", return_value=fresh_lock),
-        patch("yalexs_ble.push.asyncio.sleep", AsyncMock()),
-    ):
-        await push_lock.lock()
-
-    old_client.write_gatt_char.assert_not_awaited()
-    fresh_lock.force_lock.assert_awaited_once()
-    push_lock._cancel()
-    await asyncio.sleep(0)
-
-
-@pytest.mark.asyncio
-async def test_a_lock_operation_stopped_before_the_last_write_is_unknown() -> None:
-    """A stop that refuses the last attempt's write ends in ResultUnknownError."""
-    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:7e")
-    lock, session, client = _lock_on_a_real_session(push_lock)
-    push_lock._client = lock
-    client.write_gatt_char = AsyncMock()
-    ensure_connected = AsyncMock(
-        side_effect=[*[BleakError("no link")] * (DEFAULT_ATTEMPTS - 1), lock]
-    )
-
-    with (
-        _stopped_during_the_cooldown_wait(push_lock, session),
-        patch.object(push_lock, "_ensure_connected", ensure_connected),
-        patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
-        pytest.raises(
-            ResultUnknownError, match="stopped during Lock operation"
-        ) as raised,
-    ):
-        await push_lock.lock()
-    await asyncio.sleep(0)
-
-    assert isinstance(raised.value.__cause__, DisconnectedError)
-    assert ensure_connected.await_count == DEFAULT_ATTEMPTS
-    client.write_gatt_char.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -9679,8 +9503,9 @@ async def test_push_status_poll_logs_once_on_no_answer(
 
     error = f"Test Lock: lock did not answer {name}"
     assert str(raised.value) == error
-    failures = [r.getMessage() for r in caplog.records if " failed: " in r.getMessage()]
-    assert failures == [f"Test Lock: {name} failed: TimeoutError: {error}"]
+    assert _failure_lines(caplog) == [
+        (logging.DEBUG, f"Test Lock: {name} failed: TimeoutError: {error}")
+    ]
 
 
 @pytest.mark.asyncio

@@ -1208,14 +1208,12 @@ class PushLock:
     @retry_bluetooth_connection_error(lock_operation=True)
     async def _execute_lock_operation(self, operation: _LockOperation) -> None:
         """Execute a lock operation."""
-        if not self._running:
-            raise self._stopped_error("Lock operation")
+        self._raise_if_stopped("Lock operation")
         op_attr = operation.op_attr
         _LOGGER.debug("%s: Starting %s", self.name, op_attr)
         try:
             lock = await self._ensure_connected()
-            if not self._running:
-                raise self._stopped_error("Lock operation")  # noqa: TRY301
+            self._raise_if_stopped("Lock operation")
             self._command_may_have_reached_lock = True
             self._end_a_retry_under_precedence(self._operation_failure)
             self._cancel_future_update()
@@ -1403,11 +1401,9 @@ class PushLock:
     ) -> _T | TimeoutError:
         """Run one attempt; a TimeoutError from the command's wait is returned."""
         # Not reconnected to resend after a stop.
-        if not self._running:
-            raise self._stopped_error(name)
+        self._raise_if_stopped(name)
         lock = await self._ensure_connected()
-        if not self._running:
-            raise self._stopped_error(name)
+        self._raise_if_stopped(name)
         self._command_may_have_reached_lock = True
         try:
             result = await operation(lock)
@@ -1417,6 +1413,11 @@ class PushLock:
         self._record_auth_success()
         self._complete_operation(time.monotonic())
         return result
+
+    def _raise_if_stopped(self, name: str) -> None:
+        """Raise the stopped error for name when the PushLock is not running."""
+        if not self._running:
+            raise self._stopped_error(name)
 
     def _stopped_error(self, name: str) -> NotRunningError | ResultUnknownError:
         """Return the error for a call stopped before or during name."""
