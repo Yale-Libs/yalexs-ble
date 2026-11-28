@@ -1376,7 +1376,7 @@ class PushLock:
     async def _run_on_lock(
         self, name: str, operation: Callable[[Lock], Awaitable[_T]]
     ) -> _T:
-        """Run a command that moves no motor; a failure is logged once at warning."""
+        """Run a command that moves no motor; a failure is logged once at debug."""
         self._command_may_have_reached_lock = False
         try:
             try:
@@ -1389,13 +1389,9 @@ class PushLock:
                 raise TimeoutError(  # noqa: TRY301
                     f"{self.name}: lock did not answer {name}"
                 ) from outcome
-        except NotRunningError:
-            raise
         except Exception as err:
-            # A ResponseError's message can hold the rejected frame's hex.
-            message = "" if isinstance(err, ResponseError) else str(err)
-            detail = f": {message}" if message else ""
-            _LOGGER.warning(
+            detail = f": {err}" if str(err) else ""
+            _LOGGER.debug(
                 "%s: %s failed: %s%s", self.name, name, type(err).__name__, detail
             )
             raise

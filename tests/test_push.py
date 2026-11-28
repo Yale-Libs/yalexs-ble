@@ -3954,23 +3954,25 @@ async def test_push_lock_keycode_error_propagates_without_retry() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("method", "args"),
+    ("method", "args", "name"),
     [
-        ("get_keycode", (1,)),
-        ("set_keycode", (1, "135790")),
-        ("clear_keycode", (1,)),
-        ("get_status", (StatusType.RTC,)),
+        ("get_keycode", (1,), "get_keycode"),
+        ("set_keycode", (1, "135790"), "set_keycode"),
+        ("clear_keycode", (1,), "clear_keycode"),
+        ("get_status", (StatusType.RTC,), f"get_status 0x{StatusType.RTC:02X}"),
     ],
 )
 async def test_push_lock_commands_require_running(
     method: str,
     args: tuple[object, ...],
+    name: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    """A call on a PushLock that is not running logs its failure at DEBUG."""
     push_lock, _ = _keycode_push_lock()
     push_lock._running = False
     with (
-        caplog.at_level(logging.INFO, logger="yalexs_ble.push"),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
         patch.object(
             push_lock, "_ensure_connected", new_callable=AsyncMock
         ) as ensure_connected,
@@ -3979,7 +3981,16 @@ async def test_push_lock_commands_require_running(
         await getattr(push_lock, method)(*args)
     assert isinstance(raised.value, YaleXSBLEError)
     ensure_connected.assert_not_awaited()
-    assert not caplog.records
+    assert [
+        (r.levelno, r.getMessage())
+        for r in caplog.records
+        if r.levelno >= logging.WARNING or " failed: " in r.getMessage()
+    ] == [
+        (
+            logging.DEBUG,
+            f"{push_lock.name}: {name} failed: NotRunningError: {raised.value}",
+        )
+    ]
 
 
 @pytest.mark.asyncio
@@ -3995,7 +4006,7 @@ async def test_push_lock_keycode_stopped_in_flight_is_not_sent_again(
     lock.clear_keycode.side_effect = _stopped_in_flight
     ensure_connected = AsyncMock(return_value=lock)
     with (
-        caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
         patch.object(push_lock, "_ensure_connected", ensure_connected),
         patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
         pytest.raises(
@@ -4007,9 +4018,9 @@ async def test_push_lock_keycode_stopped_in_flight_is_not_sent_again(
     assert isinstance(raised.value, YaleXSBLEError)
     ensure_connected.assert_awaited_once()
     lock.clear_keycode.assert_awaited_once_with(1)
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 1
-    assert "clear_keycode failed: ResultUnknownError" in warnings[0].getMessage()
+    failures = [r.getMessage() for r in caplog.records if " failed: " in r.getMessage()]
+    assert len(failures) == 1
+    assert "clear_keycode failed: ResultUnknownError" in failures[0]
 
 
 @pytest.mark.asyncio
@@ -4295,7 +4306,7 @@ async def test_push_lock_keycode_stopped_after_the_last_write_is_unknown(
 
     lock.clear_keycode.side_effect = _stopped_in_flight_on_the_last_attempt
     with (
-        caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
         patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
         patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
         pytest.raises(
@@ -4307,9 +4318,9 @@ async def test_push_lock_keycode_stopped_after_the_last_write_is_unknown(
 
     assert isinstance(raised.value.__cause__, DisconnectedError)
     assert lock.clear_keycode.await_count == DEFAULT_ATTEMPTS
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 1
-    assert "clear_keycode failed: ResultUnknownError" in warnings[0].getMessage()
+    failures = [r.getMessage() for r in caplog.records if " failed: " in r.getMessage()]
+    assert len(failures) == 1
+    assert "clear_keycode failed: ResultUnknownError" in failures[0]
 
 
 @pytest.mark.asyncio
@@ -4343,13 +4354,13 @@ async def test_push_lock_keycode_disconnects_on_a_running_lock_keep_their_type()
     ],
     ids=["no-message", "message"],
 )
-async def test_push_lock_command_failure_warning_names_the_type_and_any_message(
+async def test_push_lock_command_failure_debug_line_names_the_type_and_any_message(
     error: EOFError, message: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     push_lock, lock = _keycode_push_lock()
     lock.clear_keycode.side_effect = error
     with (
-        caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
         patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
         patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
         pytest.raises(EOFError) as raised,
@@ -4361,8 +4372,8 @@ async def test_push_lock_command_failure_warning_names_the_type_and_any_message(
     assert [
         (r.levelno, r.getMessage())
         for r in caplog.records
-        if r.levelno >= logging.WARNING
-    ] == [(logging.WARNING, message)]
+        if r.levelno >= logging.WARNING or " failed: " in r.getMessage()
+    ] == [(logging.DEBUG, message)]
 
 
 def _timeout_of(seconds: float) -> Callable[[float], Any]:
@@ -4397,7 +4408,7 @@ async def test_push_lock_keycode_timeout_keeps_the_connection(
     client.write_gatt_char = AsyncMock()
 
     with (
-        caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
         patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
         patch.object(
             push_lock, "_async_handle_disconnected", new_callable=AsyncMock
@@ -4423,11 +4434,11 @@ async def test_push_lock_keycode_timeout_keeps_the_connection(
     timed_disconnect.assert_not_called()
     handle_disconnected.assert_not_called()
     assert client.write_gatt_char.await_count == 1
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 1
+    failures = [r.getMessage() for r in caplog.records if " failed: " in r.getMessage()]
+    assert len(failures) == 1
     assert (
         "set_keycode failed: TimeoutError: Test Lock: lock did not answer"
-        in warnings[0].getMessage()
+        in failures[0]
     )
 
 
@@ -4575,7 +4586,7 @@ async def test_push_lock_keycode_late_answer_is_taken_by_the_next_clear() -> Non
 
 
 @pytest.mark.asyncio
-async def test_push_lock_keycode_checksum_failure_warning_omits_the_frame(
+async def test_push_lock_keycode_checksum_failure_debug_line_shows_the_frame(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:35")
@@ -4586,16 +4597,22 @@ async def test_push_lock_keycode_checksum_failure_warning_omits_the_frame(
     )
 
     with (
-        caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
         patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
         patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
-        pytest.raises(ResponseError, match=corrupt.hex()),
+        pytest.raises(ResponseError, match=corrupt.hex()) as raised,
     ):
         await push_lock.get_keycode(200)
 
-    warnings = [r for r in caplog.records if r.name == "yalexs_ble.push"]
-    assert [r.getMessage() for r in warnings] == [
-        "Test Lock: get_keycode failed: ResponseError"
+    assert [
+        (r.levelno, r.getMessage())
+        for r in caplog.records
+        if r.levelno >= logging.WARNING or " failed: " in r.getMessage()
+    ] == [
+        (
+            logging.DEBUG,
+            f"Test Lock: get_keycode failed: ResponseError: {raised.value}",
+        )
     ]
 
 
@@ -4665,7 +4682,7 @@ async def test_push_lock_keycode_holds_auth_success_until_it_can_publish(
 
 
 @pytest.mark.asyncio
-async def test_push_lock_keycode_failure_logs_one_warning_without_the_pin(
+async def test_push_lock_keycode_failure_logs_one_debug_line(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:32")
@@ -4675,16 +4692,22 @@ async def test_push_lock_keycode_failure_logs_one_warning_without_the_pin(
     )
 
     with (
-        caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
         patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
         pytest.raises(ValueError, match="Malformed PIN field"),
     ):
         await push_lock.get_keycode(200)
 
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warnings) == 1
-    assert "get_keycode" in warnings[0].getMessage()
-    assert "135790" not in warnings[0].getMessage()
+    assert [
+        (r.levelno, r.getMessage())
+        for r in caplog.records
+        if r.levelno >= logging.WARNING or " failed: " in r.getMessage()
+    ] == [
+        (
+            logging.DEBUG,
+            "Test Lock: get_keycode failed: ValueError: Malformed PIN field",
+        )
+    ]
 
 
 def _log_record(log_type: int, index: int = 0) -> bytes:
@@ -9636,18 +9659,18 @@ def _record_and_answer(
         ("get_status", (0x0A,), "get_status 0x0A"),
     ],
 )
-async def test_push_status_poll_warns_once_on_no_answer(
+async def test_push_status_poll_logs_once_on_no_answer(
     method: str,
     args: tuple[int, ...],
     name: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """One warning names the command and status type and says it was not answered."""
+    """One debug line names the command and status type and says it was not answered."""
     push_lock, lock, _session, client = _keycode_real_session("aa:bb:cc:dd:ee:37")
     client.write_gatt_char = AsyncMock()
 
     with (
-        caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
         patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.01)),
         pytest.raises(TimeoutError) as raised,
@@ -9656,8 +9679,8 @@ async def test_push_status_poll_warns_once_on_no_answer(
 
     error = f"Test Lock: lock did not answer {name}"
     assert str(raised.value) == error
-    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
-    assert warnings == [f"Test Lock: {name} failed: TimeoutError: {error}"]
+    failures = [r.getMessage() for r in caplog.records if " failed: " in r.getMessage()]
+    assert failures == [f"Test Lock: {name} failed: TimeoutError: {error}"]
 
 
 @pytest.mark.asyncio
