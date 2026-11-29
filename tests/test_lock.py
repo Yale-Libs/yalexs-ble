@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import gc
 import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -2600,6 +2601,252 @@ async def test_sync_rtc_writes_at_its_moment_and_set_rtc_at_once(
         rtc_write.times.request_written,
         rtc_write.times.reply_received,
     ) == pytest.approx((written_at, written_at + 0.35))
+
+
+# CLOCK_WRITE_ACK with its checksum broken, so the session rejects it and tries again.
+CORRUPT_CLOCK_WRITE_ACK = bytes(
+    [*CLOCK_WRITE_ACK[:3], CLOCK_WRITE_ACK[3] ^ 0x01, *CLOCK_WRITE_ACK[4:]]
+)
+CLOCK_KEY = bytes(range(16))
+
+
+def _keyed_lock() -> tuple[Lock, Session, Callable[[bytes], bytes]]:
+    """Return a Lock on a real Session keyed with CLOCK_KEY, and the lock's decryption
+    of a written frame.
+    """
+    lock = _make_lock()
+    client = MagicMock(is_connected=True)
+    session = Session(
+        client, "mylock", asyncio.Lock(), set(), lock._internal_state_callback
+    )
+    session.set_key(CLOCK_KEY)
+    lock.client = client
+    lock.session = session
+    lock.secure_session = MagicMock()
+    lock_decryptor = Cipher(algorithms.AES(CLOCK_KEY), modes.CBC(bytes(16))).decryptor()
+    return lock, session, lambda frame: lock_decryptor.update(frame[:16]) + frame[16:]
+
+
+def _lock_encryptor() -> Callable[[bytes], bytes]:
+    """Return a function that encrypts frames as the lock keyed with CLOCK_KEY does."""
+    encryptor = Cipher(algorithms.AES(CLOCK_KEY), modes.CBC(bytes(16))).encryptor()
+    return lambda frame: encryptor.update(frame[:16]) + frame[16:]
+
+
+def _clock_frame(session: Session, second: int) -> bytes:
+    """The unencrypted SetRTC frame for second, with its checksum."""
+    frame = session.build_command(Commands.SETRTC)
+    frame[0x04:0x08] = second.to_bytes(4, "little")
+    session._write_checksum(frame)
+    return bytes(frame)
+
+
+@pytest.mark.asyncio
+async def test_a_sync_rtc_re_send_holds_the_second_for_its_own_moment(
+    host_clock: HostClock,
+) -> None:
+    """A write re-sent after a frame that fails validation holds the second for its
+    own moment.
+    """
+    lock, session, decrypt_at_the_lock = _keyed_lock()
+    encrypt_at_the_lock = _lock_encryptor()
+    host_clock.now = 1000.3
+    replies = [CORRUPT_CLOCK_WRITE_ACK, CLOCK_WRITE_ACK]
+    at_the_lock: list[tuple[float, bytes]] = []
+
+    async def write_gatt_char(_char: object, frame: bytes, _response: bool) -> None:
+        at_the_lock.append((host_clock.now, decrypt_at_the_lock(frame)))
+        host_clock.advance(0.35)
+        session._notify(0, bytearray(encrypt_at_the_lock(replies.pop(0))))
+
+    session.client.write_gatt_char = write_gatt_char
+
+    rtc_write = await lock.sync_rtc()
+
+    assert [frame for _, frame in at_the_lock] == [
+        _clock_frame(session, 1001),
+        _clock_frame(session, 1002),
+    ]
+    assert [at for at, _ in at_the_lock] == pytest.approx([1001.0, 1002.0])
+    assert rtc_write.second == 1002
+    assert (
+        rtc_write.times.request_written,
+        rtc_write.times.reply_received,
+    ) == pytest.approx((1002.0, 1002.35))
+
+
+def _stop_waits_at_their_due_call(
+    host_clock: HostClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Patch the sleep so a wait reaching a due call makes that call and then pends."""
+    clock_sleep = asyncio.sleep
+
+    async def sleep(delay: float) -> None:
+        # A wait still running when the frame arrives never ends on its own.
+        if host_clock.due and host_clock.due[0][0] <= host_clock.now + delay:
+            host_clock.advance(host_clock.due[0][0] - host_clock.now)
+            await asyncio.Event().wait()
+        await clock_sleep(delay)
+
+    monkeypatch.setattr("yalexs_ble.session.asyncio.sleep", sleep)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply_at", "sleep_ends_at_the_reply", "reply_received"),
+    [
+        pytest.param(1001.6, True, 1001.6, id="during-the-wait-for-the-moment"),
+        pytest.param(1002.0, False, 1002.0, id="at-the-moment-before-the-write"),
+    ],
+)
+async def test_a_reply_before_the_re_send_is_written_completes_the_sync_rtc(
+    host_clock: HostClock,
+    monkeypatch: pytest.MonkeyPatch,
+    reply_at: float,
+    sleep_ends_at_the_reply: bool,
+    reply_received: float,
+) -> None:
+    """The first write's reply arriving before the re-send is written ends the call."""
+    lock, session = _connected_lock()
+    host_clock.now = 1000.3
+    host_clock.due.append(
+        (reply_at, lambda: session._notify(0, bytearray(CLOCK_WRITE_ACK)))
+    )
+    if sleep_ends_at_the_reply:
+        _stop_waits_at_their_due_call(host_clock, monkeypatch)
+    writes: list[tuple[float, bytes]] = []
+
+    async def write_gatt_char(_char: object, frame: bytes, _response: bool) -> None:
+        writes.append((host_clock.now, bytes(frame)))
+        host_clock.advance(0.35)
+        session._notify(0, bytearray(CORRUPT_CLOCK_WRITE_ACK))
+
+    session.client.write_gatt_char = write_gatt_char
+
+    rtc_write = await lock.sync_rtc()
+
+    ((at, frame),) = writes
+    assert at == pytest.approx(1001.0)
+    assert frame[0x04:0x08] == (1001).to_bytes(4, "little")
+    assert rtc_write.second == 1001
+    assert (
+        rtc_write.times.request_written,
+        rtc_write.times.reply_received,
+    ) == pytest.approx((1001.0, reply_received))
+    # One pass of the loop lets a cancelled prepare end, and none outlives the call.
+    await asyncio.sleep(0)
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_ended_during_its_wait_for_the_moment_writes_nothing(
+    host_clock: HostClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An attempt ended during a re-send's wait for its moment writes nothing.
+
+    A frame that fails validation ends it, and the next attempt writes the second
+    for its own moment.
+    """
+    lock, session, decrypt_at_the_lock = _keyed_lock()
+    encrypt_at_the_lock = _lock_encryptor()
+    host_clock.now = 1000.3
+    host_clock.due.append(
+        (
+            1001.6,
+            lambda: session._notify(
+                0, bytearray(encrypt_at_the_lock(CORRUPT_CLOCK_WRITE_ACK))
+            ),
+        )
+    )
+    _stop_waits_at_their_due_call(host_clock, monkeypatch)
+    replies = [CORRUPT_CLOCK_WRITE_ACK, CLOCK_WRITE_ACK]
+    at_the_lock: list[tuple[float, bytes]] = []
+
+    async def write_gatt_char(_char: object, frame: bytes, _response: bool) -> None:
+        at_the_lock.append((host_clock.now, decrypt_at_the_lock(frame)))
+        host_clock.advance(0.35)
+        session._notify(0, bytearray(encrypt_at_the_lock(replies.pop(0))))
+
+    session.client.write_gatt_char = write_gatt_char
+
+    rtc_write = await lock.sync_rtc()
+
+    assert [frame for _, frame in at_the_lock] == [
+        _clock_frame(session, 1001),
+        _clock_frame(session, 1002),
+    ]
+    assert [at for at, _ in at_the_lock] == pytest.approx([1001.0, 1002.0])
+    assert rtc_write.second == 1002
+    assert (
+        rtc_write.times.request_written,
+        rtc_write.times.reply_received,
+    ) == pytest.approx((1002.0, 1002.35))
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("host_clock")
+async def test_a_sync_rtc_re_send_past_the_last_second_raises_and_is_not_written() -> (
+    None
+):
+    """A re-send whose second does not fit four unsigned bytes raises ValueError."""
+    lock, session = _connected_lock()
+    session.client.write_gatt_char = _answered_by(session, CORRUPT_CLOCK_WRITE_ACK)
+
+    with pytest.raises(ValueError, match=r"\(0 to 0xFFFFFFFF\): 4294967296$"):
+        await lock.sync_rtc(offset=0xFFFFFFFF - HOST_START - 0.5)
+
+    assert session.client.write_gatt_char.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("host_clock")
+async def test_a_re_send_that_fails_as_the_reply_arrives_logs_nothing() -> None:
+    """The reply completes the call, and the re-send's failed prepare is not logged."""
+    lock, session = _connected_lock()
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+
+    async def write_gatt_char(_char: object, _frame: bytes, _response: bool) -> None:
+        session._notify(0, bytearray(CORRUPT_CLOCK_WRITE_ACK))
+        # Delivered in the loop pass in which the re-send's prepare raises.
+        loop.call_soon(session._notify, 0, bytearray(CLOCK_WRITE_ACK))
+
+    session.client.write_gatt_char = AsyncMock(side_effect=write_gatt_char)
+
+    try:
+        rtc_write = await lock.sync_rtc(offset=0xFFFFFFFF - HOST_START - 0.5)
+        gc.collect()
+    finally:
+        loop.set_exception_handler(None)
+
+    assert rtc_write.second == 0xFFFFFFFF
+    assert session.client.write_gatt_char.await_count == 1
+    assert unhandled == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("host_clock")
+async def test_a_set_rtc_re_send_writes_the_first_frame_again() -> None:
+    """A set_rtc re-send after a frame that fails validation is the first frame, byte
+    for byte.
+    """
+    lock, session, decrypt_at_the_lock = _keyed_lock()
+    encrypt_at_the_lock = _lock_encryptor()
+    replies = [CORRUPT_CLOCK_WRITE_ACK, CLOCK_WRITE_ACK]
+    writes: list[bytes] = []
+
+    async def write_gatt_char(_char: object, frame: bytes, _response: bool) -> None:
+        writes.append(bytes(frame))
+        session._notify(0, bytearray(encrypt_at_the_lock(replies.pop(0))))
+
+    session.client.write_gatt_char = write_gatt_char
+
+    await lock.set_rtc(1003)
+
+    first, second = writes
+    assert second == first
+    assert decrypt_at_the_lock(first) == _clock_frame(session, 1003)
 
 
 @pytest.mark.asyncio

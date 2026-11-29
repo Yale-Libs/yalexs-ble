@@ -219,10 +219,13 @@ class Session:
         command: bytearray,
         command_name: str,
         response_matcher: Callable[[bytes], bool] | None = None,
+        prepare: Callable[[bytearray], Awaitable[None]] | None = None,
     ) -> tuple[bytes, ExchangeTimes]:
         """Write under the lock."""
         async with self._lock:
-            return await self._locked_write(command, command_name, response_matcher)
+            return await self._locked_write(
+                command, command_name, response_matcher, prepare
+            )
 
     def _disarm_wait(self) -> asyncio.Future[bytes] | None:
         """Disarm the solicited wait and return its future, if one was armed.
@@ -400,10 +403,13 @@ class Session:
         command: bytearray,
         command_name: str,
         response_matcher: Callable[[bytes], bool] | None = None,
+        prepare: Callable[[bytearray], Awaitable[None]] | None = None,
     ) -> tuple[bytes, ExchangeTimes]:
         if not self.client.is_connected:
             raise BleakError("disconnected")
-        self._encrypt_command(command, command_name)
+        frame = command
+        if prepare is None:
+            self._encrypt_command(command, command_name)
 
         future: asyncio.Future[bytes] | None = None
         try:
@@ -413,19 +419,30 @@ class Session:
                 future = self.loop.create_future()
                 self._notify_future = future
                 self._notify_matcher = response_matcher
-                _LOGGER.debug(
-                    "%s: Writing command to %s: %s",
-                    self.name,
-                    self.write_characteristic,
-                    command.hex(),
-                )
-                _LOGGER.debug("%s: Waiting for response", self.name)
                 async with util.asyncio_timeout(RESPONSE_TIMEOUT):
                     try:
-                        request_written = time()
-                        await self.client.write_gatt_char(
-                            self.write_characteristic, command, True
-                        )
+                        if attempt and prepare is not None:
+                            await self._prepare_unless_answered(
+                                command, prepare, future
+                            )
+                        if not future.done():
+                            if prepare is not None:
+                                # A copy is encrypted, so the command keeps the
+                                # unencrypted bytes that a re-send's prepare starts
+                                # from and the caller reads.
+                                frame = bytearray(command)
+                                self._encrypt_command(frame, command_name)
+                            _LOGGER.debug(
+                                "%s: Writing command to %s: %s",
+                                self.name,
+                                self.write_characteristic,
+                                frame.hex(),
+                            )
+                            _LOGGER.debug("%s: Waiting for response", self.name)
+                            request_written = time()
+                            await self.client.write_gatt_char(
+                                self.write_characteristic, frame, True
+                            )
                         result = await future
                         reply_received = time()
                     except ResponseError:
@@ -625,6 +642,26 @@ class Session:
             # it means a battery pull is required to recover.
             await asyncio.sleep(remaining)
 
+    async def _prepare_unless_answered(
+        self,
+        command: bytearray,
+        prepare: Callable[[bytearray], Awaitable[None]],
+        answer: asyncio.Future[bytes],
+    ) -> None:
+        """Run prepare on a copy of command, kept unless answer is done by then."""
+        filled = bytearray(command)
+        prepared = asyncio.ensure_future(prepare(filled))
+        try:
+            await asyncio.wait((prepared, answer), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # cancel() also marks a finished prepare's exception as retrieved.
+            prepared.cancel()
+        if answer.done():
+            return
+        prepared.result()
+        self._write_checksum(filled)
+        command[:] = filled
+
     def _raise_for_bleak_error(self, err: BleakError) -> None:
         """Raise AuthError or DisconnectedError for a BleakError that means one."""
         if self._first_request and util.is_key_error(err):
@@ -689,14 +726,18 @@ class Session:
         """Execute command as execute() does; also return the times of its exchange.
 
         prepare, when given, is awaited with the command after the cooldown and
-        before its checksum is written. prepare runs before the session's write
-        lock is taken, so a command holding the write lock at that moment delays
-        the frame past the moment prepare chose. For a command written more than
-        once, request_written is of the last write before the reply.
+        before its checksum is written, and with a copy of the command before each
+        re-send. A command given a prepare is left holding the unencrypted bytes of
+        its last write. The first prepare runs before the session's write lock is
+        taken, so a command holding the write lock at that moment delays the frame
+        past the moment prepare chose. For a command written more than once,
+        request_written is of the last write before the reply.
         """
         try:
             async with self._command_scope(command, prepare=prepare):
-                return await self._write(command, command_name, response_matcher)
+                return await self._write(
+                    command, command_name, response_matcher, prepare
+                )
         except BleakError as err:
             self._raise_for_bleak_error(err)
             raise

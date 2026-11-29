@@ -1054,10 +1054,8 @@ class Lock:
         validate_rtc_offset(offset)
         assert self.session is not None  # nosec
         session = self.session
-        written: int | None = None
 
         async def fill_the_second_at_its_moment(command: bytearray) -> None:
-            nonlocal written
             seconds = math.ceil(time() + offset + RTC_SEND_LEAD)
             while True:
                 validate_rtc_time(seconds)
@@ -1068,16 +1066,15 @@ class Lock:
                 # write moves to the next second.
                 seconds += 1
             command[0x04:0x08] = util._int_to_bytes(seconds, 4)
-            written = seconds
-            _LOGGER.debug("%s: Setting the clock to %d", self.name, seconds)
+            _LOGGER.debug(
+                "%s: Chose the second %d for the clock write", self.name, seconds
+            )
 
+        command = session.build_command(Commands.SETRTC)
         times = await self._write_rtc(
-            session.build_command(Commands.SETRTC),
-            "sync_rtc",
-            prepare=fill_the_second_at_its_moment,
+            command, "sync_rtc", prepare=fill_the_second_at_its_moment
         )
-        assert written is not None  # nosec
-        return RtcWrite(written, times)
+        return RtcWrite(util._bytes_to_int(command[0x04:0x08]), times)
 
     @raise_if_not_connected
     async def set_rtc(self, timestamp: int) -> RtcWrite:
