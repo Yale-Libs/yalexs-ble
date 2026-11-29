@@ -41,19 +41,28 @@ from .const import (
     LockState,
     LockStateValue,
     LockStatus,
+    StatusReply,
 )
-from .lock import ActivityLogOverrunError, Lock, validate_keycode_slot
+from .lock import (
+    ActivityLogOverrunError,
+    Lock,
+    validate_keycode_slot,
+    validate_status_type,
+)
 from .session import (
     AuthError,
     BluetoothError,
     DisconnectedError,
     NoAdvertisementError,
+    NotRunningError,
     OperationFailedError,
     OperationIncompleteError,
     ResponseError,
+    ResultUnknownError,
     YaleXSBLEError,
 )
 from .util import (
+    _exc_cause,
     asyncio_timeout,
     encode_keycode_pin,
     is_disconnected_error,
@@ -769,7 +778,9 @@ class PushLock:
                     asked = True
             except (TimeoutError, *RETRYABLE_EXCEPTIONS) as ex:
                 # The cycle at the floor's end retries and reports the link.
-                _LOGGER.debug("%s: Keep-alive read failed: %s", self.name, ex)
+                _LOGGER.debug(
+                    "%s: Keep-alive status poll failed: %s", self.name, _exc_cause(ex)
+                )
                 return
             if asked:
                 # A request, so the floor check and the keep-alive count from it.
@@ -883,7 +894,9 @@ class PushLock:
 
     async def _async_handle_disconnected(self, exc: Exception) -> None:
         """Clean up after a disconnect."""
-        _LOGGER.debug("%s: Disconnected due to %s, cleaning up", self.name, exc)
+        _LOGGER.debug(
+            "%s: Disconnected due to %s, cleaning up", self.name, _exc_cause(exc)
+        )
         if self._connect_lock.locked():
             _LOGGER.error(
                 "%s: Disconnected while connection was in progress, ignoring",
@@ -931,7 +944,9 @@ class PushLock:
                 await self._client.connect(max_attempts)
             except BaseException as ex:  # Might be cancelled
                 _LOGGER.debug(
-                    "%s: Failed to connect due to %s, forcing disconnect", self.name, ex
+                    "%s: Failed to connect due to %s, forcing disconnect",
+                    self.name,
+                    _exc_cause(ex),
                 )
                 try:
                     await self._client.disconnect()
@@ -978,6 +993,7 @@ class PushLock:
         self._operation_issued_at = NEVER_TIME
         self._operation_answered = False
         self._operation_failure = None
+        self._command_may_have_reached_lock = False
 
     @operation_lock
     async def _run_lock_operation(self, operation: _LockOperation) -> None:
@@ -986,14 +1002,17 @@ class PushLock:
         self._operation_outcome = None
         self._operation_answered = False
         self._operation_failure = None
+        self._command_may_have_reached_lock = False
         self._operation_in_flight = True
         # Taken under the operation lock, so a command queued behind another
         # counts from when it runs.
         self._operation_issued_at = time.monotonic()
         try:
             await self._execute_lock_operation(operation)
-        except Exception:
+        except Exception as err:
             self._operation_outcome = LockStatus.UNKNOWN
+            if isinstance(err, DisconnectedError) and not self._running:
+                raise self._stopped_error("Lock operation") from err
             raise
         finally:
             self._finalize_operation()
@@ -1189,14 +1208,13 @@ class PushLock:
     @retry_bluetooth_connection_error(lock_operation=True)
     async def _execute_lock_operation(self, operation: _LockOperation) -> None:
         """Execute a lock operation."""
-        if not self._running:
-            raise RuntimeError(
-                f"{self.name}: Lock operation not possible because not running"
-            )
+        self._raise_if_stopped("Lock operation")
         op_attr = operation.op_attr
         _LOGGER.debug("%s: Starting %s", self.name, op_attr)
         try:
             lock = await self._ensure_connected()
+            self._raise_if_stopped("Lock operation")
+            self._command_may_have_reached_lock = True
             self._end_a_retry_under_precedence(self._operation_failure)
             self._cancel_future_update()
             # Opened before the write: a status handled while the write is
@@ -1220,7 +1238,7 @@ class PushLock:
             _LOGGER.debug(
                 "%s: Failed to execute lock operation due to %s",
                 self.name,
-                ex,
+                _exc_cause(ex),
             )
             raise
         _LOGGER.debug("%s: Finished %s", self.name, op_attr)
@@ -1318,7 +1336,7 @@ class PushLock:
             _LOGGER.debug(
                 "%s: Failed to execute set auto lock operation due to %s",
                 self.name,
-                ex,
+                _exc_cause(ex),
             )
             raise
         self._complete_operation(time.monotonic())
@@ -1344,23 +1362,34 @@ class PushLock:
         validate_keycode_slot(slot)
         await self._run_on_lock("clear_keycode", lambda lock: lock.clear_keycode(slot))
 
+    async def get_status(self, status_type: int) -> StatusReply:
+        """Send a status poll for one status type and return its value and times."""
+        validate_status_type(status_type)
+        return await self._run_on_lock(
+            f"get_status 0x{status_type:02X}",
+            lambda lock: lock.get_status(status_type),
+        )
+
     @operation_lock
     async def _run_on_lock(
         self, name: str, operation: Callable[[Lock], Awaitable[_T]]
     ) -> _T:
-        """Run a command that moves no motor; a failure is logged once at warning."""
-        if not self._running:
-            raise RuntimeError(f"{self.name}: {name} not possible because not running")
+        """Run a command that moves no motor; a failure is logged once at debug."""
+        self._command_may_have_reached_lock = False
         try:
-            outcome = await self._attempt_on_lock(name, operation)
+            try:
+                outcome = await self._attempt_on_lock(name, operation)
+            except DisconnectedError as err:
+                if self._running:
+                    raise
+                raise self._stopped_error(name) from err
             if isinstance(outcome, TimeoutError):
                 raise TimeoutError(  # noqa: TRY301
                     f"{self.name}: lock did not answer {name}"
                 ) from outcome
         except Exception as err:
-            # A ResponseError's message can hold the rejected frame's hex.
-            detail = "" if isinstance(err, ResponseError) else f": {err}"
-            _LOGGER.warning(
+            detail = f": {err}" if str(err) else ""
+            _LOGGER.debug(
                 "%s: %s failed: %s%s", self.name, name, type(err).__name__, detail
             )
             raise
@@ -1372,11 +1401,10 @@ class PushLock:
     ) -> _T | TimeoutError:
         """Run one attempt; a TimeoutError from the command's wait is returned."""
         # Not reconnected to resend after a stop.
-        if not self._running:
-            raise RuntimeError(
-                f"{self.name}: stopped during {name}; its result is unknown"
-            )
+        self._raise_if_stopped(name)
         lock = await self._ensure_connected()
+        self._raise_if_stopped(name)
+        self._command_may_have_reached_lock = True
         try:
             result = await operation(lock)
         except TimeoutError as err:
@@ -1385,6 +1413,21 @@ class PushLock:
         self._record_auth_success()
         self._complete_operation(time.monotonic())
         return result
+
+    def _raise_if_stopped(self, name: str) -> None:
+        """Raise the stopped error for name when the PushLock is not running."""
+        if not self._running:
+            raise self._stopped_error(name)
+
+    def _stopped_error(self, name: str) -> NotRunningError | ResultUnknownError:
+        """Return the error for a call stopped before or during name."""
+        if not self._command_may_have_reached_lock:
+            return NotRunningError(
+                f"{self.name}: {name} not possible because not running"
+            )
+        return ResultUnknownError(
+            f"{self.name}: stopped during {name}; its result is unknown"
+        )
 
     def _complete_operation(self, now: float) -> None:
         """Mark an operation as complete and reset timers."""
@@ -1579,7 +1622,7 @@ class PushLock:
                 "%s: Battery request timed out (%s), will retry in %d "
                 "seconds. Continuing with other updates.",
                 self.name,
-                err,
+                _exc_cause(err),
                 BATTERY_TIMEOUT_COOLDOWN,
             )
             # Set cooldown to prevent repeated timeouts.
@@ -1588,7 +1631,7 @@ class PushLock:
             _LOGGER.debug(
                 "%s: Battery request failed (%s), continuing with other updates.",
                 self.name,
-                err,
+                _exc_cause(err),
             )
 
         return True
@@ -1601,7 +1644,7 @@ class PushLock:
             _LOGGER.warning(
                 "%s: Failed to probe lock info (%s), continuing with defaults",
                 self.name,
-                err,
+                _exc_cause(err),
             )
             lock_info = LockInfo(
                 manufacturer="Unknown",
@@ -1688,10 +1731,8 @@ class PushLock:
         try:
             await lock.auto_lock_status()
         except TimeoutError:
-            # Handle the timeout here, as _poll_battery does. A timeout that
-            # reaches _update's retry decorator is read as a lost connection and
-            # forces a reconnect; catching it locally keeps the connection up
-            # and the read on its backoff.
+            # The retry decorator treats a timeout as a lost link, so it is caught
+            # here and counted toward the read's backoff.
             self._auto_lock_read_ack_failures += 1
             self._arm_auto_lock_read_backoff_if_exhausted(now)
             return False
@@ -1703,7 +1744,7 @@ class PushLock:
                 "%s: Auto lock setting request failed (%s), "
                 "continuing with other updates.",
                 self.name,
-                err,
+                _exc_cause(err),
             )
             return False
         # The ack arrived; expect the 0xBB value within the response window --
@@ -1898,7 +1939,7 @@ class PushLock:
             _LOGGER.debug(
                 "%s: Reading lock activity failed (%s), will retry on next update.",
                 self.name,
-                err,
+                _exc_cause(err),
             )
             return
         self._activity_drain_failures = 0
@@ -1909,7 +1950,7 @@ class PushLock:
             "%s: Reading lock activity keeps failing (%s); "
             "not trying again for %d seconds",
             self.name,
-            err,
+            _exc_cause(err),
             ACTIVITY_DRAIN_FAILURE_BACKOFF,
         )
 
@@ -2101,6 +2142,15 @@ class PushLock:
 
     def _cancel(self) -> None:
         self._running = False
+        if self._client:
+            self._client.mark_stopped()
+        if (future := self._first_update_future) is not None and not future.done():
+            future.set_exception(
+                NotRunningError(f"{self.name}: stopped before the first update")
+            )
+            # Retrieved so asyncio does not log it as never retrieved when no wait
+            # awaits the future.
+            future.exception()
         self._cancel_future_update()
         if not self._operation_in_flight:
             # Kept while a command is in flight so a jam reported during it
@@ -2119,22 +2169,26 @@ class PushLock:
         self._background_tasks.discard(task)
         if not task.cancelled() and (exc := task.exception()) is not None:
             _LOGGER.error(
-                "%s: Background task failed: %s", self.name, exc, exc_info=exc
+                "%s: Background task failed: %s",
+                self.name,
+                _exc_cause(exc),
+                exc_info=exc,
             )
 
     async def wait_for_first_update(self, timeout: float) -> None:
         """Wait for the first update."""
         if not self._running:
-            raise RuntimeError("Not running")
-        if not self._first_update_future:
+            raise NotRunningError(
+                f"{self.name}: wait_for_first_update not possible because not running"
+            )
+        if (future := self._first_update_future) is None:
             raise RuntimeError("Already waited for first update")
         try:
-            async with asyncio_timeout(timeout):
-                await self._first_update_future
-        except (TimeoutError, asyncio.CancelledError) as ex:
-            self._first_update_future.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._first_update_future
+            async with asyncio_timeout(timeout) as deadline:
+                await future
+        except TimeoutError as ex:
+            if not deadline.expired():
+                raise
             raise NoAdvertisementError(
                 "No advertisement received before timeout"
             ) from ex
@@ -2227,13 +2281,14 @@ class PushLock:
         self._update_task = asyncio.create_task(self._execute_deferred_update())
 
     def _set_update_state(self, exception: Exception | None) -> None:
-        """Set the update state."""
-        if not self._first_update_future:
+        """Resolve _first_update_future with the outcome while it is pending."""
+        future = self._first_update_future
+        if future is None or future.done():
             return
         if exception:
-            self._first_update_future.set_exception(exception)
+            future.set_exception(exception)
         else:
-            self._first_update_future.set_result(None)
+            future.set_result(None)
 
     async def _execute_deferred_update(self) -> None:  # noqa: PLR0915
         """Execute deferred update."""
