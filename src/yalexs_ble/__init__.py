@@ -70,7 +70,7 @@ from .const import (
     YaleXSBLEDiscovery,
 )
 from .lock import Lock
-from .push import PushLock
+from .push import ConfigureReport, PushLock
 from .session import (
     AuthError,
     DisconnectedError,
@@ -110,6 +110,7 @@ __all__ = [
     "CodeDeleted",
     "CodeDeletedv2",
     "CodeOperation",
+    "ConfigureReport",
     "ConnectionInfo",
     "CredType",
     "CredentialAdded",
