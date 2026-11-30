@@ -679,6 +679,13 @@ class PushLock:
         return self._configure_report
 
     @property
+    def options(self) -> dict[str, Any]:
+        """Return a new dict of each option name and the value it holds now."""
+        return {
+            name: getattr(self, field) for name, (field, _) in _OPTIONS.items()
+        } | self._unknown_options
+
+    @property
     def connection_info(self) -> ConnectionInfo | None:
         """Return the current connection info."""
         if self._advertisement_data:
@@ -743,9 +750,8 @@ class PushLock:
         self._always_connected = always_connected
         self._battery_reporting: bool | None = None
         self._door_sense_override: bool | None = None
-        # Read nowhere in the library: an accepted name tells a consumer that
-        # this version has the calls the name stands for, and the value is kept
-        # for a later use.
+        # No library code acts on these: an accepted name tells a consumer that
+        # this version has the calls the name stands for.
         self._clock: bool | None = None
         self._parameters: bool | None = None
         self._secure_mode: bool | None = None
@@ -756,6 +762,7 @@ class PushLock:
         self._option_defaults: dict[str, bool | None] = {
             field: getattr(self, field) for field, _ in _OPTIONS.values()
         }
+        self._unknown_options: dict[str, Any] = {}
 
     @classmethod
     def supported_options(cls) -> frozenset[str]:
@@ -765,16 +772,17 @@ class PushLock:
     def configure(self, options: Mapping[str, Any]) -> ConfigureReport:
         """Set per-lock options before start() and return a ConfigureReport.
 
-        None restores an option's value from before the first call. Raises
+        None restores a known option's value from before the first call. Raises
         RuntimeError while the PushLock is running; validate() runs its cycle
         without starting the PushLock. An accepted name is one this version
-        knows, not one whose value took effect; the door_sense and
-        battery_reporting properties return the answers the library acts on.
+        knows, not one whose value took effect. The options property returns the
+        value each option holds, and the door_sense and battery_reporting
+        properties return the answers the library acts on.
         """
         if self._running:
             raise RuntimeError(f"{self.name}: configure() must run before start()")
         accepted: dict[str, Any] = {}
-        ignored: set[str] = set()
+        ignored: dict[str, Any] = {}
         for key, value in options.items():
             if not isinstance(key, str):
                 # Checked before any write: the log line's join would raise
@@ -785,7 +793,7 @@ class PushLock:
             if (option := _OPTIONS.get(key)) is None:
                 # Unknown names are reported rather than refused, so a consumer
                 # written for another version of the library still runs.
-                ignored.add(key)
+                ignored[key] = value
                 continue
             if value is not None and not isinstance(value, option[1]):
                 raise TypeError(
@@ -799,6 +807,7 @@ class PushLock:
             setattr(
                 self, field, self._option_defaults[field] if value is None else value
             )
+        self._unknown_options.update(ignored)
         _LOGGER.info(
             "%s: Configured options: %s; ignored %s",
             self.name,

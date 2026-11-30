@@ -67,7 +67,6 @@ from yalexs_ble.lock import RTC_SEND_LEAD, Lock
 from yalexs_ble.push import (
     _AUTH_FAILURE_HISTORY,
     _LOCK_OPERATION,
-    _OPTIONS,
     _PENDING_TEARDOWNS,
     _SECUREMODE_OPERATION,
     _UNLOCK_OPERATION,
@@ -10724,7 +10723,8 @@ async def test_a_unity_parameter_error_byte_raises_unity_parameter_error(
 
 @pytest.mark.asyncio
 async def test_every_supported_option_is_accepted_by_configure() -> None:
-    """Every name supported_options() returns is accepted and moves its field."""
+    """Every name supported_options() returns is accepted, and options then holds the
+    value given."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:89", always_connected=False)
     keys = PushLock.supported_options()
     assert keys
@@ -10735,7 +10735,7 @@ async def test_every_supported_option_is_accepted_by_configure() -> None:
         assert report.accepted == keys
         assert report.ignored == frozenset()
         for key in report.accepted:
-            assert getattr(push_lock, _OPTIONS[key][0]) is value
+            assert push_lock.options[key] is value
 
 
 @pytest.mark.asyncio
@@ -10756,7 +10756,7 @@ async def test_supported_options_names_exactly_the_option_keys() -> None:
     )
 
 
-# The keys whose value the library stores and reads nowhere.
+# The keys whose value no library code acts on.
 _STORED_KEYS = (
     "clock",
     "parameters",
@@ -10776,7 +10776,7 @@ async def test_each_stored_key_sets_its_own_field(key: str) -> None:
     report = push_lock.configure({key: True})
 
     assert report.accepted == frozenset({key})
-    assert {name: getattr(push_lock, _OPTIONS[name][0]) for name in _STORED_KEYS} == {
+    assert {name: push_lock.options[name] for name in _STORED_KEYS} == {
         name: True if name == key else None for name in _STORED_KEYS
     }
 
@@ -10858,38 +10858,13 @@ async def test_configure_refuses_a_name_that_is_not_a_string() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "options",
-    [
-        pytest.param({"always_connected": True, 1: True}, id="a-name-after-a-value"),
-        pytest.param(
-            {"battery_reporting": True, "door_sense": "yes"},
-            id="a-wrong-type-after-a-value",
-        ),
-    ],
-)
-async def test_configure_applies_nothing_when_a_call_raises(
-    options: dict[Any, Any],
-) -> None:
-    """A call that raises TypeError leaves every field as it was."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:83", always_connected=False)
-
-    with pytest.raises(TypeError):
-        push_lock.configure(options)
-
-    assert push_lock._always_connected is False
-    assert push_lock._battery_reporting is None
-    assert push_lock._door_sense_override is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("always_connected", "first", "second", "field", "expected"),
+    ("always_connected", "first", "second", "key", "expected"),
     [
         pytest.param(
             False,
             {"always_connected": True},
             {"always_connected": None},
-            "_always_connected",
+            "always_connected",
             False,
             id="none-after-true",
         ),
@@ -10897,7 +10872,7 @@ async def test_configure_applies_nothing_when_a_call_raises(
             True,
             {"always_connected": False},
             {"always_connected": None},
-            "_always_connected",
+            "always_connected",
             True,
             id="none-after-false",
         ),
@@ -10905,7 +10880,7 @@ async def test_configure_applies_nothing_when_a_call_raises(
             False,
             {"always_connected": True},
             {},
-            "_always_connected",
+            "always_connected",
             True,
             id="key-left-out",
         ),
@@ -10913,7 +10888,7 @@ async def test_configure_applies_nothing_when_a_call_raises(
             False,
             {"battery_reporting": True},
             {"battery_reporting": None},
-            "_battery_reporting",
+            "battery_reporting",
             None,
             id="none-restores-a-default-of-none",
         ),
@@ -10923,7 +10898,7 @@ async def test_configure_restores_the_default_for_none(
     always_connected: bool,
     first: dict[str, bool],
     second: dict[str, bool | None],
-    field: str,
+    key: str,
     expected: bool | None,
 ) -> None:
     """None restores the value before the first call; a key left out keeps its value."""
@@ -10934,7 +10909,7 @@ async def test_configure_restores_the_default_for_none(
 
     assert report.accepted == frozenset(second)
     assert report.ignored == frozenset()
-    assert getattr(push_lock, field) is expected
+    assert push_lock.options[key] is expected
 
 
 @pytest.mark.asyncio
@@ -11007,6 +10982,24 @@ async def test_configure_report_cannot_be_changed() -> None:
 _RAISING_CONFIGURE_CALLS = [
     pytest.param({"always_connected": 1}, TypeError, False, id="wrong-type"),
     pytest.param({1: True}, TypeError, False, id="name-not-a-string"),
+    pytest.param(
+        {"always_connected": True, 1: True},
+        TypeError,
+        False,
+        id="a-name-not-a-string-after-a-value",
+    ),
+    pytest.param(
+        {"battery_reporting": True, "door_sense": "yes"},
+        TypeError,
+        False,
+        id="a-wrong-type-after-a-value",
+    ),
+    pytest.param(
+        {"keypad_backlight": 1, "door_sense": "yes"},
+        TypeError,
+        False,
+        id="an-unknown-key-before-a-wrong-type",
+    ),
     pytest.param({"always_connected": True}, RuntimeError, True, id="after-start"),
 ]
 
@@ -11087,6 +11080,92 @@ async def test_configure_logs_no_configuration_line_when_it_raises(
         push_lock.configure(options)
 
     assert "Configured options" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("always_connected", [True, False])
+async def test_options_before_any_call_holds_each_supported_key_at_its_default(
+    always_connected: bool,
+) -> None:
+    """always_connected holds the constructor's value and every other key None."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:e6", always_connected=always_connected)
+
+    assert push_lock.options == {
+        key: always_connected if key == "always_connected" else None
+        for key in PushLock.supported_options()
+    }
+
+
+@pytest.mark.asyncio
+async def test_options_holds_each_given_value_and_keeps_a_key_left_out() -> None:
+    """A key a call gives holds its value; a key a later call leaves out keeps it."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:e7", always_connected=False)
+    push_lock.configure({"door_sense": True, "clock": False, "keypad_backlight": 3})
+
+    push_lock.configure({"always_connected": True, "clock": True})
+
+    assert push_lock.options == dict.fromkeys(PushLock.supported_options()) | {
+        "always_connected": True,
+        "clock": True,
+        "door_sense": True,
+        "keypad_backlight": 3,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("options", "error", "started"), _RAISING_CONFIGURE_CALLS)
+async def test_options_is_unchanged_by_a_call_that_raises(
+    options: dict[Any, Any], error: type[Exception], started: bool
+) -> None:
+    """A call that raises leaves every value the call before it set."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:e9", always_connected=False)
+    push_lock.configure({"door_sense": True, "clock": False, "keypad_backlight": 3})
+    before = push_lock.options
+    if started:
+        await _start(push_lock)
+
+    with pytest.raises(error):
+        push_lock.configure(options)
+
+    assert push_lock.options == before
+
+
+@pytest.mark.asyncio
+async def test_changing_the_returned_options_changes_nothing_in_the_push_lock() -> None:
+    """Adding, replacing and removing keys in the returned dict leaves options as it
+    was."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:f0", always_connected=False)
+    push_lock.configure({"door_sense": True, "keypad_backlight": 3, "chime_volume": 2})
+    returned = push_lock.options
+
+    returned["new_key"] = True
+    returned["door_sense"] = False
+    returned["chime_volume"] = 5
+    del returned["keypad_backlight"]
+    del returned["always_connected"]
+
+    assert push_lock.options == dict.fromkeys(PushLock.supported_options()) | {
+        "always_connected": False,
+        "door_sense": True,
+        "keypad_backlight": 3,
+        "chime_volume": 2,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value", ["off", 3, [1, 2], None], ids=["str", "int", "list", "none"]
+)
+async def test_options_holds_an_unknown_key_with_the_last_value_given(
+    value: Any,
+) -> None:
+    """An unknown key holds the object the last call gave it, None included."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:f3", always_connected=False)
+    push_lock.configure({"keypad_backlight": "on"})
+
+    push_lock.configure({"keypad_backlight": value})
+
+    assert push_lock.options["keypad_backlight"] is value
 
 
 # The battery_reporting option, the model, and the answer the poll follows.
