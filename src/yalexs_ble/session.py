@@ -22,6 +22,7 @@ from .const import (
     READ_CHARACTERISTIC,
     RESPONSE_FRAME_LEN,
     WRITE_CHARACTERISTIC,
+    Commands,
     ExchangeTimes,
     OperationError,
 )
@@ -56,22 +57,23 @@ class ResponseError(YaleXSBLEError):
 class KeycodeError(YaleXSBLEError):
     """The lock reported a non-zero result for a keycode command."""
 
-    def __init__(self, command: str, error: OperationError | int) -> None:
+    def __init__(self, command: Commands, error: OperationError | int) -> None:
         self.command = command
         self.error = error
         name = error.name if isinstance(error, OperationError) else "unknown error"
-        super().__init__(f"{command} failed: {name} (0x{error:02X})")
+        super().__init__(f"{command.name} failed: {name} (0x{error:02X})")
 
 
 class UnityParameterError(YaleXSBLEError):
     """The lock reported a non-zero error byte for a Unity parameter."""
 
-    def __init__(self, command: str, parameter: int, error: int) -> None:
+    def __init__(self, command: Commands, parameter: int, error: int) -> None:
         self.command = command
         self.parameter = parameter
         self.error = error
         super().__init__(
-            f"Lock reported error 0x{error:02X} for Unity parameter 0x{parameter:02X}"
+            f"{command.name} failed: error 0x{error:02X} "
+            f"for Unity parameter 0x{parameter:02X}"
         )
 
 

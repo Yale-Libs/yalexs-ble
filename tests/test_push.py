@@ -2995,7 +2995,7 @@ async def test_push_lock_keycode_round_trip() -> None:
 @pytest.mark.asyncio
 async def test_push_lock_keycode_error_propagates_without_retry() -> None:
     push_lock, lock = _keycode_push_lock()
-    lock.clear_keycode.side_effect = KeycodeError("clear_keycode", 0x06)
+    lock.clear_keycode.side_effect = KeycodeError(Commands.KEYCODE_CLEAR, 0x06)
     with (
         patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
         pytest.raises(KeycodeError),
@@ -7204,7 +7204,7 @@ async def test_a_retryable_failure_under_precedence_ends_the_attempts(
     "error",
     [
         BleakNotFoundError("the lock was not found"),
-        KeycodeError("force_lock", 0x06),
+        KeycodeError(Commands.KEYCODE_COMMIT, 0x06),
         TypeError("the attempt failed"),
         AuthError("the attempt failed"),
     ],
@@ -10842,10 +10842,13 @@ async def test_a_unity_parameter_error_byte_raises_unity_parameter_error(
         await getattr(push_lock, method)(*args)
 
     push_lock._running = False
-    assert raised.value.command == method
+    assert raised.value.command is opcode
     assert raised.value.parameter == parameter
     assert raised.value.error == error
-    message = f"Lock reported error 0x{error:02X} for Unity parameter 0x{parameter:02X}"
+    message = (
+        f"{opcode.name} failed: error 0x{error:02X} "
+        f"for Unity parameter 0x{parameter:02X}"
+    )
     assert str(raised.value) == message
     assert _failure_lines(caplog) == [
         (

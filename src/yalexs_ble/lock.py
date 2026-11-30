@@ -820,11 +820,11 @@ class Lock:
                 raise TimeoutError(f"no matching {name} reply") from err
             raise TimeoutError(f"no {name} reply") from err
 
-    def _keycode_result(self, command_name: str, reply: bytes) -> None:
+    def _keycode_result(self, reply: bytes) -> None:
         """Raise KeycodeError for a Clear, Commit or Get reply with a failed result."""
         if (result := reply[RESULT_BYTE]) != OperationError.COMM_SUCCESS:
             raise KeycodeError(
-                command_name, VALUE_TO_OPERATION_ERROR.get(result, result)
+                Commands(reply[0x01]), VALUE_TO_OPERATION_ERROR.get(result, result)
             )
 
     def _keycode_slot_command(self, opcode: int, pin: bytes, slot: int) -> bytearray:
@@ -845,7 +845,7 @@ class Lock:
         cmd = self.session.build_command(Commands.KEYCODE_GET)
         cmd[0x04:0x06] = util._int_to_bytes(slot, 2)
         response = await self._send_keycode(cmd)
-        self._keycode_result("get_keycode", response)
+        self._keycode_result(response)
         return util.decode_keycode_pin(response[0x06:0x0D])
 
     @raise_if_not_connected
@@ -857,7 +857,7 @@ class Lock:
         else:
             key = util.encode_keycode_pin(pin)
         cmd = self._keycode_slot_command(Commands.KEYCODE_CLEAR, key, slot)
-        self._keycode_result("clear_keycode", await self._send_keycode(cmd))
+        self._keycode_result(await self._send_keycode(cmd))
 
     @raise_if_not_connected
     async def set_keycode(self, slot: int, pin: str) -> None:
@@ -881,7 +881,7 @@ class Lock:
         await self._send_keycode(cmd)
 
         cmd = self._keycode_slot_command(Commands.KEYCODE_COMMIT, encoded, slot)
-        self._keycode_result("commit_keycode", await self._send_keycode(cmd))
+        self._keycode_result(await self._send_keycode(cmd))
 
     @raise_if_not_connected
     async def set_keycode_schedule(
@@ -1129,7 +1129,7 @@ class Lock:
             _parameter_response_matcher(command[0x01], parameter),
         )
         if error := response[0x06]:
-            raise UnityParameterError(command_name, parameter, error)
+            raise UnityParameterError(Commands(command[0x01]), parameter, error)
         return response[0x05]
 
     @raise_if_not_connected

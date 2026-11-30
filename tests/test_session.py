@@ -642,18 +642,18 @@ async def test_a_keycode_reply_with_other_fields_leaves_the_wait_armed(
     [
         pytest.param(
             OperationError.KEYCODE_EXISTING_KEY,
-            "commit_keycode failed: KEYCODE_EXISTING_KEY (0x06)",
+            "KEYCODE_COMMIT failed: KEYCODE_EXISTING_KEY (0x06)",
             id="known",
         ),
-        pytest.param(0x5A, "commit_keycode failed: unknown error (0x5A)", id="raw"),
+        pytest.param(0x5A, "KEYCODE_COMMIT failed: unknown error (0x5A)", id="raw"),
     ],
 )
 def test_keycode_error_message_names_the_error(
     error: OperationError | int, expected: str
 ) -> None:
-    err = KeycodeError("commit_keycode", error)
+    err = KeycodeError(Commands.KEYCODE_COMMIT, error)
     assert str(err) == expected
-    assert err.command == "commit_keycode"
+    assert err.command is Commands.KEYCODE_COMMIT
     assert err.error == error
 
 

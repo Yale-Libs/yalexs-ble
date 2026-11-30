@@ -1220,14 +1220,15 @@ async def test_get_keycode_reports_the_lock_error() -> None:
     with pytest.raises(KeycodeError) as exc_info:
         await lock.get_keycode(1)
     assert exc_info.value.error == OperationError.KEYCODE_NOSPACE
-    assert exc_info.value.command == "get_keycode"
+    assert exc_info.value.command is Commands.KEYCODE_GET
 
 
 @pytest.mark.asyncio
-async def test_unknown_error_code_is_carried_as_an_int() -> None:
+async def test_clear_keycode_keeps_an_unknown_error_as_an_int() -> None:
     lock, _ = _keycode_lock([0x7F])
     with pytest.raises(KeycodeError) as exc_info:
         await lock.clear_keycode(5)
+    assert exc_info.value.command is Commands.KEYCODE_CLEAR
     assert exc_info.value.error == 0x7F
     assert not isinstance(exc_info.value.error, OperationError)
 
@@ -1291,6 +1292,7 @@ async def test_set_keycode_stops_at_the_failing_step(
     with pytest.raises(KeycodeError) as exc_info:
         await lock.set_keycode(251, "1234")
     assert exc_info.value.error == error
+    assert exc_info.value.command is Commands(failing_step)
     assert session.sent[-1][0x01] == failing_step
     assert len(session.sent) == steps.index(failing_step) + 1
 
@@ -1915,6 +1917,7 @@ async def test_force_unlatch_does_not_retry_a_raising_write() -> None:
 @pytest.mark.parametrize(
     ("name", "value"),
     [
+        ("Commands", Commands),
         ("ExchangeTimes", ExchangeTimes),
         ("NotRunningError", NotRunningError),
         ("OperationFailedError", OperationFailedError),
