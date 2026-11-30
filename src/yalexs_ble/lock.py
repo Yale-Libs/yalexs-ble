@@ -199,6 +199,8 @@ NO_STATE_OPCODES = frozenset(
 )
 KEYCODE_ACCESS_ALWAYS = 0x80
 KEYCODE_CREDENTIAL_PIN = 0x00
+# The value of LockCred.ALL, the credential type set_keycode_schedule sends by default.
+KEYCODE_CREDENTIAL_ALL = 0xFF
 KEYCODE_MAX_SLOT = 0xFFFF
 # Result code of a 0xBB op-response or keycode result.
 RESULT_BYTE = 0x0F
@@ -214,6 +216,9 @@ _KEYCODE_REPLY_FIELDS: dict[int, tuple[slice, ...]] = {
     Commands.KEYCODE_GET.value: (slice(0x04, 0x06),),
     Commands.KEYCODE_CLEAR.value: (),
 }
+# set_keycode_schedule's reply must also return the slot at bytes 14 and 15; neither
+# of the vendor's apps compares the credential type at byte 13.
+_KEYCODE_SCHEDULE_REPLY_FIELDS = (slice(0x04, 0x0D), slice(0x0E, 0x10))
 
 
 def _keycode_digits(key: bytes | bytearray) -> str:
@@ -221,10 +226,16 @@ def _keycode_digits(key: bytes | bytearray) -> str:
     return "".join(takewhile(str.isdigit, key.hex()))
 
 
-def _keycode_reply_matcher(command: bytearray) -> Callable[[bytes], bool]:
-    """Match a keycode command's 0xBB reply on the fields in _KEYCODE_REPLY_FIELDS."""
+def _keycode_reply_matcher(
+    command: bytearray, fields: tuple[slice, ...] | None = None
+) -> Callable[[bytes], bool]:
+    """Match a keycode command's 0xBB reply on the fields in _KEYCODE_REPLY_FIELDS.
+
+    fields replaces the opcode's entry.
+    """
     matches_reply = _operation_response_matcher(command[0x01])
-    fields = _KEYCODE_REPLY_FIELDS[command[0x01]]
+    if fields is None:
+        fields = _KEYCODE_REPLY_FIELDS[command[0x01]]
     value: Callable[[bytes | bytearray], object] = (
         _keycode_digits if command[0x01] == Commands.KEYCODE_SET.value else bytes
     )
@@ -241,6 +252,15 @@ def validate_keycode_slot(slot: int) -> None:
     """Raise ValueError for a keypad slot outside the lock's range."""
     if not 1 <= slot <= KEYCODE_MAX_SLOT:
         raise ValueError(f"Keycode slot out of range (1-{KEYCODE_MAX_SLOT}): {slot}")
+
+
+def validate_credential_type(credential_type: int) -> None:
+    """Raise ValueError for a credential type that does not fit one unsigned byte."""
+    if not 0 <= credential_type <= 0xFF:
+        raise ValueError(
+            "Credential type is not an unsigned one-byte value (0 to 0xFF): "
+            f"{credential_type}"
+        )
 
 
 def validate_status_type(status_type: int) -> None:
@@ -775,11 +795,13 @@ class Lock:
             retry_after_write=False,
         )
 
-    async def _send_keycode(self, command: bytearray) -> bytes:
+    async def _send_keycode(
+        self, command: bytearray, fields: tuple[slice, ...] | None = None
+    ) -> bytes:
         """Send a keycode command and return the reply its matcher takes."""
         assert self.session is not None  # nosec
         name = Commands(command[0x01]).name
-        matches = _keycode_reply_matcher(command)
+        matches = _keycode_reply_matcher(command, fields)
         has_opcode = _operation_response_matcher(command[0x01])
         other_fields = False
 
@@ -860,6 +882,24 @@ class Lock:
 
         cmd = self._keycode_slot_command(Commands.KEYCODE_COMMIT, encoded, slot)
         self._keycode_result("commit_keycode", await self._send_keycode(cmd))
+
+    @raise_if_not_connected
+    async def set_keycode_schedule(
+        self, slot: int, credential_type: int = KEYCODE_CREDENTIAL_ALL
+    ) -> None:
+        """Send an always-valid KeyCode_Access naming the credential type and the slot.
+
+        The reply holds no result byte, so the call does not raise a KeycodeError.
+        """
+        validate_keycode_slot(slot)
+        validate_credential_type(credential_type)
+        assert self.session is not None  # nosec
+        cmd = self.session.build_command(Commands.KEYCODE_ACCESS)
+        cmd[0x0C] = KEYCODE_ACCESS_ALWAYS
+        cmd[0x0D] = credential_type
+        cmd[0x0E] = slot & 0xFF
+        cmd[0x0F] = slot >> 8
+        await self._send_keycode(cmd, _KEYCODE_SCHEDULE_REPLY_FIELDS)
 
     async def securemode(self) -> None:
         """Set securemode unless already set; raises OperationFailedError on failure."""

@@ -1167,6 +1167,7 @@ class _KeycodeSession:
 
     def __init__(self, responses: list[bytes | int]) -> None:
         self.sent: list[bytearray] = []
+        self.matchers: list[Callable[[bytes], bool]] = []
         self.responses = responses
 
     build_command = Session.build_command
@@ -1178,6 +1179,7 @@ class _KeycodeSession:
         response_matcher: Callable[[bytes], bool],
     ) -> bytes:
         self.sent.append(command)
+        self.matchers.append(response_matcher)
         response = self.responses.pop(0)
         if isinstance(response, int):
             response = _reply(command, response)
@@ -1308,9 +1310,56 @@ async def test_keycode_slot_validation(slot: int) -> None:
         lock.get_keycode(slot),
         lock.clear_keycode(slot),
         lock.set_keycode(slot, "1234"),
+        lock.set_keycode_schedule(slot),
     ):
         with pytest.raises(ValueError, match="slot out of range"):
             await call
+    assert session.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("slot", "kwargs", "expected"),
+    [
+        pytest.param(12, {}, (0xFF, 0x0C, 0x00), id="all-types"),
+        pytest.param(0x01C8, {}, (0xFF, 0xC8, 0x01), id="two-byte-slot"),
+        pytest.param(12, {"credential_type": 0x00}, (0x00, 0x0C, 0x00), id="pin"),
+    ],
+)
+async def test_set_keycode_schedule_command_layout(
+    slot: int, kwargs: dict[str, int], expected: tuple[int, int, int]
+) -> None:
+    # The constructed reply holds the slot's high byte at byte 15, which the matcher
+    # compares.
+    lock, session = _keycode_lock([slot >> 8])
+    await lock.set_keycode_schedule(slot, **kwargs)
+    (cmd,) = session.sent
+    assert cmd[0x01] == Commands.KEYCODE_ACCESS.value
+    assert cmd[0x04:0x0C] == bytes(8)
+    assert cmd[0x0C] == 0x80
+    assert (cmd[0x0D], cmd[0x0E], cmd[0x0F]) == expected
+    assert cmd[0x10] == 0x02
+
+
+@pytest.mark.asyncio
+async def test_set_keycode_schedule_completes_on_the_matching_reply() -> None:
+    # Byte 15 of the constructed reply is the slot's high byte, 0x01 for slot 0x0102,
+    # and is not read as a result.
+    lock, session = _keycode_lock([0x01])
+    await lock.set_keycode_schedule(0x0102)
+    (matches,) = session.matchers
+    reply = _reply(session.sent[0], 0x01)
+    for offset in (0x04, 0x0C, 0x0E, 0x0F):
+        assert not matches(_changed(reply, offset))
+    assert matches(_changed(reply, 0x0D))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential_type", [-1, 0x100])
+async def test_credential_type_validation(credential_type: int) -> None:
+    lock, session = _keycode_lock([])
+    with pytest.raises(ValueError, match="Credential type"):
+        await lock.set_keycode_schedule(1, credential_type)
     assert session.sent == []
 
 
@@ -1329,6 +1378,9 @@ async def test_keycode_pin_validation(pin: str) -> None:
     ("method", "args"),
     [
         ("get_keycode", (1,)),
+        ("clear_keycode", (1,)),
+        ("set_keycode", (1, "1234")),
+        ("set_keycode_schedule", (1,)),
         ("get_parameter", (0xB2,)),
         ("set_parameter", (0xB2, 30)),
         ("get_status", (0x0A,)),

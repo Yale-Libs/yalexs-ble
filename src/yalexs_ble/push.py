@@ -43,7 +43,9 @@ from .const import (
     StatusReply,
 )
 from .lock import (
+    KEYCODE_CREDENTIAL_ALL,
     Lock,
+    validate_credential_type,
     validate_keycode_slot,
     validate_parameter_id,
     validate_parameter_value,
@@ -1334,6 +1336,17 @@ class PushLock:
             encode_keycode_pin(pin)
         await self._run_on_lock(
             "clear_keycode", lambda lock: lock.clear_keycode(slot, pin)
+        )
+
+    async def set_keycode_schedule(
+        self, slot: int, credential_type: int = KEYCODE_CREDENTIAL_ALL
+    ) -> None:
+        """Send the per-user schedule frame for a slot."""
+        validate_keycode_slot(slot)
+        validate_credential_type(credential_type)
+        await self._run_on_lock(
+            "set_keycode_schedule",
+            lambda lock: lock.set_keycode_schedule(slot, credential_type),
         )
 
     async def get_status(self, status_type: int) -> StatusReply:

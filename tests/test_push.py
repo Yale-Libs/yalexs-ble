@@ -2967,6 +2967,7 @@ def _keycode_push_lock() -> tuple[PushLock, MagicMock]:
     lock.get_keycode = AsyncMock(return_value="135790")
     lock.set_keycode = AsyncMock()
     lock.clear_keycode = AsyncMock()
+    lock.set_keycode_schedule = AsyncMock()
     return push_lock, lock
 
 
@@ -2978,9 +2979,15 @@ async def test_push_lock_keycode_round_trip() -> None:
         assert await push_lock.get_keycode(200) == "135790"
         await push_lock.set_keycode(200, "135790")
         await push_lock.clear_keycode(200, "135790")
+        await push_lock.set_keycode_schedule(200)
+        await push_lock.set_keycode_schedule(201, credential_type=0x00)
     lock.get_keycode.assert_awaited_once_with(200)
     lock.set_keycode.assert_awaited_once_with(200, "135790")
     lock.clear_keycode.assert_awaited_once_with(200, "135790")
+    assert lock.set_keycode_schedule.await_args_list == [
+        call(200, 0xFF),
+        call(201, 0x00),
+    ]
     assert push_lock._last_operation_complete_time != NEVER_TIME
     assert push_lock._disconnect_timer is not None
 
@@ -3004,6 +3011,7 @@ async def test_push_lock_keycode_error_propagates_without_retry() -> None:
         ("get_keycode", (1,), "get_keycode"),
         ("set_keycode", (1, "135790"), "set_keycode"),
         ("clear_keycode", (1,), "clear_keycode"),
+        ("set_keycode_schedule", (1,), "set_keycode_schedule"),
         ("get_status", (StatusType.RTC,), f"get_status 0x{StatusType.RTC:02X}"),
         ("get_parameter", (0xB2,), "get_parameter 0xB2"),
         ("set_parameter", (0xB2, 30), "set_parameter 0xB2"),
@@ -3715,7 +3723,12 @@ async def test_push_lock_keycode_leaves_a_scheduled_update_armed() -> None:
 @pytest.mark.parametrize("slot", [0, 0x10000])
 @pytest.mark.parametrize(
     ("name", "args"),
-    [("get_keycode", ()), ("set_keycode", ("135790",)), ("clear_keycode", ())],
+    [
+        ("get_keycode", ()),
+        ("set_keycode", ("135790",)),
+        ("clear_keycode", ()),
+        ("set_keycode_schedule", ()),
+    ],
 )
 async def test_push_lock_keycode_refuses_a_bad_slot_without_connecting(
     name: str, args: tuple[str, ...], slot: int, caplog: pytest.LogCaptureFixture
@@ -3754,6 +3767,26 @@ async def test_push_lock_keycode_refuses_a_bad_pin_without_connecting(
 
     ensure_connected.assert_not_awaited()
     getattr(lock, name).assert_not_awaited()
+    assert not caplog.records
+
+
+@pytest.mark.asyncio
+async def test_push_lock_keycode_refuses_a_bad_credential_type_without_connecting(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    push_lock, lock = _keycode_push_lock()
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+        patch.object(
+            push_lock, "_ensure_connected", AsyncMock(return_value=lock)
+        ) as ensure_connected,
+        pytest.raises(ValueError, match="Credential type"),
+    ):
+        await push_lock.set_keycode_schedule(1, credential_type=0x100)
+
+    ensure_connected.assert_not_awaited()
+    lock.set_keycode_schedule.assert_not_awaited()
     assert not caplog.records
 
 
