@@ -249,9 +249,11 @@ def _keycode_reply_matcher(
 
 
 def validate_keycode_slot(slot: int) -> None:
-    """Raise ValueError for a keypad slot outside the lock's range."""
-    if not 1 <= slot <= KEYCODE_MAX_SLOT:
-        raise ValueError(f"Keycode slot out of range (1-{KEYCODE_MAX_SLOT}): {slot}")
+    """Raise ValueError for a slot that does not fit in two bytes (0 to 0xFFFF)."""
+    if not 0 <= slot <= KEYCODE_MAX_SLOT:
+        raise ValueError(
+            f"Keycode slot out of range (0 to 0x{KEYCODE_MAX_SLOT:X}): {slot}"
+        )
 
 
 def validate_credential_type(credential_type: int) -> None:

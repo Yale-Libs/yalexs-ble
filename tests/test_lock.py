@@ -1135,6 +1135,8 @@ async def test_a_get_log_is_not_answered_by_a_status_frame() -> None:
 GET_200_PIN = bytes.fromhex("bb39004ec800135790ffffffff0000000000")
 GET_200_EMPTY = bytes.fromhex("bb39004bc800ffffffffffffff0000000000")
 GET_1_NOSPACE = bytes.fromhex("bb3900000100000000000000000000070000")
+# A constructed UnityGetKeyCode reply for an empty slot 0.
+GET_0_EMPTY = bytes.fromhex("bb3900000000ffffffffffffff0000000000")
 ACK_CLEAR = bytes.fromhex("aa2800000000000000000000000000000200")
 
 
@@ -1305,7 +1307,7 @@ async def test_set_keycode_ignores_byte_15_of_the_set_and_access_replies() -> No
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("slot", [0, -1, 0x10000])
+@pytest.mark.parametrize("slot", [-1, 0x10000])
 async def test_keycode_slot_validation(slot: int) -> None:
     lock, session = _keycode_lock([])
     for call in (
@@ -1314,9 +1316,23 @@ async def test_keycode_slot_validation(slot: int) -> None:
         lock.set_keycode(slot, "1234"),
         lock.set_keycode_schedule(slot),
     ):
-        with pytest.raises(ValueError, match="slot out of range"):
+        with pytest.raises(ValueError, match=r"slot out of range \(0 to 0xFFFF\)"):
             await call
     assert session.sent == []
+
+
+@pytest.mark.asyncio
+async def test_keycode_slot_0_reaches_the_lock() -> None:
+    lock, session = _keycode_lock([GET_0_EMPTY, 0, 0, 0, 0, 0])
+    assert await lock.get_keycode(0) is None
+    await lock.clear_keycode(0)
+    await lock.set_keycode(0, "1234")
+    await lock.set_keycode_schedule(0)
+    get, clear, _set, _access, commit, schedule = session.sent
+    assert get[0x04:0x06] == bytes(2)
+    assert (clear[0x0B], clear[0x0D]) == (0, 0)
+    assert (commit[0x0B], commit[0x0D]) == (0, 0)
+    assert schedule[0x0E:0x10] == bytes(2)
 
 
 @pytest.mark.asyncio

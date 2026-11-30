@@ -3720,7 +3720,7 @@ async def test_push_lock_keycode_leaves_a_scheduled_update_armed() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("slot", [0, 0x10000])
+@pytest.mark.parametrize("slot", [-1, 0x10000])
 @pytest.mark.parametrize(
     ("name", "args"),
     [
