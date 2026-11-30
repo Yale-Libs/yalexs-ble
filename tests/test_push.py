@@ -3479,7 +3479,7 @@ def _latch_reauth(address: str) -> None:
             "set_keycode",
             (1, "135790"),
             "set_keycode",
-            ": no KEYCODE_CLEAR reply",
+            ": no KEYCODE_SET reply",
         ),
         ("get_parameter", (0xB2,), "get_parameter 0xB2", ""),
         ("set_parameter", (0xB2, 30), "set_parameter 0xB2", ""),
