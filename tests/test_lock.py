@@ -1,7 +1,10 @@
 import asyncio
 import contextlib
+import gc
 import logging
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,6 +14,18 @@ from bleak_retry_connector import BLEDevice
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 import yalexs_ble
+from tests.helpers import (
+    CLOCK_OFFSET_BAD_ARGUMENTS,
+    CLOCK_WRITE_ACK,
+    CLOCK_WRITE_TIME,
+    ZONE_ACK,
+    ZONE_PAYLOAD,
+    ZONE_PAYLOAD_BAD_ARGUMENTS,
+    ZONE_REPLY,
+    bb_frame,
+    call_method,
+    with_checksum,
+)
 from yalexs_ble import util
 from yalexs_ble.const import (
     FIRMWARE_REVISION_CHARACTERISTIC,
@@ -26,18 +41,23 @@ from yalexs_ble.const import (
     BatteryState,
     Commands,
     DoorStatus,
+    ExchangeTimes,
     LockInfo,
     LockStateValue,
     LockStatus,
     OpCode,
     OperationError,
+    RtcWrite,
+    StatusReply,
     StatusType,
 )
 from yalexs_ble.lock import (
     AA_BATTERY_VOLTAGE_TO_PERCENTAGE,
+    RTC_SEND_LEAD,
     UNLATCH_OPERATION_BYTE,
     Lock,
     _ack_matcher,
+    _first_reply_matcher,
     _keycode_response_matcher,
     _operation_response_matcher,
     _parameter_response_matcher,
@@ -46,6 +66,7 @@ from yalexs_ble.lock import (
 )
 from yalexs_ble.secure_session import SecureSession
 from yalexs_ble.session import (
+    COOLDOWN_TIME,
     DisconnectedError,
     KeycodeError,
     OperationFailedError,
@@ -439,6 +460,21 @@ def test_parameter_response_matcher_takes_value_frame_not_ack() -> None:
     assert not other_id_matcher(SETTINGS_WRITE_RESPONSE)
 
 
+def test_first_reply_matcher_takes_the_aa_or_bb_frame_of_its_opcode() -> None:
+    """The matcher takes an 0xAA or 0xBB frame with its opcode and no other."""
+    matches = _first_reply_matcher(Commands.SETRTC.value)
+    # Constructed frames; the matcher reads bytes 0 and 1 only.
+    status_push = bytes.fromhex("bb0200000200000003000000000000000000")
+    command = bytes.fromhex("ee1000000000000000000000000000000200")
+
+    assert matches(bytes.fromhex("aa1000000000000000000000000000000200"))
+    assert matches(bytes.fromhex("bb1000000000000000000000000000000000"))
+    assert not matches(LOCK_ACK)
+    assert not matches(status_push)
+    assert not matches(command)
+    assert not matches(bytes.fromhex("aa"))
+
+
 _CHAR_DATA: dict[str, bytes] = {
     MODEL_NUMBER_CHARACTERISTIC: b"ASL-03",
     SERIAL_NUMBER_CHARACTERISTIC: b"12345",
@@ -754,29 +790,80 @@ UNLOCK_ACK = bytes.fromhex("aa0a004a0000000000000000000000000200")
 SECUREMODE_ACK = bytes.fromhex("aa0b00450400000000000000000000000200")
 
 
-def _with_checksum(hex_str: str) -> bytes:
-    """Build an 18-byte frame with a valid simple checksum in byte[3].
-
-    byte[3] is the checksum field and ``_validate_response`` requires the
-    frame to sum to zero.
-    """
-    frame = bytearray.fromhex(hex_str)
-    frame[0x03] = 0
-    frame[0x03] = _simple_checksum(frame)
-    return bytes(frame)
-
-
 # A LOCK_EVENTS_UNREAD reply captured on 2026-07-26 from a Yale lock: 242 records.
 DEPTH_FRAME = bytes.fromhex("bb02004609000000f2000000000000000200")
 # Built to the same layout with 0xDEADBEEF in the count at byte[8:12].
-NEGATIVE_DEPTH_FRAME = _with_checksum("bb02000009000000efbeadde000000000200")
+NEGATIVE_DEPTH_FRAME = with_checksum("bb02000009000000efbeadde000000000200")
+# The answer to status type 0x08, captured on 2026-07-26 from a Yale lock: the
+# filler 0xDEADBEEF at byte[8:12].
+LOCK_EVENTS_FRAME = bytes.fromhex("bb02000108000000efbeadde000000000200")
+# Built: an RTC answer holding 2026-10-31 12:00 UTC, 1793448000 s, at byte[8:12].
+RTC_FRAME = bb_frame(Commands.GETSTATUS.value, StatusType.RTC.value, 1793448000)
 
 
 # Built GETLOG replies, each holding one activity record: byte[2] is the
 # record index and byte[4] the record type. 0x80 ends the log; 0x20 is a door
 # state change.
-ACTIVITY_FRAME = _with_checksum("bb2d00008000000000000000000000000000")
-DOOR_ACTIVITY_FRAME = _with_checksum("bb2d00002000000000010000000000000000")
+ACTIVITY_FRAME = with_checksum("bb2d00008000000000000000000000000000")
+DOOR_ACTIVITY_FRAME = with_checksum("bb2d00002000000000010000000000000000")
+
+
+# The host clock reads HOST_START at the start of a test on host_clock, and the
+# monotonic clock runs MONOTONIC_BEHIND behind it, so a time taken from the
+# wrong clock reads wrong.
+HOST_START = 1000.0
+MONOTONIC_BEHIND = 400.0
+AT_HOST_START = ExchangeTimes(HOST_START, HOST_START)
+
+
+@dataclass
+class HostClock:
+    """The host clock of a test on host_clock."""
+
+    now: float = HOST_START
+    # Calls a wait makes at their host time, in time order.
+    due: list[tuple[float, Callable[[], None]]] = field(default_factory=list)
+
+    def advance(self, delay: float) -> None:
+        """Move the clock on by delay seconds, none for a delay below zero."""
+        end = self.now + max(delay, 0.0)
+        while self.due and self.due[0][0] <= end:
+            self.now, call = self.due.pop(0)
+            call()
+        self.now = end
+
+
+@pytest.fixture
+def host_clock(monkeypatch: pytest.MonkeyPatch) -> HostClock:
+    """Run the clocks that lock.py and session.py read from one HostClock.
+
+    asyncio.sleep advances the clock by its delay without waiting.
+    asyncio.wait with a timeout advances the clock by it without waiting; one without a
+    timeout waits as asyncio.wait does.
+    """
+    clock = HostClock()
+    monkeypatch.setattr("yalexs_ble.lock.time", lambda: clock.now)
+    monkeypatch.setattr("yalexs_ble.session.time", lambda: clock.now)
+    monkeypatch.setattr(
+        "yalexs_ble.session.monotonic", lambda: clock.now - MONOTONIC_BEHIND
+    )
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay: float) -> None:
+        clock.advance(delay)
+        await real_sleep(0)
+
+    real_wait = asyncio.wait
+
+    async def wait(futures: Any, timeout: float | None = None, **kwargs: Any) -> Any:
+        if timeout is None:
+            return await real_wait(futures, **kwargs)
+        clock.advance(timeout)
+        return None
+
+    monkeypatch.setattr("yalexs_ble.session.asyncio.sleep", sleep)
+    monkeypatch.setattr("yalexs_ble.session.asyncio.wait", wait)
+    return clock
 
 
 def _connected_lock(
@@ -813,7 +900,7 @@ def test_poll_response_matcher_takes_only_the_requested_subtype() -> None:
     assert not matches(DOOR_FRAME)
     assert not matches(LOCK_FRAME)
     # Right opcode and subtype, but an acknowledgment rather than a response.
-    assert not matches(_with_checksum("aa02000f0f00000000000000000000000000"))
+    assert not matches(with_checksum("aa02000f0f00000000000000000000000000"))
     # Wrong opcode.
     assert not matches(ACTIVITY_FRAME)
 
@@ -825,13 +912,13 @@ def test_poll_response_matcher_without_a_subtype_ignores_byte_four() -> None:
     """
     matches = _poll_response_matcher(Commands.GETLOG.value)
     assert matches(ACTIVITY_FRAME)
-    assert matches(_with_checksum("bb2d00002000000000000000000000000000"))
+    assert matches(with_checksum("bb2d00002000000000000000000000000000"))
     # Still opcode-gated.
     assert not matches(BATTERY_FRAME)
     # An acknowledgment carries the request's own byte[4], which is zero for
     # this command and so reads as a lock operation record. Only the 0xBB check
     # keeps it from being returned as a record.
-    assert not matches(_with_checksum("aa2d00000000000000000000000000000000"))
+    assert not matches(with_checksum("aa2d00000000000000000000000000000000"))
 
 
 @pytest.mark.asyncio
@@ -899,7 +986,7 @@ async def test_a_poll_is_not_answered_by_a_frame_of_another_subtype(
 
 def _built_depth_frame(count: int) -> bytes:
     """Build a LOCK_EVENTS_UNREAD reply to DEPTH_FRAME's layout, count at [8:12]."""
-    return _with_checksum(
+    return with_checksum(
         "bb02000009000000"
         + count.to_bytes(4, "little", signed=True).hex()
         + "000000000200"
@@ -960,21 +1047,6 @@ async def test_an_unsolicited_count_reply_answers_no_other_wait(
 
     assert emitted == [[BatteryState(5.241, 28)]]
     assert "Unknown state" not in caplog.text
-
-
-def test_another_getstatus_subtype_is_still_unknown(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A GETSTATUS reply of a subtype the library does not decode stays unknown."""
-    lock = _make_lock()
-    # Built: a GETSTATUS reply with subtype 0x0A at byte[4].
-    frame = _with_checksum("bb0200000a00000000000000000000000000")
-
-    with caplog.at_level(logging.INFO, logger="yalexs_ble.lock"):
-        assert lock._parse_state(frame) is None
-        lock._internal_state_callback(frame)
-
-    assert "Unknown state" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -1170,12 +1242,16 @@ async def test_set_keycode_pin_validation(pin: str) -> None:
         ("get_keycode", (1,)),
         ("get_parameter", (0xB2,)),
         ("set_parameter", (0xB2, 30)),
+        ("get_status", (0x0A,)),
+        ("sync_rtc", ()),
+        ("set_rtc", (1003,)),
+        ("set_timezone_info", (bytes(12),)),
         ("get_unity_parameter", (0x01,)),
         ("set_unity_parameter", (0x0D, 0xFF)),
     ],
 )
 async def test_lock_commands_require_a_connection(
-    method: str, args: tuple[int, ...]
+    method: str, args: tuple[object, ...]
 ) -> None:
     lock = _make_lock()
     with pytest.raises(DisconnectedError):
@@ -1236,6 +1312,26 @@ def test_no_state_frames_produce_no_state(frame: bytes) -> None:
     assert lock._parse_state(frame) == ()
     lock._internal_state_callback(frame)
     assert received == []
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        RTC_FRAME,
+        LOCK_EVENTS_FRAME,
+    ],
+    ids=bytes.hex,
+)
+def test_undecoded_status_frames_produce_no_state(
+    frame: bytes, caplog: pytest.LogCaptureFixture
+) -> None:
+    received: list[object] = []
+    lock = _make_lock(received.append)
+    assert lock._parse_state(frame) == ()
+    with caplog.at_level(logging.INFO, logger="yalexs_ble.lock"):
+        lock._internal_state_callback(frame)
+    assert received == []
+    assert "Unknown state" not in caplog.text
 
 
 # GetLog replies captured from a Yale lock: a LockOperation (0x00) record and
@@ -1387,7 +1483,7 @@ def _ack_frame(opcode: int, operation_byte: int) -> bytes:
     frame[0x01] = opcode
     frame[0x04] = operation_byte
     frame[0x10] = 0x02
-    return _with_checksum(frame.hex())
+    return with_checksum(frame.hex())
 
 
 UNLATCH_ACK = _ack_frame(Commands.UNLOCK, UNLATCH_OPERATION_BYTE)
@@ -1399,7 +1495,7 @@ def _op_response_frame(opcode: int, result: int = OperationError.COMM_SUCCESS) -
     frame[0x00] = 0xBB
     frame[0x01] = opcode
     frame[0x0F] = result
-    return _with_checksum(frame.hex())
+    return with_checksum(frame.hex())
 
 
 async def _drive_operation(
@@ -1594,11 +1690,23 @@ async def test_force_unlatch_does_not_retry_a_raising_write() -> None:
     assert isinstance(excinfo.value.__cause__, BleakError)
 
 
-@pytest.mark.parametrize("error", [OperationFailedError, UnityParameterError])
-def test_an_error_is_reachable_from_the_package_root(error: type[Exception]) -> None:
-    """The error is exported from the package root."""
-    assert getattr(yalexs_ble, error.__name__) is error
-    assert error.__name__ in yalexs_ble.__all__
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("ExchangeTimes", ExchangeTimes),
+        ("OperationFailedError", OperationFailedError),
+        ("RtcWrite", RtcWrite),
+        ("StatusReply", StatusReply),
+        ("StatusType", StatusType),
+        ("UnityParameterError", UnityParameterError),
+    ],
+)
+def test_a_public_name_is_reachable_from_the_package_root(
+    name: str, value: object
+) -> None:
+    """The name is exported from the package root."""
+    assert getattr(yalexs_ble, name) is value
+    assert name in yalexs_ble.__all__
 
 
 @pytest.mark.asyncio
@@ -1972,6 +2080,158 @@ def _answered_by(session: Session, *frames: bytes) -> AsyncMock:
     return AsyncMock(side_effect=deliver)
 
 
+# The offset that makes sync_rtc write CLOCK_WRITE_TIME half a second after HOST_START,
+# and what sync_rtc returns for that write when the lock answers at once.
+CLOCK_WRITE_OFFSET = CLOCK_WRITE_TIME - HOST_START - 0.5
+CLOCK_WRITE = RtcWrite(
+    CLOCK_WRITE_TIME, ExchangeTimes(HOST_START + 0.5, HOST_START + 0.5)
+)
+# A constructed SetRTC 0xBB reply.
+CLOCK_WRITE_RESPONSE = with_checksum("bb1000000000000000000000000000000000")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "args", "frames", "value", "states"),
+    [
+        pytest.param(
+            "get_status",
+            (StatusType.RTC,),
+            [RTC_FRAME],
+            StatusReply(1793448000, AT_HOST_START),
+            [],
+            id="status-rtc-answer",
+        ),
+        pytest.param(
+            "get_status",
+            (StatusType.LOCK_ONLY,),
+            [
+                bb_frame(
+                    Commands.GETSTATUS.value,
+                    StatusType.LOCK_ONLY.value,
+                    value=LockStatus.LOCKED.value,
+                )
+            ],
+            StatusReply(LockStatus.LOCKED.value, AT_HOST_START),
+            [[LockStatus.LOCKED]],
+            id="status-lock-only-answer",
+        ),
+        pytest.param(
+            "unread_event_count",
+            (),
+            [DEPTH_FRAME],
+            242,
+            [],
+            id="unread-event-count-answer",
+        ),
+        pytest.param(
+            "get_status",
+            (StatusType.RTC,),
+            [
+                # Constructed status push reporting UNLOCKED.
+                with_checksum("bb0200000200000003000000000000000000"),
+                RTC_FRAME,
+            ],
+            StatusReply(1793448000, AT_HOST_START),
+            [[LockStatus.UNLOCKED]],
+            id="status-push-of-another-type-first",
+        ),
+        pytest.param(
+            "get_status",
+            (0x08,),
+            [LOCK_EVENTS_FRAME],
+            StatusReply(3735928559, AT_HOST_START),
+            [],
+            id="status-filler-answer",
+        ),
+        pytest.param(
+            "get_status",
+            (StatusType.RTC,),
+            [bb_frame(Commands.GETSTATUS.value, StatusType.RTC.value, 0x00000000)],
+            StatusReply(0, AT_HOST_START),
+            [],
+            id="status-lowest-value",
+        ),
+        pytest.param(
+            "get_status",
+            (StatusType.RTC,),
+            [bb_frame(Commands.GETSTATUS.value, StatusType.RTC.value, 0xFFFFFFFF)],
+            StatusReply(4294967295, AT_HOST_START),
+            [],
+            id="status-highest-value",
+        ),
+        pytest.param(
+            "sync_rtc",
+            {"offset": CLOCK_WRITE_OFFSET},
+            [CLOCK_WRITE_ACK],
+            CLOCK_WRITE,
+            [],
+            id="clock-aa-frame",
+        ),
+        pytest.param(
+            "sync_rtc",
+            {"offset": CLOCK_WRITE_OFFSET},
+            [CLOCK_WRITE_RESPONSE],
+            CLOCK_WRITE,
+            [],
+            id="clock-bb-frame",
+        ),
+        pytest.param(
+            "sync_rtc",
+            {"offset": CLOCK_WRITE_OFFSET},
+            [
+                # Constructed status push reporting UNLOCKED.
+                with_checksum("bb0200000200000003000000000000000000"),
+                LOCK_ACK,
+                CLOCK_WRITE_ACK,
+            ],
+            CLOCK_WRITE,
+            [[LockStatus.UNLOCKED]],
+            id="clock-status-push-and-another-ack-first",
+        ),
+        pytest.param(
+            "set_timezone_info",
+            (ZONE_PAYLOAD,),
+            [ZONE_REPLY],
+            ZONE_REPLY[0x04:0x10],
+            [],
+            id="zone-bb-frame",
+        ),
+        pytest.param(
+            "set_timezone_info",
+            (ZONE_PAYLOAD,),
+            [ZONE_ACK, ZONE_REPLY],
+            ZONE_REPLY[0x04:0x10],
+            [],
+            id="zone-ack-first",
+        ),
+        pytest.param(
+            "set_timezone_info",
+            (ZONE_PAYLOAD,),
+            [CLOCK_WRITE_RESPONSE, ZONE_REPLY],
+            ZONE_REPLY[0x04:0x10],
+            [],
+            id="zone-clock-reply-first",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("host_clock")
+async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
+    method: str,
+    args: tuple[object, ...] | dict[str, float],
+    frames: list[bytes],
+    value: object,
+    states: list[list[LockStateValue]],
+) -> None:
+    """The command completes on its own reply and not on a frame of another command."""
+    received: list[list[LockStateValue]] = []
+    lock, session = _connected_lock(lambda s: received.append(list(s)))
+    session.client.write_gatt_char = _answered_by(session, *frames)
+
+    assert await call_method(lock, method, args) == value
+    assert received == states
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("method", "args", "frames", "value", "states"),
@@ -2123,6 +2383,198 @@ async def test_a_parameter_command_completes_on_its_own_bb_frame(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("status_type", "byte_4"),
+    [
+        pytest.param(StatusType.LOCK_ONLY, 0x02, id="LOCK_ONLY"),
+        pytest.param(StatusType.LOCK_EVENTS_UNREAD, 0x09, id="LOCK_EVENTS_UNREAD"),
+        pytest.param(StatusType.RTC, 0x0A, id="RTC"),
+        pytest.param(StatusType.BATTERY, 0x0F, id="BATTERY"),
+        pytest.param(StatusType.DOOR_ONLY, 0x2E, id="DOOR_ONLY"),
+        pytest.param(StatusType.DOOR_AND_LOCK, 0x2F, id="DOOR_AND_LOCK"),
+        pytest.param(0x00, 0x00, id="lowest-id"),
+        pytest.param(0xFF, 0xFF, id="highest-id"),
+    ],
+)
+async def test_get_status_sends_the_type_in_byte_4(
+    status_type: int, byte_4: int
+) -> None:
+    """The GetStatus frame holds the status type at byte 4."""
+    lock, session = _connected_lock()
+    session.client.write_gatt_char = _answered_by(
+        session, bb_frame(Commands.GETSTATUS.value, status_type, value=0)
+    )
+
+    assert (await lock.get_status(status_type)).value == 0
+
+    (written,) = (
+        call.args[1] for call in session.client.write_gatt_char.await_args_list
+    )
+    assert (written[0x01], written[0x04]) == (Commands.GETSTATUS.value, byte_4)
+
+
+def test_status_type_has_one_name_per_status_type() -> None:
+    """StatusType has these six members and no alias."""
+    assert {name: member.value for name, member in StatusType.__members__.items()} == {
+        "LOCK_ONLY": 0x02,
+        "DOOR_ONLY": 0x2E,
+        "DOOR_AND_LOCK": 0x2F,
+        "BATTERY": 0x0F,
+        "LOCK_EVENTS_UNREAD": 0x09,
+        "RTC": 0x0A,
+    }
+
+
+# RTC_FRAME with its checksum broken, so the session refuses it and writes again.
+CORRUPT_RTC_FRAME = bytes([*RTC_FRAME[:3], RTC_FRAME[3] ^ 0x01, *RTC_FRAME[4:]])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("frame_before", "answers", "after_write", "times"),
+    [
+        pytest.param(
+            None, [(0.35, RTC_FRAME)], False, (1000.0, 1000.35), id="answered"
+        ),
+        pytest.param(
+            None,
+            [(0.35, RTC_FRAME)],
+            True,
+            (1000.0, 1000.35),
+            id="answered-after-the-write-returns",
+        ),
+        pytest.param(
+            None,
+            [(0.1, CORRUPT_RTC_FRAME), (0.35, RTC_FRAME)],
+            False,
+            # The second write waits out COOLDOWN_TIME after the refused frame.
+            (1000.35, 1000.7),
+            id="answered-on-the-second-write",
+        ),
+        pytest.param(
+            0.1,
+            [(0.35, RTC_FRAME)],
+            False,
+            (1000.0 - 0.1 + COOLDOWN_TIME, 1000.5),
+            id="a-frame-0.1-s-before",
+        ),
+    ],
+)
+async def test_a_status_poll_returns_the_host_times_of_its_answered_write(
+    host_clock: HostClock,
+    frame_before: float | None,
+    answers: list[tuple[float, bytes]],
+    after_write: bool,
+    times: tuple[float, float],
+) -> None:
+    """The times are the host's at the write the lock answered and at its answer."""
+    lock, session = _connected_lock()
+    session.enable_cooldown()
+    if frame_before is not None:
+        host_clock.now -= frame_before
+        # Constructed status push reporting UNLOCKED.
+        session._notify(
+            0, bytearray(with_checksum("bb0200000200000003000000000000000000"))
+        )
+        host_clock.now += frame_before
+    written_at: list[float] = []
+
+    def answer(delay: float, frame: bytes) -> None:
+        host_clock.advance(delay)
+        session._notify(0, bytearray(frame))
+
+    async def write_gatt_char(*_: object) -> None:
+        written_at.append(host_clock.now)
+        if after_write:
+            asyncio.get_running_loop().call_soon(answer, *answers.pop(0))
+        else:
+            answer(*answers.pop(0))
+
+    session.client.write_gatt_char = write_gatt_char
+
+    reply = await lock.get_status(StatusType.RTC)
+
+    assert reply.value == 1793448000
+    assert (reply.times.request_written, reply.times.reply_received) == pytest.approx(
+        times
+    )
+    assert reply.times.request_written == written_at[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "second", "frames", "value"),
+    [
+        pytest.param(
+            ("get_status", (StatusType.RTC,)),
+            ("get_status", (StatusType.RTC,)),
+            [
+                RTC_FRAME,
+                bb_frame(Commands.GETSTATUS.value, StatusType.RTC.value, 1793448060),
+            ],
+            StatusReply(1793448000, AT_HOST_START),
+            id="get-status-then-get-status",
+        ),
+        pytest.param(
+            ("door_status", ()),
+            ("get_status", (StatusType.DOOR_ONLY,)),
+            [
+                DOOR_FRAME,
+                bb_frame(
+                    Commands.GETSTATUS.value,
+                    StatusType.DOOR_ONLY.value,
+                    DoorStatus.OPENED.value,
+                ),
+            ],
+            StatusReply(DoorStatus.CLOSED.value, AT_HOST_START),
+            id="door-status-then-get-status",
+        ),
+        pytest.param(
+            ("get_status", (StatusType.DOOR_ONLY,)),
+            ("door_status", ()),
+            [
+                DOOR_FRAME,
+                bb_frame(
+                    Commands.GETSTATUS.value,
+                    StatusType.DOOR_ONLY.value,
+                    DoorStatus.OPENED.value,
+                ),
+            ],
+            DoorStatus.CLOSED,
+            id="get-status-then-door-status",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("host_clock")
+async def test_a_late_status_answer_completes_the_next_status_poll_of_its_type(
+    first: tuple[str, tuple[int, ...]],
+    second: tuple[str, tuple[int, ...]],
+    frames: list[bytes],
+    value: object,
+) -> None:
+    """Known limit: a status poll takes a late answer to an earlier poll of its type."""
+    lock, session = _connected_lock()
+    writes = 0
+
+    async def write_gatt_char(*_: object) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == 2:
+            # The first poll's late answer arrives ahead of the second poll's own.
+            for frame in frames:
+                session._notify(0, bytearray(frame))
+
+    session.client.write_gatt_char = write_gatt_char
+
+    with patch("yalexs_ble.util.asyncio_timeout", lambda _: asyncio.timeout(0.01)):
+        with pytest.raises(TimeoutError):
+            await getattr(lock, first[0])(*first[1])
+        assert await getattr(lock, second[0])(*second[1]) == value
+
+    assert writes == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("parameter", "value", "value_bytes"),
     [
         pytest.param(0xB2, 0x80000001, "01000080", id="little-endian"),
@@ -2151,6 +2603,631 @@ async def test_set_parameter_writes_the_value_little_endian_and_returns_the_answ
     assert written[0x08:0x0C] == bytes.fromhex(value_bytes)
     assert written[0x10] == 0x02
     assert len(written) == RESPONSE_FRAME_LEN
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("seconds", "time_bytes"),
+    [
+        pytest.param(0, "00000000", id="lowest"),
+        pytest.param(1, "01000000", id="one"),
+        pytest.param(1791043200, "8026c16a", id="little-endian"),
+        pytest.param(0xFFFFFFFF, "ffffffff", id="highest"),
+    ],
+)
+@pytest.mark.usefixtures("host_clock")
+async def test_sync_rtc_writes_the_time_little_endian_at_bytes_4_to_7(
+    seconds: int, time_bytes: str
+) -> None:
+    """The SetRTC frame holds the time at bytes 4 to 7 and zero from byte 8 to 15."""
+    lock, session = _connected_lock()
+    session.client.write_gatt_char = _answered_by(session, CLOCK_WRITE_ACK)
+
+    await lock.sync_rtc(offset=seconds - HOST_START - 0.5)
+
+    (written,) = (
+        call.args[1] for call in session.client.write_gatt_char.await_args_list
+    )
+    assert written[0x00] == 0xEE
+    assert written[0x01] == Commands.SETRTC.value
+    assert written[0x04:0x08] == bytes.fromhex(time_bytes)
+    assert written[0x08:0x10] == bytes(8)
+    assert written[0x10] == 0x02
+    assert len(written) == RESPONSE_FRAME_LEN
+    assert _simple_checksum(written) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("start", "method", "args", "frames_at", "seconds", "written_at"),
+    [
+        pytest.param(1000.3, "sync_rtc", {}, [], 1001, 1001.0, id="host-time"),
+        pytest.param(
+            1000.3,
+            "sync_rtc",
+            {"offset": -0.4},
+            [],
+            1000,
+            1000.4,
+            id="behind-the-host",
+        ),
+        pytest.param(
+            1000.3,
+            "sync_rtc",
+            {"offset": 2.5},
+            [],
+            1003,
+            1000.5,
+            id="ahead-of-the-host",
+        ),
+        pytest.param(
+            1000.3,
+            "sync_rtc",
+            {"offset": 2},
+            [],
+            1003,
+            1001.0,
+            id="an-int-offset",
+        ),
+        pytest.param(
+            1001.0 - RTC_SEND_LEAD / 2,
+            "sync_rtc",
+            {},
+            [],
+            1002,
+            1002.0,
+            id="within-the-lead",
+        ),
+        pytest.param(
+            1000.3,
+            "sync_rtc",
+            {},
+            [1000.5],
+            1001,
+            1001.0,
+            id="a-frame-0.5-s-before-the-moment",
+        ),
+        pytest.param(
+            1000.3,
+            "sync_rtc",
+            {},
+            [1000.9],
+            1002,
+            1002.0,
+            id="a-frame-0.1-s-before-the-moment",
+        ),
+        pytest.param(
+            1000.3, "set_rtc", {"timestamp": 0}, [], 0, 1000.3, id="a-timestamp-of-zero"
+        ),
+        pytest.param(
+            1000.3, "set_rtc", (1003,), [], 1003, 1000.3, id="a-timestamp-ahead"
+        ),
+    ],
+)
+async def test_sync_rtc_writes_at_its_moment_and_set_rtc_at_once(
+    host_clock: HostClock,
+    start: float,
+    method: str,
+    args: tuple[int, ...] | dict[str, float],
+    frames_at: list[float],
+    seconds: int,
+    written_at: float,
+) -> None:
+    """A frame that leaves the cooldown running at the moment moves it a second."""
+    lock, session = _connected_lock()
+    session.enable_cooldown()
+    host_clock.now = start
+    for at in frames_at:
+        host_clock.due.append(
+            (
+                at,
+                # Constructed status push reporting UNLOCKED.
+                lambda: session._notify(
+                    0, bytearray(with_checksum("bb0200000200000003000000000000000000"))
+                ),
+            )
+        )
+    writes: list[tuple[float, bytes]] = []
+
+    async def write_gatt_char(_char: object, frame: bytes, _response: bool) -> None:
+        writes.append((host_clock.now, bytes(frame)))
+        host_clock.advance(0.35)
+        session._notify(0, bytearray(CLOCK_WRITE_ACK))
+
+    session.client.write_gatt_char = write_gatt_char
+
+    rtc_write = await call_method(lock, method, args)
+
+    ((at, frame),) = writes
+    assert at == pytest.approx(written_at)
+    assert frame[0x04:0x08] == seconds.to_bytes(4, "little")
+    assert rtc_write.second == seconds
+    assert (
+        rtc_write.times.request_written,
+        rtc_write.times.reply_received,
+    ) == pytest.approx((written_at, written_at + 0.35))
+
+
+# CLOCK_WRITE_ACK with its checksum broken, so the session rejects it and tries again.
+CORRUPT_CLOCK_WRITE_ACK = bytes(
+    [*CLOCK_WRITE_ACK[:3], CLOCK_WRITE_ACK[3] ^ 0x01, *CLOCK_WRITE_ACK[4:]]
+)
+CLOCK_KEY = bytes(range(16))
+
+
+def _keyed_lock() -> tuple[Lock, Session, Callable[[bytes], bytes]]:
+    """Return a Lock on a real Session keyed with CLOCK_KEY, and the lock's decryption
+    of a written frame.
+    """
+    lock = _make_lock()
+    client = MagicMock(is_connected=True, disconnect=AsyncMock())
+    session = Session(
+        client,
+        "mylock",
+        asyncio.Lock(),
+        set(),
+        lock._failed_write_disconnects,
+        lock._internal_state_callback,
+    )
+    session.set_key(CLOCK_KEY)
+    lock.client = client
+    lock.session = session
+    lock.secure_session = MagicMock()
+    lock_decryptor = Cipher(algorithms.AES(CLOCK_KEY), modes.CBC(bytes(16))).decryptor()
+    return lock, session, lambda frame: lock_decryptor.update(frame[:16]) + frame[16:]
+
+
+def _lock_encryptor() -> Callable[[bytes], bytes]:
+    """Return a function that encrypts frames as the lock keyed with CLOCK_KEY does."""
+    encryptor = Cipher(algorithms.AES(CLOCK_KEY), modes.CBC(bytes(16))).encryptor()
+    return lambda frame: encryptor.update(frame[:16]) + frame[16:]
+
+
+def _clock_frame(session: Session, second: int) -> bytes:
+    """The unencrypted SetRTC frame for second, with its checksum."""
+    frame = session.build_command(Commands.SETRTC)
+    frame[0x04:0x08] = second.to_bytes(4, "little")
+    session._write_checksum(frame)
+    return bytes(frame)
+
+
+@pytest.mark.asyncio
+async def test_a_sync_rtc_re_send_holds_the_second_for_its_own_moment(
+    host_clock: HostClock,
+) -> None:
+    """A write re-sent after a frame that fails validation holds the second for its
+    own moment.
+    """
+    lock, session, decrypt_at_the_lock = _keyed_lock()
+    session.enable_cooldown()
+    encrypt_at_the_lock = _lock_encryptor()
+    host_clock.now = 1000.3
+    replies = [CORRUPT_CLOCK_WRITE_ACK, CLOCK_WRITE_ACK]
+    at_the_lock: list[tuple[float, bytes]] = []
+
+    async def write_gatt_char(_char: object, frame: bytes, _response: bool) -> None:
+        at_the_lock.append((host_clock.now, decrypt_at_the_lock(frame)))
+        host_clock.advance(0.35)
+        session._notify(0, bytearray(encrypt_at_the_lock(replies.pop(0))))
+
+    session.client.write_gatt_char = write_gatt_char
+
+    rtc_write = await lock.sync_rtc()
+
+    assert [frame for _, frame in at_the_lock] == [
+        _clock_frame(session, 1001),
+        _clock_frame(session, 1002),
+    ]
+    assert [at for at, _ in at_the_lock] == pytest.approx([1001.0, 1002.0])
+    assert rtc_write.second == 1002
+    assert (
+        rtc_write.times.request_written,
+        rtc_write.times.reply_received,
+    ) == pytest.approx((1002.0, 1002.35))
+
+
+def _stop_waits_at_their_due_call(
+    host_clock: HostClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Patch the sleep so a wait reaching a due call makes that call and then pends."""
+    clock_sleep = asyncio.sleep
+
+    async def sleep(delay: float) -> None:
+        # A wait still running when the frame arrives never ends on its own.
+        if host_clock.due and host_clock.due[0][0] <= host_clock.now + delay:
+            host_clock.advance(host_clock.due[0][0] - host_clock.now)
+            await asyncio.Event().wait()
+        await clock_sleep(delay)
+
+    monkeypatch.setattr("yalexs_ble.session.asyncio.sleep", sleep)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reply_at", "sleep_ends_at_the_reply", "reply_received"),
+    [
+        pytest.param(1001.8, True, 1001.8, id="during-the-wait-for-the-moment"),
+        pytest.param(1002.0, False, 1002.0, id="at-the-moment-before-the-write"),
+    ],
+)
+async def test_a_reply_before_the_re_send_is_written_completes_the_sync_rtc(
+    host_clock: HostClock,
+    monkeypatch: pytest.MonkeyPatch,
+    reply_at: float,
+    sleep_ends_at_the_reply: bool,
+    reply_received: float,
+) -> None:
+    """The first write's reply arriving before the re-send is written ends the call."""
+    lock, session = _connected_lock()
+    session.enable_cooldown()
+    host_clock.now = 1000.3
+    if sleep_ends_at_the_reply:
+        host_clock.due.append(
+            (reply_at, lambda: session._notify(0, bytearray(CLOCK_WRITE_ACK)))
+        )
+        _stop_waits_at_their_due_call(host_clock, monkeypatch)
+    else:
+        loop = asyncio.get_running_loop()
+
+        def reply_two_passes_later() -> None:
+            # By then the prepare has filled its copy, and the re-send is not yet
+            # written.
+            loop.call_soon(
+                loop.call_soon, session._notify, 0, bytearray(CLOCK_WRITE_ACK)
+            )
+
+        host_clock.due.append((reply_at, reply_two_passes_later))
+    writes: list[tuple[float, bytes]] = []
+
+    async def write_gatt_char(_char: object, frame: bytes, _response: bool) -> None:
+        writes.append((host_clock.now, bytes(frame)))
+        host_clock.advance(0.35)
+        session._notify(0, bytearray(CORRUPT_CLOCK_WRITE_ACK))
+
+    session.client.write_gatt_char = write_gatt_char
+
+    rtc_write = await lock.sync_rtc()
+
+    ((at, frame),) = writes
+    assert at == pytest.approx(1001.0)
+    assert frame[0x04:0x08] == (1001).to_bytes(4, "little")
+    assert rtc_write.second == 1001
+    assert (
+        rtc_write.times.request_written,
+        rtc_write.times.reply_received,
+    ) == pytest.approx((1001.0, reply_received))
+    # One pass of the loop lets a cancelled prepare end, and none outlives the call.
+    await asyncio.sleep(0)
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
+@pytest.mark.asyncio
+async def test_an_attempt_ended_during_its_wait_for_the_moment_writes_nothing(
+    host_clock: HostClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An attempt ended during a re-send's wait for its moment writes nothing.
+
+    A frame that fails validation ends it, and the next attempt writes the second
+    for its own moment.
+    """
+    lock, session, decrypt_at_the_lock = _keyed_lock()
+    session.enable_cooldown()
+    encrypt_at_the_lock = _lock_encryptor()
+    host_clock.now = 1000.3
+    host_clock.due.append(
+        (
+            1001.8,
+            lambda: session._notify(
+                0, bytearray(encrypt_at_the_lock(CORRUPT_CLOCK_WRITE_ACK))
+            ),
+        )
+    )
+    _stop_waits_at_their_due_call(host_clock, monkeypatch)
+    replies = [CORRUPT_CLOCK_WRITE_ACK, CLOCK_WRITE_ACK]
+    at_the_lock: list[tuple[float, bytes]] = []
+
+    async def write_gatt_char(_char: object, frame: bytes, _response: bool) -> None:
+        at_the_lock.append((host_clock.now, decrypt_at_the_lock(frame)))
+        host_clock.advance(0.35)
+        session._notify(0, bytearray(encrypt_at_the_lock(replies.pop(0))))
+
+    session.client.write_gatt_char = write_gatt_char
+
+    rtc_write = await lock.sync_rtc()
+
+    assert [frame for _, frame in at_the_lock] == [
+        _clock_frame(session, 1001),
+        _clock_frame(session, 1003),
+    ]
+    assert [at for at, _ in at_the_lock] == pytest.approx([1001.0, 1003.0])
+    assert rtc_write.second == 1003
+    assert (
+        rtc_write.times.request_written,
+        rtc_write.times.reply_received,
+    ) == pytest.approx((1003.0, 1003.35))
+
+
+@pytest.mark.asyncio
+async def test_a_re_send_chooses_its_second_once_the_cooldown_pause_is_over(
+    host_clock: HostClock,
+) -> None:
+    """A re-send's second is chosen after the cooldown that the rejected frame restarts.
+
+    The frame arrives 0.252 s before a whole second, so the pause ends less than
+    RTC_SEND_LEAD before it, and the re-send takes the second after.
+    """
+    lock, session = _connected_lock()
+    session.enable_cooldown()
+    host_clock.now = 1000.3
+    replies = [CORRUPT_CLOCK_WRITE_ACK, CLOCK_WRITE_ACK]
+    writes: list[tuple[float, bytes]] = []
+
+    async def write_gatt_char(_char: object, frame: bytes, _response: bool) -> None:
+        writes.append((host_clock.now, bytes(frame)))
+        host_clock.advance(0.748)
+        session._notify(0, bytearray(replies.pop(0)))
+
+    session.client.write_gatt_char = write_gatt_char
+
+    rtc_write = await lock.sync_rtc()
+
+    assert [frame[0x04:0x08] for _, frame in writes] == [
+        (1001).to_bytes(4, "little"),
+        (1003).to_bytes(4, "little"),
+    ]
+    assert [at for at, _ in writes] == pytest.approx([1001.0, 1003.0])
+    assert rtc_write.second == 1003
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("host_clock")
+async def test_a_sync_rtc_re_send_past_the_last_second_raises_and_is_not_written() -> (
+    None
+):
+    """A re-send whose second does not fit four unsigned bytes raises ValueError."""
+    lock, session = _connected_lock()
+    session.enable_cooldown()
+    session.client.write_gatt_char = _answered_by(session, CORRUPT_CLOCK_WRITE_ACK)
+
+    with pytest.raises(ValueError, match=r"\(0 to 0xFFFFFFFF\): 4294967296$"):
+        await lock.sync_rtc(offset=0xFFFFFFFF - HOST_START - 0.5)
+
+    assert session.client.write_gatt_char.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("host_clock")
+async def test_a_re_send_that_fails_as_the_reply_arrives_logs_nothing() -> None:
+    """The reply completes the call, and the re-send's failed prepare is not logged."""
+    lock, session = _connected_lock()
+    session.enable_cooldown()
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+
+    async def write_gatt_char(_char: object, _frame: bytes, _response: bool) -> None:
+        session._notify(0, bytearray(CORRUPT_CLOCK_WRITE_ACK))
+        # Delivered in the loop pass in which the re-send's prepare raises.
+        loop.call_soon(session._notify, 0, bytearray(CLOCK_WRITE_ACK))
+
+    session.client.write_gatt_char = AsyncMock(side_effect=write_gatt_char)
+
+    try:
+        rtc_write = await lock.sync_rtc(offset=0xFFFFFFFF - HOST_START - 0.5)
+        gc.collect()
+    finally:
+        loop.set_exception_handler(None)
+
+    assert rtc_write.second == 0xFFFFFFFF
+    assert session.client.write_gatt_char.await_count == 1
+    assert unhandled == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("host_clock")
+async def test_a_set_rtc_re_send_decrypts_at_the_lock_to_the_callers_value() -> None:
+    """Each set_rtc write, a re-send after a frame that fails validation included,
+    decrypts at the lock to the caller's value.
+    """
+    lock, session, decrypt_at_the_lock = _keyed_lock()
+    session.enable_cooldown()
+    encrypt_at_the_lock = _lock_encryptor()
+    replies = [CORRUPT_CLOCK_WRITE_ACK, CLOCK_WRITE_ACK]
+    writes: list[bytes] = []
+
+    async def write_gatt_char(_char: object, frame: bytes, _response: bool) -> None:
+        writes.append(bytes(frame))
+        session._notify(0, bytearray(encrypt_at_the_lock(replies.pop(0))))
+
+    session.client.write_gatt_char = write_gatt_char
+
+    await lock.set_rtc(1003)
+
+    assert [decrypt_at_the_lock(frame) for frame in writes] == [
+        _clock_frame(session, 1003)
+    ] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(bytes(12), id="all-zero"),
+        pytest.param(ZONE_PAYLOAD, id="every-byte-distinct"),
+        pytest.param(bytearray(ZONE_PAYLOAD), id="a-bytearray"),
+    ],
+)
+async def test_set_timezone_info_writes_the_payload_at_bytes_4_to_15(
+    payload: bytes,
+) -> None:
+    """The TimeZone_Info frame holds the payload at bytes 4 to 15 as given."""
+    lock, session = _connected_lock()
+    session.client.write_gatt_char = _answered_by(session, ZONE_REPLY)
+
+    assert await lock.set_timezone_info(payload) == ZONE_REPLY[0x04:0x10]
+
+    (written,) = (
+        call.args[1] for call in session.client.write_gatt_char.await_args_list
+    )
+    assert written[0x00] == 0xEE
+    assert written[0x01] == Commands.TIMEZONE_INFO.value
+    assert written[0x04:0x10] == payload
+    assert written[0x10] == 0x02
+    assert len(written) == RESPONSE_FRAME_LEN
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("host_clock")
+async def test_sync_rtc_is_not_answered_by_a_frame_of_another_opcode() -> None:
+    """A status push or another command's acknowledgment does not answer SetRTC."""
+    lock, session = _connected_lock()
+    session.client.write_gatt_char = _answered_by(
+        session,
+        # Constructed status push reporting UNLOCKED.
+        with_checksum("bb0200000200000003000000000000000000"),
+        LOCK_ACK,
+    )
+
+    with (
+        patch("yalexs_ble.util.asyncio_timeout", lambda _: asyncio.timeout(0.01)),
+        pytest.raises(TimeoutError),
+    ):
+        await lock.sync_rtc()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("sync_rtc", {"offset": CLOCK_WRITE_OFFSET}),
+        ("set_rtc", (CLOCK_WRITE_TIME,)),
+    ],
+)
+@pytest.mark.usefixtures("host_clock")
+async def test_a_clock_write_names_its_call_in_the_session_log(
+    method: str,
+    args: tuple[int, ...] | dict[str, float],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The session's debug line for the SetRTC write names the call."""
+    lock, session = _connected_lock()
+    session.client.write_gatt_char = _answered_by(session, CLOCK_WRITE_ACK)
+
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.session"):
+        await call_method(lock, method, args)
+
+    assert f"Writing command {method} to " in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "args", "error", "match"),
+    [
+        (
+            "get_status",
+            (-1,),
+            ValueError,
+            "Status type is not an unsigned one-byte value",
+        ),
+        (
+            "get_status",
+            (0x100,),
+            ValueError,
+            "Status type is not an unsigned one-byte value",
+        ),
+        # An offset that puts the second to write just outside four unsigned bytes.
+        (
+            "sync_rtc",
+            {"offset": -HOST_START - 1.5},
+            ValueError,
+            r"four-byte value \(0 to 0xFFFFFFFF\): -1$",
+        ),
+        (
+            "sync_rtc",
+            {"offset": 0x100000000 - HOST_START - 0.5},
+            ValueError,
+            r"four-byte value \(0 to 0xFFFFFFFF\): 4294967296$",
+        ),
+        pytest.param("sync_rtc", (0.5,), TypeError, None, id="an-offset-by-position"),
+        pytest.param(
+            "sync_rtc",
+            {"timestamp": 1793750707},
+            TypeError,
+            None,
+            id="a-timestamp-to-sync-rtc",
+        ),
+        *CLOCK_OFFSET_BAD_ARGUMENTS,
+        pytest.param("set_rtc", (), TypeError, None, id="no-timestamp"),
+        pytest.param(
+            "set_rtc",
+            {"timestamp": 1793750707, "offset": 0.5},
+            TypeError,
+            None,
+            id="an-offset-to-set-rtc",
+        ),
+        pytest.param(
+            "set_rtc",
+            (1793750707.0,),
+            TypeError,
+            "Clock timestamp has type float, not int: 1793750707.0",
+            id="a-float",
+        ),
+        pytest.param(
+            "set_rtc",
+            (datetime.fromtimestamp(1793750707, UTC),),
+            TypeError,
+            "Clock timestamp has type datetime, not int",
+            id="a-datetime",
+        ),
+        pytest.param(
+            "set_rtc",
+            {"timestamp": True},
+            TypeError,
+            "Clock timestamp has type bool, not int: True",
+            id="a-bool",
+        ),
+        (
+            "set_rtc",
+            {"timestamp": -1},
+            ValueError,
+            r"four-byte value \(0 to 0xFFFFFFFF\): -1$",
+        ),
+        (
+            "set_rtc",
+            (0x100000000,),
+            ValueError,
+            r"four-byte value \(0 to 0xFFFFFFFF\): 4294967296$",
+        ),
+        (
+            "set_timezone_info",
+            (bytes(11),),
+            ValueError,
+            "Time zone payload is not 12 bytes: 11",
+        ),
+        (
+            "set_timezone_info",
+            (bytes(13),),
+            ValueError,
+            "Time zone payload is not 12 bytes: 13",
+        ),
+        *ZONE_PAYLOAD_BAD_ARGUMENTS,
+    ],
+)
+@pytest.mark.usefixtures("host_clock")
+async def test_commands_refuse_a_bad_argument_and_write_nothing(
+    method: str,
+    args: tuple[object, ...] | dict[str, object],
+    error: type[Exception],
+    match: str | None,
+) -> None:
+    """A bad argument raises and nothing is written."""
+    lock, session = _connected_lock()
+    session.client.write_gatt_char = AsyncMock()
+
+    with pytest.raises(error, match=match):
+        await call_method(lock, method, args)
+
+    session.client.write_gatt_char.assert_not_awaited()
 
 
 @pytest.mark.asyncio

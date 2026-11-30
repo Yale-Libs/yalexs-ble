@@ -3,9 +3,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from time import monotonic
+from time import monotonic, time
 
 from async_interrupt import interrupt
 from bleak import BleakClient
@@ -22,6 +22,7 @@ from .const import (
     READ_CHARACTERISTIC,
     RESPONSE_FRAME_LEN,
     WRITE_CHARACTERISTIC,
+    ExchangeTimes,
     OperationError,
 )
 
@@ -233,10 +234,13 @@ class Session:
         command: bytearray,
         command_name: str,
         response_matcher: Callable[[bytes], bool] | None = None,
-    ) -> bytes:
+        prepare: Callable[[bytearray], Awaitable[None]] | None = None,
+    ) -> tuple[bytes, ExchangeTimes]:
         """Write under the lock."""
         async with self._lock:
-            return await self._locked_write(command, command_name, response_matcher)
+            return await self._locked_write(
+                command, command_name, response_matcher, prepare
+            )
 
     def _disarm_wait(self) -> asyncio.Future[bytes] | None:
         """Disarm the solicited wait and return its future, if one was armed.
@@ -444,7 +448,8 @@ class Session:
         command: bytearray,
         command_name: str,
         response_matcher: Callable[[bytes], bool] | None = None,
-    ) -> bytes:
+        prepare: Callable[[bytearray], Awaitable[None]] | None = None,
+    ) -> tuple[bytes, ExchangeTimes]:
         self._check_link_for_write()
 
         # The loop never exhausts: the last attempt re-raises, so the only
@@ -457,10 +462,16 @@ class Session:
                 async with util.asyncio_timeout(RESPONSE_TIMEOUT):
                     if attempt:
                         await self._wait_for_cooldown_or_answer(future)
+                        if prepare is not None:
+                            await self._prepare_unless_answered(
+                                command, prepare, future
+                            )
                     if not future.done():
+                        request_written = time()
                         await self._write_command(command, command_name)
                         _LOGGER.debug("%s: Waiting for response", self.name)
                     result = await future
+                    reply_received = time()
                 break
             except ResponseError:
                 if attempt == 2:
@@ -478,7 +489,7 @@ class Session:
                 ):
                     future.exception()
         _LOGGER.debug("%s: Got response: %s", self.name, result.hex())
-        return result
+        return result, ExchangeTimes(request_written, reply_received)
 
     async def _locked_write_operation(
         self,
@@ -619,6 +630,10 @@ class Session:
         except BleakError as err:
             _LOGGER.debug("%s: Bleak error stopping notify: %s", self.name, err)
 
+    def cooling_down(self) -> bool:
+        """Whether the cooldown after the last notification is still running."""
+        return self._cooldown_remaining() > 0
+
     def _cooldown_remaining(self) -> float:
         """Return the seconds of cooldown left, 0 or less when none is running."""
         if not self._enable_cooldown:
@@ -638,6 +653,26 @@ class Session:
         while not answer.done() and (remaining := self._cooldown_remaining()) > 0:
             await asyncio.wait((answer,), timeout=remaining)
 
+    async def _prepare_unless_answered(
+        self,
+        command: bytearray,
+        prepare: Callable[[bytearray], Awaitable[None]],
+        answer: asyncio.Future[bytes],
+    ) -> None:
+        """Run prepare on a copy of command, kept unless answer is done by then."""
+        filled = bytearray(command)
+        prepared = asyncio.ensure_future(prepare(filled))
+        try:
+            await asyncio.wait((prepared, answer), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # cancel() also marks a finished prepare's exception as retrieved.
+            prepared.cancel()
+        if answer.done():
+            return
+        prepared.result()
+        self._write_checksum(filled)
+        command[:] = filled
+
     def _raise_for_bleak_error(self, err: BleakError) -> None:
         """Raise AuthError or DisconnectedError for a BleakError that means one."""
         if self._first_request and util.is_key_error(err):
@@ -648,9 +683,19 @@ class Session:
             raise DisconnectedError(f"{self.name}: {err}") from err
 
     @contextlib.asynccontextmanager
-    async def _command_scope(self, command: bytearray) -> AsyncIterator[None]:
-        """Prepare a command and guard its exchange against a disconnect."""
+    async def _command_scope(
+        self,
+        command: bytearray,
+        *,
+        prepare: Callable[[bytearray], Awaitable[None]] | None = None,
+    ) -> AsyncIterator[None]:
+        """Wait out the cooldown, run prepare, and write the checksum.
+
+        The exchange that follows is guarded against a disconnect.
+        """
         await self._wait_for_cooldown()
+        if prepare is not None:
+            await prepare(command)
         self._write_checksum(command)
         disconnected_future = asyncio.get_running_loop().create_future()
         disconnected_futures = self._disconnected_futures
@@ -677,9 +722,32 @@ class Session:
         write times out). Without a matcher the first valid frame answers, as
         before.
         """
+        reply, _ = await self.execute_timed(command, command_name, response_matcher)
+        return reply
+
+    async def execute_timed(
+        self,
+        command: bytearray,
+        command_name: str,
+        response_matcher: Callable[[bytes], bool] | None = None,
+        *,
+        prepare: Callable[[bytearray], Awaitable[None]] | None = None,
+    ) -> tuple[bytes, ExchangeTimes]:
+        """Execute command as execute() does; also return the times of its exchange.
+
+        prepare, when given, is awaited with the command after the cooldown and
+        before its checksum is written, and with a copy of the command before each
+        re-send. A command given a prepare is left holding the unencrypted bytes of
+        its last write. The first prepare runs before the session's write lock is
+        taken, so a command holding the write lock at that moment delays the frame
+        past the moment prepare chose. For a command written more than once,
+        request_written is of the last write before the reply.
+        """
         try:
-            async with self._command_scope(command):
-                return await self._write(command, command_name, response_matcher)
+            async with self._command_scope(command, prepare=prepare):
+                return await self._write(
+                    command, command_name, response_matcher, prepare
+                )
         except BleakError as err:
             self._raise_for_bleak_error(err)
             raise
