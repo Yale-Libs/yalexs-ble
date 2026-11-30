@@ -8,6 +8,7 @@ import time
 from collections.abc import (
     Awaitable,
     Callable,
+    Container,
     Coroutine,
     Iterable,
     Iterator,
@@ -205,20 +206,6 @@ def publishing_read(push_lock: PushLock, *states: Any) -> AsyncMock:
         push_lock._state_callback(list(states))
 
     return AsyncMock(side_effect=_read)
-
-
-def _stub_status_polls(
-    mock_lock: MagicMock,
-    push_lock: PushLock,
-    lock: LockStatus = LockStatus.LOCKED,
-    door: DoorStatus = DoorStatus.CLOSED,
-) -> MagicMock:
-    """Answer lock_status(), door_status() and lock_and_door_status() as a lock does."""
-    mock_lock.lock_status = publishing_read(push_lock, lock)
-    mock_lock.door_status = publishing_read(push_lock, door)
-    mock_lock.lock_and_door_status = publishing_read(push_lock, lock, door)
-    mock_lock.session = MagicMock(write_failed=False)
-    return mock_lock
 
 
 @pytest.mark.asyncio
@@ -1408,11 +1395,7 @@ async def test_keep_alive_under_the_floor_sends_a_read_the_floor_allows(
     options: dict[str, bool | None] | None,
     reads: tuple[int, int, int],
 ) -> None:
-    """A keep-alive the floor would starve reads the battery or door, not the status.
-
-    The door read is the DOOR_ONLY request even while the combined poll is in
-    use, so the keep-alive never sends a request that returns the position.
-    """
+    """A keep-alive the floor would starve reads the battery or door, not the status."""
     push_lock = _connected_always_on_lock("aa:bb:cc:dd:ee:07", model, options)
     if battery_cooldown:
         push_lock._earliest_battery_attempt_time = time.monotonic() + 100.0
@@ -1600,15 +1583,13 @@ async def test_a_keep_alive_battery_write_that_does_not_return_holds_nothing_off
     """On a hung battery write the keep-alive sends no door request and arms no hold."""
     push_lock = _connected_always_on_lock("aa:bb:cc:dd:ee:9b")
     lock, session, client = _lock_on_a_real_session(push_lock)
-    session.cipher_encrypt = MagicMock(update=bytes)
     push_lock._client = lock
-    written: list[int] = []
-
-    async def hang(_char: object, command: bytearray, _response: bool) -> None:
-        written.append(command[0x04])
-        await asyncio.Event().wait()
-
-    client.write_gatt_char = AsyncMock(side_effect=hang)
+    written = _record_and_answer(
+        session,
+        client,
+        _STATUS_ANSWERS,
+        hang={(Commands.GETSTATUS.value, StatusType.BATTERY.value)},
+    )
     push_lock._hold_update()
 
     with (
@@ -1619,27 +1600,10 @@ async def test_a_keep_alive_battery_write_that_does_not_return_holds_nothing_off
         await asyncio.gather(*push_lock._background_tasks)
     await asyncio.sleep(0)
 
-    assert written == [StatusType.BATTERY.value]
+    assert [command[0x04] for command in written] == [StatusType.BATTERY.value]
     assert "Keep-alive status poll failed" in caplog.text
     assert "timed out; not asking again" not in caplog.text
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
-
-    # The battery request goes out on the next connection.
-    lock, session, client = _lock_on_a_real_session(push_lock)
-    session.cipher_encrypt = MagicMock(update=bytes)
-    push_lock._client = lock
-    written.clear()
-
-    async def answer(_char: object, command: bytearray, _response: bool) -> None:
-        written.append(command[0x04])
-        session._notify(0, bytearray(_STATUS_ANSWERS[(command[0x01], command[0x04])]))
-
-    client.write_gatt_char = AsyncMock(side_effect=answer)
-
-    push_lock._keep_alive()
-    await asyncio.gather(*push_lock._background_tasks)
-
-    assert written == [StatusType.BATTERY.value]
 
 
 @pytest.mark.asyncio
@@ -2065,7 +2029,6 @@ async def test_a_door_status_timeout_leaves_the_cycle_to_the_lock_status_poll() 
     push_lock._lock_info = TEST_LOCK_INFO
     mock_lock = _answering_lock(push_lock)
     mock_lock.door_status = AsyncMock(side_effect=TimeoutError)
-    mock_lock.session = MagicMock(write_failed=False)
 
     with patch.object(push_lock, "_ensure_connected", return_value=mock_lock):
         await push_lock._update()
@@ -2262,19 +2225,31 @@ async def test_a_battery_frame_reaches_the_display_through_the_real_decoder() ->
 
 
 @pytest.mark.asyncio
-async def test_a_door_frame_reaches_the_display_through_the_real_decoder() -> None:
-    """Pin the only route from a door status frame to the display.
-
-    door_status() asks for DOOR_ONLY, and with the fetch return discarded that
-    branch of Lock._parse_state is the one route between the lock's answering
-    frame and the published state, so this drives a real captured frame
-    through the real decoder into _update_any_state rather than stubbing
-    either side.
-    """
+@pytest.mark.parametrize(
+    ("frame", "lock_status"),
+    [
+        # A captured DOOR_ONLY push.
+        pytest.param(
+            "bb0200122e00000003000000000000000000", LockStatus.UNKNOWN, id="door-only"
+        ),
+        # A DOOR_AND_LOCK answer built to its layout, the lock at byte[8] and the
+        # door at byte[9].
+        pytest.param(
+            "bb02000c2f00000005030000000000000000",
+            LockStatus.LOCKED,
+            id="door-and-lock",
+        ),
+    ],
+)
+async def test_a_door_frame_reaches_the_display_through_the_real_decoder(
+    frame: str, lock_status: LockStatus
+) -> None:
+    """Pin the only route from each door status subtype's frame to the display."""
     push_lock, lock = _real_decoder_pair("aa:bb:cc:dd:ee:18")
 
-    lock._internal_state_callback(bytes.fromhex("bb0200122e00000003000000000000000000"))
+    lock._internal_state_callback(bytes.fromhex(frame))
 
+    assert push_lock.lock_status is lock_status
     assert push_lock.door_status is DoorStatus.OPENED
 
 
@@ -8999,11 +8974,14 @@ async def test_execute_lock_operation_hands_the_hooks_to_the_operation():
     ]
 
 
-def _answering_lock(push_lock: PushLock) -> MagicMock:
+def _answering_lock(
+    push_lock: PushLock, door: DoorStatus = DoorStatus.CLOSED
+) -> MagicMock:
     """A mock Lock whose reads publish through the state callback before returning."""
-    mock_lock = MagicMock()
+    mock_lock = MagicMock(session=MagicMock(write_failed=False))
     mock_lock.lock_status = publishing_read(push_lock, LockStatus.LOCKED)
-    mock_lock.door_status = publishing_read(push_lock, DoorStatus.CLOSED)
+    mock_lock.door_status = publishing_read(push_lock, door)
+    mock_lock.lock_and_door_status = publishing_read(push_lock, LockStatus.LOCKED, door)
     mock_lock.battery = publishing_read(
         push_lock, BatteryState(voltage=6.0, percentage=80)
     )
@@ -10107,11 +10085,15 @@ _HOST_TIME = CLOCK_WRITE_TIME - 0.5
 
 
 def _record_and_answer(
-    session: Session, client: MagicMock, answers: dict[tuple[int, int], bytes]
+    session: Session,
+    client: MagicMock,
+    answers: dict[tuple[int, int], bytes],
+    hang: Container[tuple[int, int]] = (),
 ) -> list[bytes]:
     """Record each command written to client and answer it by its bytes 1 and 4.
 
-    An answer of several frames is given as their concatenation.
+    An answer of several frames is given as their concatenation. A write whose
+    bytes 1 and 4 are in hang does not return.
     """
     # Pass-through encryption, so write_gatt_char receives each command unencrypted
     # and can read its bytes 1 and 4.
@@ -10120,6 +10102,8 @@ def _record_and_answer(
 
     async def write_gatt_char(_char: Any, command: bytearray, _response: bool) -> None:
         written.append(bytes(command))
+        if (command[0x01], command[0x04]) in hang:
+            await asyncio.Event().wait()
         answer = answers.get((command[0x01], command[0x04]), b"")
         for start in range(0, len(answer), RESPONSE_FRAME_LEN):
             session._notify(0, bytearray(answer[start : start + RESPONSE_FRAME_LEN]))
@@ -13614,22 +13598,28 @@ def _status_poll_lock(
     push_lock: PushLock, door: DoorStatus = DoorStatus.CLOSED
 ) -> MagicMock:
     """A mock Lock answering a cycle's battery and status requests."""
-    mock_lock = _stub_status_polls(MagicMock(), push_lock, door=door)
+    mock_lock = _answering_lock(push_lock, door)
     mock_lock.connect = AsyncMock()
-    # The battery poll applies its reading, so _seen_this_session holds
-    # BatteryState after a cycle that asked for it.
-    mock_lock.battery = publishing_read(push_lock, BatteryState(4.0, 90))
     mock_lock.client = MagicMock(set_connection_params=AsyncMock())
     return mock_lock
 
 
-async def _update_on(push_lock: PushLock, mock_lock: MagicMock) -> None:
-    """Run one update cycle against mock_lock and cancel the timers it leaves."""
-    with patch.object(
-        push_lock, "_ensure_connected", AsyncMock(return_value=mock_lock)
-    ):
-        await push_lock._update()
-    _cancel_timers(push_lock)
+def _battery_current(push_lock: PushLock) -> None:
+    """Mark the battery as read and its refresh not yet due, so a cycle skips it."""
+    push_lock._seen_this_session.add(BatteryState)
+    push_lock._next_battery_refresh_time = time.monotonic() + BATTERY_REFRESH_INTERVAL
+
+
+def _stand_down(push_lock: PushLock, until: float | None = None) -> float:
+    """Arm the stand-down at the threshold count, ending at until or a backoff away."""
+    deadline = (
+        time.monotonic() + COMBINED_STATUS_POLL_FAILURE_BACKOFF
+        if until is None
+        else until
+    )
+    push_lock._earliest_combined_status_poll_time = deadline
+    push_lock._unanswered_combined_status_polls = COMBINED_STATUS_POLL_FAILURE_THRESHOLD
+    return deadline
 
 
 @pytest.mark.asyncio
@@ -13644,19 +13634,48 @@ async def test_the_combined_poll_is_not_in_use_without_a_configure_call() -> Non
 
 
 @pytest.mark.asyncio
-async def test_a_door_request_counts_as_the_keep_alive_request() -> None:
-    """An answered door request is the cycle's request, so no status poll follows."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:72", always_connected=True)
-    push_lock._lock_info = TEST_LOCK_INFO
-    push_lock._running = True
-    push_lock._seen_this_session.update({LockStatus, BatteryState})
-    push_lock._next_battery_refresh_time = time.monotonic() + BATTERY_REFRESH_INTERVAL
+@pytest.mark.parametrize(
+    ("model", "seen", "unanswered", "awaits"),
+    [
+        pytest.param("ASL-03", BatteryState, None, (0, 1, 0), id="door-answered"),
+        pytest.param(
+            "ASL-03", BatteryState, "door_status", (0, 1, 1), id="door-unanswered"
+        ),
+        pytest.param("ASL-03", DoorStatus, None, (1, 0, 0), id="battery-answered"),
+        pytest.param(
+            "ASL-03", DoorStatus, "battery", (1, 0, 1), id="battery-unanswered"
+        ),
+        pytest.param("ASL-02", BatteryState, None, (0, 0, 1), id="door-skipped"),
+    ],
+)
+async def test_a_request_counts_as_keep_alive_only_when_answered(
+    model: str,
+    seen: type,
+    unanswered: str | None,
+    awaits: tuple[int, int, int],
+) -> None:
+    """Only an answered battery or door request spares the keep-alive status poll."""
+    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:72", always_connected=True)
+    push_lock._lock_info = _lock_info(model)
+    push_lock._seen_this_session.add(LockStatus)
+    if seen is BatteryState:
+        _battery_current(push_lock)
+    else:
+        push_lock._seen_this_session.add(seen)
     mock_lock = _status_poll_lock(push_lock)
+    if unanswered is not None:
+        setattr(mock_lock, unanswered, AsyncMock(side_effect=TimeoutError))
+    before = time.monotonic()
 
-    await _update_on(push_lock, mock_lock)
+    await _run_update(push_lock, mock_lock)
 
-    mock_lock.door_status.assert_awaited_once()
-    mock_lock.lock_status.assert_not_awaited()
+    assert (
+        mock_lock.battery.await_count,
+        mock_lock.door_status.await_count,
+        mock_lock.lock_status.await_count,
+    ) == awaits
+    mock_lock.lock_and_door_status.assert_not_awaited()
+    assert push_lock._last_operation_complete_time >= before
 
 
 @pytest.mark.asyncio
@@ -13749,105 +13768,15 @@ async def test_a_bleak_error_on_the_door_request_reaches_the_retry_decorator() -
 
 
 @pytest.mark.asyncio
-async def test_an_unanswered_door_request_does_not_count_as_keep_alive() -> None:
-    """An unanswered door request does not spare the keep-alive status poll."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:77", always_connected=True)
-    push_lock._lock_info = TEST_LOCK_INFO
-    push_lock._running = True
-    push_lock._seen_this_session.update({LockStatus, BatteryState})
-    push_lock._next_battery_refresh_time = time.monotonic() + BATTERY_REFRESH_INTERVAL
-    mock_lock = _status_poll_lock(push_lock)
-    mock_lock.door_status = AsyncMock(side_effect=TimeoutError)
-
-    await _update_on(push_lock, mock_lock)
-
-    mock_lock.door_status.assert_awaited_once()
-    mock_lock.lock_status.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_an_unanswered_battery_request_does_not_count_as_keep_alive() -> None:
-    """An unanswered battery request does not spare the keep-alive status poll."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:78", always_connected=True)
-    push_lock._lock_info = TEST_LOCK_INFO
-    push_lock._running = True
-    push_lock._seen_this_session.update({LockStatus, DoorStatus})
-    mock_lock = _status_poll_lock(push_lock)
-    mock_lock.battery = AsyncMock(side_effect=TimeoutError)
-
-    await _update_on(push_lock, mock_lock)
-
-    mock_lock.battery.assert_awaited_once()
-    mock_lock.door_status.assert_not_awaited()
-    mock_lock.lock_status.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_a_skipped_door_request_leaves_the_keep_alive_to_lock_status() -> None:
-    """A door request that is not sent leaves the keep-alive to the lock status poll."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:73", always_connected=True)
-    push_lock._lock_info = _lock_info("ASL-02")
-    push_lock._running = True
-    push_lock._seen_this_session.update({LockStatus, BatteryState})
-    push_lock._next_battery_refresh_time = time.monotonic() + BATTERY_REFRESH_INTERVAL
-    mock_lock = _status_poll_lock(push_lock)
-
-    await _update_on(push_lock, mock_lock)
-
-    mock_lock.door_status.assert_not_awaited()
-    mock_lock.lock_status.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_a_battery_request_counts_when_the_door_is_skipped() -> None:
-    """An answered battery request counts when the door request is skipped."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:79", always_connected=True)
-    push_lock._lock_info = TEST_LOCK_INFO
-    push_lock._running = True
-    push_lock._seen_this_session.update({LockStatus, DoorStatus})
-    mock_lock = _status_poll_lock(push_lock)
-
-    await _update_on(push_lock, mock_lock)
-
-    mock_lock.battery.assert_awaited_once()
-    mock_lock.door_status.assert_not_awaited()
-    mock_lock.lock_status.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_a_lock_and_door_frame_reaches_the_display_through_the_real_decoder() -> (
-    None
-):
-    """A 0x2F DOOR_AND_LOCK frame publishes the lock and door status it holds.
-
-    Lock._parse_state's DOOR_AND_LOCK branch is the one route between a
-    combined answer and the published state, so this drives a frame through
-    the real decoder rather than stubbing either side. The frame is built to
-    the DOOR_AND_LOCK answer layout: subtype at byte[4], lock status at
-    byte[8], door status at byte[9].
-    """
-    push_lock, lock = _real_decoder_pair("aa:bb:cc:dd:ee:62")
-
-    lock._internal_state_callback(bytes.fromhex("bb02000c2f00000005030000000000000000"))
-
-    assert push_lock.lock_status is LockStatus.LOCKED
-    assert push_lock.door_status is DoorStatus.OPENED
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("always_connected", [False, True])
 async def test_update_polls_lock_and_door_together_when_door_sense_is_on(
     always_connected: bool,
 ) -> None:
-    """With door_sense on, a first cycle sends one combined request for both readings.
-
-    Neither single-reading request is sent, and both readings reach the
-    display from the one answer, on a demand connection and a held one alike.
-    """
+    """With door_sense on, a first cycle sends one combined request for both."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:0e", always_connected=always_connected)
     mock_lock = _status_poll_lock(push_lock, door=DoorStatus.OPENED)
 
-    await _update_on(push_lock, mock_lock)
+    await _run_update(push_lock, mock_lock)
 
     mock_lock.lock_and_door_status.assert_awaited_once()
     mock_lock.lock_status.assert_not_awaited()
@@ -13858,23 +13787,17 @@ async def test_update_polls_lock_and_door_together_when_door_sense_is_on(
 
 @pytest.mark.asyncio
 async def test_keep_alive_poll_reads_the_door_state() -> None:
-    """A door change reaches the display from a held link's keep-alive status poll.
-
-    The cycle has nothing left to read, so the poll it sends is the keep-alive
-    one, and the door state it answers with is published. That answer is the
-    cycle's only round trip, so it is what moves _last_operation_complete_time.
-    """
+    """On an always-connected lock, the cycle's status poll publishes a door change."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:0c", always_connected=True)
-    push_lock._lock_state = _known_state(LockStatus.LOCKED)
-    push_lock._seen_this_session.update({LockStatus, DoorStatus, BatteryState})
-    # The battery refresh is not due, so the cycle has nothing else to ask for.
-    push_lock._next_battery_refresh_time = time.monotonic() + BATTERY_REFRESH_INTERVAL
+    push_lock._lock_state = _known_state(LockStatus.LOCKED, door=DoorStatus.UNKNOWN)
+    push_lock._seen_this_session.update({LockStatus, DoorStatus})
+    _battery_current(push_lock)
     published: list[LockState] = []
     push_lock.register_callback(lambda state, info, conn: published.append(state))
     mock_lock = _status_poll_lock(push_lock, door=DoorStatus.OPENED)
     before = time.monotonic()
 
-    await _update_on(push_lock, mock_lock)
+    await _run_update(push_lock, mock_lock)
 
     mock_lock.lock_and_door_status.assert_awaited_once()
     assert published[-1].door is DoorStatus.OPENED
@@ -13883,12 +13806,7 @@ async def test_keep_alive_poll_reads_the_door_state() -> None:
 
 @pytest.mark.asyncio
 async def test_the_resync_cycle_after_an_operation_refreshes_the_door() -> None:
-    """The cycle an operation schedules reads the door with the lock.
-
-    The operation sets the forced poll, so the cycle polls whatever
-    _seen_this_session holds, and with door_sense on that poll is the combined
-    one.
-    """
+    """The cycle an operation schedules reads the door with the lock."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:0d", always_connected=False)
     mock_lock = _status_poll_lock(push_lock, door=DoorStatus.OPENED)
     mock_lock.force_lock = AsyncMock()
@@ -13905,7 +13823,6 @@ async def test_the_resync_cycle_after_an_operation_refreshes_the_door() -> None:
         push_lock._deferred_update()
         assert push_lock._update_task is not None
         await push_lock._update_task
-    _cancel_timers(push_lock)
 
     mock_lock.force_lock.assert_awaited_once()
     assert LockStatus in push_lock._seen_this_session
@@ -13915,20 +13832,16 @@ async def test_the_resync_cycle_after_an_operation_refreshes_the_door() -> None:
 
 @pytest.mark.asyncio
 async def test_a_lock_without_door_sense_is_not_polled_for_a_door_it_lacks() -> None:
-    """A listed model whose door is never seen gets no status poll for the door.
-
-    The door status is a reason to poll only while the combined poll is in use,
-    and it never is on a model on the deny list, even with door_sense on.
-    """
+    """A listed model whose door is never seen gets no status poll for the door."""
     push_lock = _door_sense_lock(
         "aa:bb:cc:dd:ee:61", always_connected=False, model="ASL-02"
     )
-    push_lock._update_any_state([LockStatus.LOCKED, BatteryState(4.0, 90)])
-    push_lock._next_battery_refresh_time = time.monotonic() + BATTERY_REFRESH_INTERVAL
+    push_lock._update_any_state([LockStatus.LOCKED])
+    _battery_current(push_lock)
     assert DoorStatus not in push_lock._seen_this_session
     mock_lock = _status_poll_lock(push_lock)
 
-    await _update_on(push_lock, mock_lock)
+    await _run_update(push_lock, mock_lock)
 
     mock_lock.lock_status.assert_not_awaited()
     mock_lock.lock_and_door_status.assert_not_awaited()
@@ -13939,13 +13852,11 @@ async def test_a_lock_without_door_sense_is_not_polled_for_a_door_it_lacks() -> 
 async def test_a_cycle_with_nothing_unread_sends_no_status_poll() -> None:
     """A demand connection with door_sense on asks for nothing it already has."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:4a", always_connected=False)
-    push_lock._update_any_state(
-        [LockStatus.LOCKED, DoorStatus.CLOSED, BatteryState(4.0, 90)]
-    )
-    push_lock._next_battery_refresh_time = time.monotonic() + BATTERY_REFRESH_INTERVAL
+    push_lock._update_any_state([LockStatus.LOCKED, DoorStatus.CLOSED])
+    _battery_current(push_lock)
     mock_lock = _status_poll_lock(push_lock)
 
-    await _update_on(push_lock, mock_lock)
+    await _run_update(push_lock, mock_lock)
 
     mock_lock.lock_and_door_status.assert_not_awaited()
     mock_lock.lock_status.assert_not_awaited()
@@ -13961,29 +13872,21 @@ async def test_a_cycle_with_nothing_unread_sends_no_status_poll() -> None:
             [DoorStatus.CLOSED], LockStatus, DoorStatus.OPENED, id="door-pushed"
         ),
         pytest.param(
-            [LockStatus.LOCKED, BatteryState(4.0, 90)],
-            DoorStatus,
-            DoorStatus.CLOSED,
-            id="lock-and-battery-pushed",
+            [LockStatus.LOCKED], DoorStatus, DoorStatus.CLOSED, id="lock-pushed"
         ),
     ],
 )
 async def test_the_combined_poll_is_sent_while_either_reading_is_unseen(
     pushed: list[Any], unseen: type, door: DoorStatus
 ) -> None:
-    """A reading the lock pushed leaves the other to the combined poll.
-
-    With the door pushed, the combined poll is sent for the lock status; with
-    the lock status and the battery pushed on this demand connection, it is
-    sent for the door.
-    """
+    """A reading the lock pushed leaves the other to the combined poll."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:4b", always_connected=False)
     push_lock._update_any_state(pushed)
-    push_lock._next_battery_refresh_time = time.monotonic() + BATTERY_REFRESH_INTERVAL
+    _battery_current(push_lock)
     assert unseen not in push_lock._seen_this_session
     mock_lock = _status_poll_lock(push_lock, door=door)
 
-    await _update_on(push_lock, mock_lock)
+    await _run_update(push_lock, mock_lock)
 
     mock_lock.lock_and_door_status.assert_awaited_once()
     mock_lock.door_status.assert_not_awaited()
@@ -14004,11 +13907,7 @@ async def test_an_init_door_reading_is_seen_and_not_asked_again(
     subtype: StatusType,
     door_requests: int,
 ) -> None:
-    """A 0x00 Init door byte counts as the door reading for the connection.
-
-    The answer puts DoorStatus in _seen_this_session and logs nothing, so the
-    next cycle on the same connection sends no request for the door.
-    """
+    """A 0x00 Init door byte counts as the door reading for the connection."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:e1", always_connected=False)
     push_lock.configure({"door_sense": option})
     push_lock._lock_info = TEST_LOCK_INFO
@@ -14049,14 +13948,9 @@ async def test_an_init_door_reading_is_seen_and_not_asked_again(
 async def test_a_probe_that_times_out_sets_the_backoff_after_one(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """After the backoff, one unanswered poll stands the combined poll down.
-
-    The count is kept at the threshold across the backoff, so the first poll that
-    times out after it stands the combined poll down again, without three more.
-    """
+    """After the backoff, one unanswered poll stands the combined poll down."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:4d", always_connected=True)
-    push_lock._unanswered_combined_status_polls = COMBINED_STATUS_POLL_FAILURE_THRESHOLD
-    push_lock._earliest_combined_status_poll_time = time.monotonic() - 1.0
+    _stand_down(push_lock, until=time.monotonic() - 1.0)
     assert push_lock._combined_status_poll_in_use() is True
     mock_lock = _status_poll_lock(push_lock)
     mock_lock.lock_and_door_status = AsyncMock(side_effect=TimeoutError)
@@ -14080,74 +13974,40 @@ async def test_a_probe_that_times_out_sets_the_backoff_after_one(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("always_connected", [False, True])
+@pytest.mark.parametrize("door_held", [False, True], ids=["door-sent", "door-held"])
 async def test_a_backed_off_lock_sends_door_status_on_its_own(
-    always_connected: bool,
+    always_connected: bool, door_held: bool
 ) -> None:
-    """While the combined poll stands down, the door request is the whole cycle.
-
-    The lock status has been read, so the door request is the only one left. It
-    counts as the cycle's request, so on an always-connected lock no keep-alive
-    status poll follows it.
-    """
+    """Under the stand-down a cycle asks for the door unless its hold refuses it."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:4e", always_connected=always_connected)
-    push_lock._earliest_combined_status_poll_time = (
-        time.monotonic() + COMBINED_STATUS_POLL_FAILURE_BACKOFF
-    )
-    push_lock._unanswered_combined_status_polls = COMBINED_STATUS_POLL_FAILURE_THRESHOLD
-    push_lock._update_any_state([LockStatus.LOCKED, BatteryState(4.0, 90)])
-    push_lock._next_battery_refresh_time = time.monotonic() + BATTERY_REFRESH_INTERVAL
+    _stand_down(push_lock)
+    if door_held:
+        push_lock._earliest_door_status_attempt_time = (
+            time.monotonic() + DOOR_STATUS_TIMEOUT_COOLDOWN
+        )
+    push_lock._update_any_state([LockStatus.LOCKED])
+    _battery_current(push_lock)
     assert DoorStatus not in push_lock._seen_this_session
     mock_lock = _status_poll_lock(push_lock, door=DoorStatus.OPENED)
 
-    await _update_on(push_lock, mock_lock)
+    await _run_update(push_lock, mock_lock)
 
-    mock_lock.door_status.assert_awaited_once()
-    mock_lock.lock_status.assert_not_awaited()
     mock_lock.lock_and_door_status.assert_not_awaited()
     mock_lock.battery.assert_not_awaited()
-    assert push_lock.door_status is DoorStatus.OPENED
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("always_connected", [False, True])
-async def test_the_door_hold_under_the_stand_down_leaves_the_keep_alive_to_lock_status(
-    always_connected: bool,
-) -> None:
-    """A door request the hold refuses is not the cycle's request.
-
-    The combined poll is standing down and the 0x2E DOOR_ONLY request is held
-    off after a timeout of its own, so the cycle has nothing to send but the
-    keep-alive lock status poll, which only an always-connected lock sends.
-    """
-    push_lock = _door_sense_lock("aa:bb:cc:dd:ee:4f", always_connected=always_connected)
-    push_lock._earliest_combined_status_poll_time = (
-        time.monotonic() + COMBINED_STATUS_POLL_FAILURE_BACKOFF
-    )
-    push_lock._unanswered_combined_status_polls = COMBINED_STATUS_POLL_FAILURE_THRESHOLD
-    push_lock._earliest_door_status_attempt_time = (
-        time.monotonic() + DOOR_STATUS_TIMEOUT_COOLDOWN
-    )
-    push_lock._update_any_state([LockStatus.LOCKED, BatteryState(4.0, 90)])
-    push_lock._next_battery_refresh_time = time.monotonic() + BATTERY_REFRESH_INTERVAL
-    assert DoorStatus not in push_lock._seen_this_session
-    mock_lock = _status_poll_lock(push_lock)
-
-    await _update_on(push_lock, mock_lock)
-
-    mock_lock.door_status.assert_not_awaited()
-    mock_lock.lock_and_door_status.assert_not_awaited()
-    mock_lock.battery.assert_not_awaited()
-    assert mock_lock.lock_status.await_count == int(always_connected)
+    if door_held:
+        mock_lock.door_status.assert_not_awaited()
+        assert mock_lock.lock_status.await_count == int(always_connected)
+    else:
+        mock_lock.door_status.assert_awaited_once()
+        mock_lock.lock_status.assert_not_awaited()
+        assert push_lock.door_status is DoorStatus.OPENED
 
 
 @pytest.mark.asyncio
 async def test_the_stand_down_does_not_lift_the_door_hold() -> None:
     """The stand-down hands the door back to its own request, which its hold refuses.
 
-    The 0x2E DOOR_ONLY request timed out under an earlier stand-down, so its
-    hold is armed when the 0x2F DOOR_AND_LOCK poll reaches the threshold. The
-    cycle after the threshold sends the keep-alive lock status poll and no
-    door request.
+    The 0x2E DOOR_ONLY hold is armed before the combined poll reaches the threshold.
     """
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:5b", always_connected=True)
     hold = time.monotonic() + DOOR_STATUS_TIMEOUT_COOLDOWN
@@ -14164,10 +14024,9 @@ async def test_the_stand_down_does_not_lift_the_door_hold() -> None:
     assert DoorStatus not in push_lock._seen_this_session
 
     # Nothing else is left to read, so the next cycle is a keep-alive one.
-    push_lock._update_any_state([BatteryState(4.0, 90)])
-    push_lock._next_battery_refresh_time = time.monotonic() + BATTERY_REFRESH_INTERVAL
+    _battery_current(push_lock)
     lock_polls = mock_lock.lock_status.await_count
-    await _update_on(push_lock, mock_lock)
+    await _run_update(push_lock, mock_lock)
 
     assert push_lock._earliest_door_status_attempt_time == hold
     mock_lock.door_status.assert_not_awaited()
@@ -14178,11 +14037,10 @@ async def test_the_stand_down_does_not_lift_the_door_hold() -> None:
 async def test_the_combined_poll_returns_when_the_backoff_lapses() -> None:
     """Once the backoff lapses, the combined poll is sent and reads the door."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:4c", always_connected=True)
-    push_lock._earliest_combined_status_poll_time = time.monotonic() - 1.0
-    push_lock._unanswered_combined_status_polls = COMBINED_STATUS_POLL_FAILURE_THRESHOLD
+    _stand_down(push_lock, until=time.monotonic() - 1.0)
     mock_lock = _status_poll_lock(push_lock, door=DoorStatus.OPENED)
 
-    await _update_on(push_lock, mock_lock)
+    await _run_update(push_lock, mock_lock)
 
     mock_lock.lock_and_door_status.assert_awaited_once()
     mock_lock.door_status.assert_not_awaited()
@@ -14196,8 +14054,7 @@ async def test_the_combined_poll_returns_when_the_backoff_lapses() -> None:
 async def test_validate_keeps_the_lock_only_poll() -> None:
     """validate() sends the door request and the lock-only poll with door_sense on.
 
-    validate() runs a cycle on a watcher that has not been started, so being
-    unstarted is what holds the combined poll off.
+    validate() runs its cycle on a watcher that has not been started.
     """
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:3a", always_connected=False)
     push_lock.configure({"door_sense": True})
@@ -14219,12 +14076,7 @@ async def test_validate_keeps_the_lock_only_poll() -> None:
 async def test_an_unanswered_combined_poll_falls_back_and_backs_off(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A lock that answers the lock-only poll, not the combined one, is stood down.
-
-    The lock-only poll follows in the same cycle and its answer reaches the
-    display. The third unanswered combined poll stands it down, and the next
-    cycle asks for the door status on its own.
-    """
+    """A lock that answers the lock-only poll, not the combined one, is stood down."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:3b", always_connected=True)
     mock_lock = _status_poll_lock(push_lock, door=DoorStatus.OPENED)
     mock_lock.lock_and_door_status = AsyncMock(side_effect=TimeoutError)
@@ -14237,7 +14089,7 @@ async def test_an_unanswered_combined_poll_falls_back_and_backs_off(
         for expected in range(1, COMBINED_STATUS_POLL_FAILURE_THRESHOLD):
             await push_lock._update()
             assert push_lock._unanswered_combined_status_polls == expected
-            assert push_lock._earliest_combined_status_poll_time == float("-inf")
+            assert push_lock._earliest_combined_status_poll_time == NEVER_TIME
             assert push_lock._combined_status_poll_in_use() is True
 
         await push_lock._update()
@@ -14256,7 +14108,6 @@ async def test_an_unanswered_combined_poll_falls_back_and_backs_off(
         # The next cycle asks for the door on its own and sends no combined poll.
         combined_before = mock_lock.lock_and_door_status.await_count
         await push_lock._update()
-    _cancel_timers(push_lock)
 
     assert mock_lock.lock_and_door_status.await_count == combined_before
     mock_lock.door_status.assert_awaited_once()
@@ -14264,38 +14115,8 @@ async def test_an_unanswered_combined_poll_falls_back_and_backs_off(
 
 
 @pytest.mark.asyncio
-async def test_the_lock_only_poll_is_the_cycle_s_answered_request() -> None:
-    """The lock-only keep-alive poll sets the last operation time.
-
-    On a lock without a door sensor the lock-only poll is the cycle's only
-    request, so _last_operation_complete_time is set from it.
-    """
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:66", always_connected=True)
-    push_lock._lock_info = _lock_info("ASL-02")
-    push_lock._running = True
-    push_lock._update_any_state(
-        [LockStatus.LOCKED, DoorStatus.CLOSED, BatteryState(4.0, 90)]
-    )
-    push_lock._next_battery_refresh_time = time.monotonic() + BATTERY_REFRESH_INTERVAL
-    mock_lock = _status_poll_lock(push_lock)
-    before = time.monotonic()
-
-    await _update_on(push_lock, mock_lock)
-
-    mock_lock.lock_status.assert_awaited_once()
-    mock_lock.lock_and_door_status.assert_not_awaited()
-    mock_lock.battery.assert_not_awaited()
-    assert push_lock._last_operation_complete_time >= before
-
-
-@pytest.mark.asyncio
 async def test_the_fallback_poll_records_the_round_trip_as_a_success() -> None:
-    """The fallback poll records its round trip, and only after the answer.
-
-    The combined poll went unanswered, so the answer that reaches the display
-    is the one the poll after it brought back. Recording the success before
-    that await would credit a round trip the lock had not yet made.
-    """
+    """The fallback poll records its round trip, and only after the answer."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:60", always_connected=False)
     calls: list[str] = []
     mock_lock = _status_poll_lock(push_lock)
@@ -14323,13 +14144,7 @@ async def test_the_fallback_poll_records_the_round_trip_as_a_success() -> None:
 
 @pytest.mark.asyncio
 async def test_a_door_reading_during_the_fallback_neither_credits_nor_demotes() -> None:
-    """A door reading in the fallback poll decides nothing.
-
-    Once the combined poll's wait has timed out, a door status applied while
-    the lock-only poll runs may be the combined answer arriving late or a
-    status the lock pushed, and the two are the same observation. Neither
-    spares the lock from the count nor adds to it.
-    """
+    """A door reading during the fallback poll does not change the count."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:3e", always_connected=False)
     mock_lock = _status_poll_lock(push_lock)
     mock_lock.lock_and_door_status = AsyncMock(side_effect=TimeoutError)
@@ -14341,7 +14156,7 @@ async def test_a_door_reading_during_the_fallback_neither_credits_nor_demotes() 
     await push_lock._poll_status(mock_lock)
 
     assert push_lock._unanswered_combined_status_polls == 1
-    assert push_lock._earliest_combined_status_poll_time == float("-inf")
+    assert push_lock._earliest_combined_status_poll_time == NEVER_TIME
     assert push_lock.door_status is DoorStatus.OPENED
 
     # It does not spare the lock either: the count reaches the threshold.
@@ -14349,7 +14164,6 @@ async def test_a_door_reading_during_the_fallback_neither_credits_nor_demotes() 
         await push_lock._poll_status(mock_lock)
 
     assert push_lock._combined_status_poll_in_use() is False
-    _cancel_timers(push_lock)
 
 
 @pytest.mark.asyncio
@@ -14359,12 +14173,7 @@ async def test_a_door_reading_during_the_fallback_neither_credits_nor_demotes() 
 async def test_backing_off_hands_the_door_back_to_its_own_request(
     door: DoorStatus,
 ) -> None:
-    """The stand-down hands the door to one request of its own.
-
-    The door is dropped from _seen_this_session as the combined poll stands down,
-    so _poll_door_status sends its request. Its answer, DoorStatus.UNKNOWN
-    included, marks the door seen, so the request is not sent again.
-    """
+    """The stand-down hands the door to one request of its own."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:49", always_connected=False)
     # The lock pushed a door state, so the door is seen without any poll.
     push_lock._update_any_state([DoorStatus.CLOSED])
@@ -14381,16 +14190,11 @@ async def test_backing_off_hands_the_door_back_to_its_own_request(
     assert push_lock.door_status is door
     assert await push_lock._poll_door_status(mock_lock) is False
     mock_lock.door_status.assert_awaited_once()
-    _cancel_timers(push_lock)
 
 
 @pytest.mark.asyncio
 async def test_a_lock_that_answered_the_combined_poll_is_not_backed_off() -> None:
-    """One lost notification does not stand the combined poll down.
-
-    The lock answers the combined poll, loses one notification, then answers
-    again, and that answer puts the count back to zero.
-    """
+    """One lost notification does not stand the combined poll down."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:64", always_connected=True)
     mock_lock = _status_poll_lock(push_lock)
 
@@ -14408,14 +14212,13 @@ async def test_a_lock_that_answered_the_combined_poll_is_not_backed_off() -> Non
         mock_lock.lock_and_door_status = AsyncMock(side_effect=TimeoutError)
         await push_lock._update()
         assert push_lock._unanswered_combined_status_polls == 1
-        assert push_lock._earliest_combined_status_poll_time == float("-inf")
+        assert push_lock._earliest_combined_status_poll_time == NEVER_TIME
 
         # The combined poll answers again, so the count resets and the door is read.
         mock_lock.lock_and_door_status = publishing_read(
             push_lock, LockStatus.LOCKED, DoorStatus.OPENED
         )
         await push_lock._update()
-    _cancel_timers(push_lock)
 
     assert push_lock._unanswered_combined_status_polls == 0
     assert push_lock._combined_status_poll_in_use() is True
@@ -14449,13 +14252,7 @@ _LINK_DROPPED = DisconnectedError("Test Lock: Disconnected")
 async def test_a_combined_poll_that_faults_the_link_is_named_in_the_log(
     caplog: pytest.LogCaptureFixture, connected: bool, error: Exception, count: int
 ) -> None:
-    """A fault on the combined poll is logged and raised to the retry decorator.
-
-    The retry decorator reconnects, and the log line is what traces that loop
-    back to this poll. A disconnect on a link that was up as the poll started
-    counts as an unanswered poll, with no lock-only poll on the dropped link; a
-    link already down at the poll, and any other fault, is left uncounted.
-    """
+    """A fault on the combined poll is logged and raised to the retry decorator."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:3f", always_connected=False)
     mock_lock = _status_poll_lock(push_lock)
     mock_lock.is_connected = connected
@@ -14467,8 +14264,8 @@ async def test_a_combined_poll_that_faults_the_link_is_named_in_the_log(
     ):
         await push_lock._poll_status(mock_lock)
 
-    assert f"combined status poll failed with {type(error).__name__}" in caplog.text
-    assert push_lock._earliest_combined_status_poll_time == float("-inf")
+    assert f"Combined status poll failed with {type(error).__name__}" in caplog.text
+    assert push_lock._earliest_combined_status_poll_time == NEVER_TIME
     assert push_lock._unanswered_combined_status_polls == count
     mock_lock.lock_status.assert_not_awaited()
 
@@ -14477,11 +14274,8 @@ async def test_a_combined_poll_that_faults_the_link_is_named_in_the_log(
 async def test_three_link_drops_on_the_combined_poll_stand_it_down(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A lock that drops the link on every combined poll is stood down.
-
-    Each drop is counted and raised to the retry decorator, which reconnects.
-    The third arms the backoff, and the attempt after it sends the door request
-    and the lock-only poll, so the cycle ends with both readings.
+    """Three disconnects reported during combined polls, each on a link that was up as
+    the poll started, stand the combined poll down.
     """
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:7a", always_connected=False)
     mock_lock = _status_poll_lock(push_lock, door=DoorStatus.OPENED)
@@ -14494,7 +14288,6 @@ async def test_three_link_drops_on_the_combined_poll_stand_it_down(
         patch("yalexs_ble.push.asyncio.sleep", new=AsyncMock()),
     ):
         await push_lock._update()
-    _cancel_timers(push_lock)
 
     assert (
         mock_lock.lock_and_door_status.await_count
@@ -14519,11 +14312,7 @@ async def test_three_link_drops_on_the_combined_poll_stand_it_down(
 async def test_an_answer_between_link_drops_keeps_the_combined_poll(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """An answered combined poll resets the count of link drops.
-
-    A drop, an answer, and two more drops leave the count at two, short of the
-    threshold, so the combined poll stays in use.
-    """
+    """An answered combined poll resets the count of link drops."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:7b", always_connected=False)
     mock_lock = _status_poll_lock(push_lock)
     mock_lock.lock_and_door_status = AsyncMock(
@@ -14548,7 +14337,7 @@ async def test_an_answer_between_link_drops_keeps_the_combined_poll(
                 await push_lock._poll_status(mock_lock)
             assert push_lock._unanswered_combined_status_polls == expected
 
-    assert push_lock._earliest_combined_status_poll_time == float("-inf")
+    assert push_lock._earliest_combined_status_poll_time == NEVER_TIME
     assert push_lock._combined_status_poll_in_use() is True
     assert "has not answered the combined" not in caplog.text
     mock_lock.lock_status.assert_not_awaited()
@@ -14566,10 +14355,8 @@ async def test_an_answer_between_link_drops_keeps_the_combined_poll(
 async def test_a_link_drop_counts_only_when_the_link_was_up_at_the_combined_poll(
     connected: bool, earlier_error: BleakError | None, writes: int, count: int
 ) -> None:
-    """On a real Session, a drop counts only if the session could write the poll.
-
-    A link down at the poll, or a session that refuses the write after an
-    earlier write failed, sends nothing and counts nothing.
+    """On a real Session, a drop counts only when the link was up and no earlier write
+    had failed as the poll started.
     """
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:7c", always_connected=False)
     lock, session, client = _lock_on_a_real_session(push_lock)
@@ -14601,20 +14388,16 @@ async def test_a_link_drop_counts_only_when_the_link_was_up_at_the_combined_poll
 async def test_a_combined_poll_whose_write_does_not_return_counts_as_a_drop() -> None:
     """On a real Session, a combined poll whose write does not return counts as a drop.
 
-    The session ends the link, so no lock-only poll follows.
+    No lock-only poll follows it.
     """
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:98", always_connected=False)
     lock, session, client = _lock_on_a_real_session(push_lock)
-    session.cipher_encrypt = MagicMock(update=bytes)
-    written: list[int] = []
-
-    async def write(_char: object, command: bytearray, _response: bool) -> None:
-        written.append(command[0x04])
-        if command[0x04] == StatusType.DOOR_AND_LOCK.value:
-            await asyncio.Event().wait()
-        session._notify(0, bytearray(_STATUS_ANSWERS[(command[0x01], command[0x04])]))
-
-    client.write_gatt_char = AsyncMock(side_effect=write)
+    written = _record_and_answer(
+        session,
+        client,
+        _STATUS_ANSWERS,
+        hang={(Commands.GETSTATUS.value, StatusType.DOOR_AND_LOCK.value)},
+    )
 
     with (
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
@@ -14623,7 +14406,7 @@ async def test_a_combined_poll_whose_write_does_not_return_counts_as_a_drop() ->
         await push_lock._poll_status(lock)
     await asyncio.sleep(0)
 
-    assert written == [StatusType.DOOR_AND_LOCK.value]
+    assert [command[0x04] for command in written] == [StatusType.DOOR_AND_LOCK.value]
     assert push_lock._unanswered_combined_status_polls == 1
 
 
@@ -14638,20 +14421,15 @@ async def test_a_combined_poll_whose_write_does_not_return_counts_as_a_drop() ->
 async def test_a_request_whose_write_does_not_return_raises_and_holds_nothing_off(
     method: str, subtype: StatusType, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """On a real Session, a request whose write does not return raises and arms no hold.
-
-    The door_sense option is unset, so the 0x2E DOOR_ONLY request goes out on its own.
-    """
+    """On a real Session, a request whose write hangs raises and arms no hold."""
     push_lock = _operational_push_lock("aa:bb:cc:dd:ee:99")
     lock, session, client = _lock_on_a_real_session(push_lock)
-    session.cipher_encrypt = MagicMock(update=bytes)
-    written: list[int] = []
-
-    async def hang(_char: object, command: bytearray, _response: bool) -> None:
-        written.append(command[0x04])
-        await asyncio.Event().wait()
-
-    client.write_gatt_char = AsyncMock(side_effect=hang)
+    written = _record_and_answer(
+        session,
+        client,
+        _STATUS_ANSWERS,
+        hang={(Commands.GETSTATUS.value, subtype.value)},
+    )
 
     with (
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
@@ -14661,22 +14439,15 @@ async def test_a_request_whose_write_does_not_return_raises_and_holds_nothing_of
         await getattr(push_lock, method)(lock)
     await asyncio.sleep(0)
 
-    assert written == [subtype.value]
+    assert [command[0x04] for command in written] == [subtype.value]
     assert "timed out; not asking again" not in caplog.text
 
     # The request goes out on the next connection.
     lock, session, client = _lock_on_a_real_session(push_lock)
-    session.cipher_encrypt = MagicMock(update=bytes)
-    written.clear()
-
-    async def answer(_char: object, command: bytearray, _response: bool) -> None:
-        written.append(command[0x04])
-        session._notify(0, bytearray(_STATUS_ANSWERS[(command[0x01], command[0x04])]))
-
-    client.write_gatt_char = AsyncMock(side_effect=answer)
+    written = _record_and_answer(session, client, _STATUS_ANSWERS)
 
     assert await getattr(push_lock, method)(lock) is True
-    assert written == [subtype.value]
+    assert [command[0x04] for command in written] == [subtype.value]
 
 
 @pytest.mark.asyncio
@@ -14697,28 +14468,16 @@ async def test_a_request_whose_write_does_not_return_raises_and_holds_nothing_of
 async def test_a_cycle_whose_request_write_does_not_return_sends_it_on_a_new_connection(
     read: str, subtype: StatusType, sent: list[int]
 ) -> None:
-    """On a real Session, the cycle's retry sends the request on a new connection.
-
-    The door_sense option is unset, so the 0x2E DOOR_ONLY request goes out on its own.
-    """
+    """On a real Session, the cycle's retry sends the request on a new connection."""
     push_lock = _operational_push_lock("aa:bb:cc:dd:ee:9a")
     lock, session, client = _lock_on_a_real_session(push_lock)
-    session.cipher_encrypt = MagicMock(update=bytes)
     push_lock._client = lock
-    written: list[int] = []
-
-    async def write(_char: object, command: bytearray, _response: bool) -> None:
-        written.append(command[0x04])
-        if command[0x04] == subtype.value:
-            await asyncio.Event().wait()
-        session._notify(0, bytearray(_STATUS_ANSWERS[(command[0x01], command[0x04])]))
-
-    async def drop_the_link() -> None:
-        client.is_connected = False
-        lock.disconnected()
-
-    client.write_gatt_char = AsyncMock(side_effect=write)
-    client.disconnect = AsyncMock(side_effect=drop_the_link)
+    written = _record_and_answer(
+        session,
+        client,
+        _STATUS_ANSWERS,
+        hang={(Commands.GETSTATUS.value, subtype.value)},
+    )
     fresh = AsyncMock(is_connected=True)
 
     with (
@@ -14727,18 +14486,14 @@ async def test_a_cycle_whose_request_write_does_not_return_sends_it_on_a_new_con
     ):
         await push_lock._locked_update()
 
-    assert written == sent
+    assert [command[0x04] for command in written] == sent
     fresh.connect.assert_awaited_once()
     getattr(fresh, read).assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_an_unanswered_fallback_poll_raises_and_arms_nothing() -> None:
-    """A lock that answers neither poll is handled as a link fault.
-
-    The second timeout is raised to the caller, which reconnects, and nothing
-    is backed off: the lock has shown nothing about which subtype it takes.
-    """
+    """A lock that answers neither poll is handled as a link fault."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:3c", always_connected=False)
     mock_lock = _status_poll_lock(push_lock)
     mock_lock.lock_and_door_status = AsyncMock(side_effect=TimeoutError)
@@ -14749,22 +14504,16 @@ async def test_an_unanswered_fallback_poll_raises_and_arms_nothing() -> None:
 
     mock_lock.lock_and_door_status.assert_awaited_once()
     mock_lock.lock_status.assert_awaited_once()
-    assert push_lock._earliest_combined_status_poll_time == float("-inf")
+    assert push_lock._earliest_combined_status_poll_time == NEVER_TIME
     # A link fault says nothing about the subtype, so it does not count.
     assert push_lock._unanswered_combined_status_polls == 0
 
 
 @pytest.mark.asyncio
 async def test_combined_poll_backoff_survives_reconnect() -> None:
-    """The stand-down outlives the connection that armed it.
-
-    A reconnect clears what the lock reported this session; it does not clear
-    what the lock showed about the subtype it takes.
-    """
+    """The stand-down outlives the connection that armed it."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:3d", always_connected=True)
-    deadline = time.monotonic() + COMBINED_STATUS_POLL_FAILURE_BACKOFF
-    push_lock._earliest_combined_status_poll_time = deadline
-    push_lock._unanswered_combined_status_polls = COMBINED_STATUS_POLL_FAILURE_THRESHOLD
+    deadline = _stand_down(push_lock)
     push_lock._seen_this_session.add(DoorStatus)
 
     mock_lock = _status_poll_lock(push_lock)
@@ -14781,7 +14530,7 @@ async def test_combined_poll_backoff_survives_reconnect() -> None:
     assert push_lock._combined_status_poll_in_use() is False
 
     # The cycle on the new connection reads the door on its own request.
-    await _update_on(push_lock, mock_lock)
+    await _run_update(push_lock, mock_lock)
 
     mock_lock.battery.assert_awaited_once()
     mock_lock.door_status.assert_awaited_once()
