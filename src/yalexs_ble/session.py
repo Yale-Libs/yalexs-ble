@@ -75,6 +75,14 @@ class UnityParameterError(YaleXSBLEError):
         )
 
 
+class NotRunningError(YaleXSBLEError):
+    """The PushLock was not running, so the call's command was not sent."""
+
+
+class ResultUnknownError(YaleXSBLEError):
+    """The PushLock stopped during a command that may have reached the lock."""
+
+
 class DisconnectedError(YaleXSBLEError):
     """Disconnected during response."""
 
@@ -170,6 +178,7 @@ class Session:
         self._last_callback_time = -86400.0
         self._enable_cooldown = False
         self._disconnect_task: asyncio.Task[None] | None = None
+        self._stopped = False
         self.loop = asyncio.get_running_loop()
 
     def set_key(self, key: bytes | bytearray) -> None:
@@ -185,6 +194,10 @@ class Session:
     def enable_cooldown(self) -> None:
         """Enable cooldown after each request."""
         self._enable_cooldown = True
+
+    def mark_stopped(self) -> None:
+        """Refuse every later write on this session."""
+        self._stopped = True
 
     def decrypt(self, data: bytes | bytearray) -> bytes:
         if self.cipher_decrypt is not None:
@@ -437,9 +450,11 @@ class Session:
             _LOGGER.exception("%s: Disconnect after a failed write raised", self.name)
 
     def _check_link_for_write(self) -> None:
-        """Raise if the link is down or a write on this session has failed."""
+        """Raise if the link is down, stopped, or a write on this session has failed."""
         if not self.client.is_connected:
             raise DisconnectedError(f"{self.name}: disconnected")
+        if self._stopped:
+            raise DisconnectedError(f"{self.name}: stopped")
         if self._disconnect_task is not None:
             raise DisconnectedError(f"{self.name}: a write on this session failed")
 
@@ -450,8 +465,6 @@ class Session:
         response_matcher: Callable[[bytes], bool] | None = None,
         prepare: Callable[[bytearray], Awaitable[None]] | None = None,
     ) -> tuple[bytes, ExchangeTimes]:
-        self._check_link_for_write()
-
         # The loop never exhausts: the last attempt re-raises, so the only
         # ways out are break and raise.
         for attempt in range(3):  # pragma: no branch
@@ -467,6 +480,7 @@ class Session:
                                 command, prepare, future
                             )
                     if not future.done():
+                        self._check_link_for_write()
                         request_written = time()
                         await self._write_command(command, command_name)
                         _LOGGER.debug("%s: Waiting for response", self.name)
@@ -599,7 +613,9 @@ class Session:
             try:
                 await self._start_notify(self._notify)
             except BleakError as err:
-                _LOGGER.debug("%s: Failed to start notify: %s", self.name, err)
+                _LOGGER.debug(
+                    "%s: Failed to start notify: %s", self.name, util._exc_cause(err)
+                )
                 if "not found" in str(err):
                     raise AuthError(f"{self.name}: {err}") from err
                 raise
@@ -626,9 +642,13 @@ class Session:
         try:
             await self.client.stop_notify(self.read_characteristic)
         except EOFError as err:
-            _LOGGER.debug("%s: D-Bus stopping notify: %s", self.name, err)
+            _LOGGER.debug(
+                "%s: D-Bus stopping notify: %s", self.name, util._exc_cause(err)
+            )
         except BleakError as err:
-            _LOGGER.debug("%s: Bleak error stopping notify: %s", self.name, err)
+            _LOGGER.debug(
+                "%s: Bleak error stopping notify: %s", self.name, util._exc_cause(err)
+            )
 
     def cooling_down(self) -> bool:
         """Whether the cooldown after the last notification is still running."""

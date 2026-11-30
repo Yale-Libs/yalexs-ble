@@ -374,6 +374,11 @@ class Lock:
     def set_name(self, name: str) -> None:
         self.name = name
 
+    def mark_stopped(self) -> None:
+        """Make the session that sends commands refuse every later write."""
+        if self.session:
+            self.session.mark_stopped()
+
     def disconnected(self, *args: Any, **kwargs: Any) -> None:
         _LOGGER.debug("%s: Disconnected from lock callback", self.name)
         self._disconnected = True
@@ -402,7 +407,11 @@ class Lock:
                 max_attempts=max_attempts,
             )
         except (TimeoutError, BleakError) as err:
-            _LOGGER.error("%s: Failed to connect to the lock: %s", self.name, err)
+            _LOGGER.error(
+                "%s: Failed to connect to the lock: %s",
+                self.name,
+                util._exc_cause(err),
+            )
             raise
         _LOGGER.debug("%s: Connected", self.name)
 
@@ -531,16 +540,15 @@ class Lock:
         self.secure_session.set_key(self.key)
         handshake_keys = os.urandom(16)
 
-        # Send SEC_LOCK_TO_MOBILE_KEY_EXCHANGE
         cmd = self.secure_session.build_command(0x01)
         util._copy(cmd, handshake_keys[0x00:0x08], destLocation=0x04)
         response = await self.secure_session.execute(
-            cmd, "SEC_LOCK_TO_MOBILE_KEY_EXCHANGE"
+            cmd, "SEC_MOBILE_TO_LOCK_KEY_EXCHANGE"
         )
         if response[0x00] != 0x02:
             raise AuthError(
                 "Authentication error: key or slot (key index) is incorrect: "
-                "unexpected response to SEC_LOCK_TO_MOBILE_KEY_EXCHANGE: "
+                "unexpected response to SEC_MOBILE_TO_LOCK_KEY_EXCHANGE: "
                 + response.hex()
             )
 
@@ -611,7 +619,7 @@ class Lock:
                                 "%s: Failed to read characteristic %s: %s",
                                 self.name,
                                 char_uuid,
-                                err,
+                                util._exc_cause(err),
                             )
             except TimeoutError:
                 timed_out = True
@@ -1216,22 +1224,23 @@ class Lock:
                 try:
                     await self.session.stop_notify()
                 except Exception as err:
-                    _LOGGER.debug("%s: Failed to stop notify: %s", self.name, err)
+                    _LOGGER.debug(
+                        "%s: Failed to stop notify: %s",
+                        self.name,
+                        util._exc_cause(err),
+                    )
                 raise
             await self.session.stop_notify()
         except (AuthError, DisconnectedError):
             # Lock already disconnected us
             return
-        except (TimeoutError, BleakError, EOFError) as err:
+        except (TimeoutError, BleakError, EOFError, YaleXSBLEError) as err:
             if not util.is_disconnected_error(err):
                 _LOGGER.debug(
-                    "%s: Failed to cleanly disconnect from lock: %s", self.name, err
+                    "%s: Failed to cleanly disconnect from lock: %s",
+                    self.name,
+                    util._exc_cause(err),
                 )
-            return
-        except YaleXSBLEError as err:
-            _LOGGER.debug(
-                "%s: Failed to cleanly disconnect from lock: %s", self.name, err
-            )
             return
         if response and response[0] != 0x8B:
             _LOGGER.debug(

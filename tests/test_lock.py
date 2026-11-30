@@ -67,11 +67,15 @@ from yalexs_ble.lock import (
 from yalexs_ble.secure_session import SecureSession
 from yalexs_ble.session import (
     COOLDOWN_TIME,
+    AuthError,
     DisconnectedError,
     KeycodeError,
+    NotRunningError,
     OperationFailedError,
     OperationIncompleteError,
     OperationProgress,
+    ResponseError,
+    ResultUnknownError,
     Session,
     UnityParameterError,
     YaleXSBLEError,
@@ -139,6 +143,37 @@ async def test_connection_canceled_on_disconnect() -> None:
         await task
 
     assert task.cancelled() is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "cause"),
+    [(TimeoutError(), "TimeoutError"), (TimeoutError("no answer"), "no answer")],
+    ids=["no-message", "message"],
+)
+async def test_a_connect_that_fails_names_its_cause(
+    error: TimeoutError, cause: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A connect that fails logs its cause at ERROR."""
+    lock = Lock(
+        lambda: BLEDevice("aa:bb:cc:dd:ee:ff", "lock", details=None),
+        "0800200c9a66",
+        1,
+        "mylock",
+        lambda _: None,
+    )
+
+    with (
+        patch("yalexs_ble.lock.establish_connection", AsyncMock(side_effect=error)),
+        pytest.raises(TimeoutError),
+    ):
+        await lock.connect()
+
+    assert (
+        "yalexs_ble.lock",
+        logging.ERROR,
+        f"mylock: Failed to connect to the lock: {cause}",
+    ) in caplog.record_tuples
 
 
 def test_parse_lock_command_response_jammed() -> None:
@@ -560,6 +595,30 @@ async def test_lock_info_partial_failure() -> None:
     assert info.model == "ASL-03"
     assert info.serial == "aa:bb:cc:dd:ee:ff"
     assert info.firmware == "2.0.0"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "cause"),
+    [(BleakError(), "BleakError"), (BleakError("no link"), "no link")],
+    ids=["no-message", "message"],
+)
+async def test_a_characteristic_read_that_fails_names_its_cause(
+    error: BleakError, cause: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A characteristic read that fails logs its cause at WARNING."""
+    lock, _ = _make_lock_with_mock_client(
+        side_effects={SERIAL_NUMBER_CHARACTERISTIC: error}
+    )
+
+    await lock.lock_info()
+
+    assert (
+        "yalexs_ble.lock",
+        logging.WARNING,
+        f"mylock: Failed to read characteristic {SERIAL_NUMBER_CHARACTERISTIC}: "
+        f"{cause}",
+    ) in caplog.record_tuples
 
 
 @pytest.mark.asyncio
@@ -1694,7 +1753,9 @@ async def test_force_unlatch_does_not_retry_a_raising_write() -> None:
     ("name", "value"),
     [
         ("ExchangeTimes", ExchangeTimes),
+        ("NotRunningError", NotRunningError),
         ("OperationFailedError", OperationFailedError),
+        ("ResultUnknownError", ResultUnknownError),
         ("RtcWrite", RtcWrite),
         ("StatusReply", StatusReply),
         ("StatusType", StatusType),
@@ -2088,6 +2149,142 @@ CLOCK_WRITE = RtcWrite(
 )
 # A constructed SetRTC 0xBB reply.
 CLOCK_WRITE_RESPONSE = with_checksum("bb1000000000000000000000000000000000")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("stop_notify_error", "shutdown_error", "logger", "logged"),
+    [
+        pytest.param(
+            EOFError(),
+            None,
+            "yalexs_ble.session",
+            "mylock: D-Bus stopping notify: EOFError",
+            id="stop-notify-eof",
+        ),
+        pytest.param(
+            BleakError(),
+            None,
+            "yalexs_ble.session",
+            "mylock: Bleak error stopping notify: BleakError",
+            id="stop-notify-bleak",
+        ),
+        pytest.param(
+            None,
+            TimeoutError(),
+            "yalexs_ble.lock",
+            "mylock: Failed to cleanly disconnect from lock: TimeoutError",
+            id="shutdown-command-timeout",
+        ),
+        pytest.param(
+            None,
+            ResponseError("bad frame"),
+            "yalexs_ble.lock",
+            "mylock: Failed to cleanly disconnect from lock: bad frame",
+            id="shutdown-command-library-error-with-message",
+        ),
+    ],
+)
+async def test_a_shutdown_step_that_fails_logs_its_cause(
+    stop_notify_error: Exception | None,
+    shutdown_error: Exception | None,
+    logger: str,
+    logged: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A disconnect logs a shutdown step's failure with its message or type name."""
+    lock, session = _connected_lock()
+    client = lock.client
+    assert isinstance(client, MagicMock)
+    client.start_notify = AsyncMock()
+    client.stop_notify = AsyncMock(side_effect=stop_notify_error)
+    await session.start_notify()
+    lock.is_secure = True
+    lock.secure_session = MagicMock(
+        build_command=MagicMock(return_value=bytearray(RESPONSE_FRAME_LEN)),
+        execute=AsyncMock(side_effect=shutdown_error, return_value=None),
+        stop_notify=AsyncMock(),
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble"):
+        await lock.disconnect()
+
+    assert (logger, logging.DEBUG, logged) in caplog.record_tuples
+
+
+@pytest.mark.asyncio
+async def test_a_wrong_reply_to_the_key_exchange_raises_auth_error_naming_the_command(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A key exchange answered by a frame other than 0x02 raises AuthError."""
+    key = bytes(range(16))
+    lock = Lock(
+        lambda: BLEDevice("aa:bb:cc:dd:ee:ff", "lock", details=None),
+        key.hex(),
+        1,
+        "mylock",
+        lambda _: None,
+    )
+    # A constructed SEC_INITIALIZATION_RESPONSE, valid but not the key exchange reply.
+    reply = bytearray(RESPONSE_FRAME_LEN)
+    reply[0x00] = 0x04
+    reply[0x0C:0x10] = util._security_checksum(reply).to_bytes(4, "little")
+    encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()  # nosec
+    on_air = encryptor.update(bytes(reply[0x00:0x10])) + bytes(reply[0x10:])
+    client = MagicMock(is_connected=True, start_notify=AsyncMock())
+
+    async def deliver(*_args: object, **_kwargs: object) -> None:
+        notify = client.start_notify.call_args.args[1]
+        notify(0, bytearray(on_air))
+
+    client.write_gatt_char = AsyncMock(side_effect=deliver)
+
+    with (
+        patch("yalexs_ble.lock.establish_connection", AsyncMock(return_value=client)),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.session"),
+        pytest.raises(AuthError) as excinfo,
+    ):
+        await lock.connect()
+
+    assert str(excinfo.value) == (
+        "Authentication error: key or slot (key index) is incorrect: "
+        f"unexpected response to SEC_MOBILE_TO_LOCK_KEY_EXCHANGE: {reply.hex()}"
+    )
+    assert any(
+        record.levelno == logging.DEBUG
+        and record.getMessage().startswith(
+            "mylock: Writing command SEC_MOBILE_TO_LOCK_KEY_EXCHANGE to "
+        )
+        for record in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "cause"),
+    [(BleakError(), "BleakError"), (BleakError("no link"), "no link")],
+    ids=["no-message", "message"],
+)
+async def test_a_start_notify_that_fails_names_its_cause(
+    error: BleakError, cause: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A start notify that fails logs its cause at DEBUG."""
+    lock, session = _connected_lock()
+    client = lock.client
+    assert isinstance(client, MagicMock)
+    client.start_notify = AsyncMock(side_effect=error)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.session"),
+        pytest.raises(BleakError),
+    ):
+        await session.start_notify()
+
+    assert (
+        "yalexs_ble.session",
+        logging.DEBUG,
+        f"mylock: Failed to start notify: {cause}",
+    ) in caplog.record_tuples
 
 
 @pytest.mark.asyncio
