@@ -32,6 +32,7 @@ FIRMWARE_REVISION_CHARACTERISTIC = "00002a26-0000-1000-8000-00805f9b34fb"
 
 # The Model Number characteristic carries regional and firmware suffixes
 # such as "SL-103-EU", so the tables match an entry or a suffixed variant.
+# ASL-01 and ASL-02 have no door sensor, so the list wins over the door_sense option.
 NO_DOOR_SENSE_MODELS = {"ASL-02", "ASL-01"}
 
 # BLE model numbers seen in the field that pair with one brand's app alone. The

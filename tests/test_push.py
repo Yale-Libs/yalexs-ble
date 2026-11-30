@@ -1339,9 +1339,14 @@ async def test_keep_alive_schedules_update_and_next_when_always_connected() -> N
     mock_next_keep_alive.assert_called_once()
 
 
-def _connected_always_on_lock(address: str, model: str = "ASL-03") -> PushLock:
+def _connected_always_on_lock(
+    address: str, model: str = "ASL-03", options: dict[str, bool | None] | None = None
+) -> PushLock:
     """A connected always-connected lock, last asked 24 s ago, with lock info."""
-    push_lock = _backoff_lock(address)
+    push_lock = _named_push_lock(address, always_connected=True)
+    if options is not None:
+        push_lock.configure(options)
+    push_lock._running = True
     push_lock._lock_info = LockInfo("August", model, "12345", "1.0")
     push_lock._client = MagicMock(is_connected=True)
     push_lock._last_operation_complete_time = time.monotonic() - 24.0
@@ -1969,9 +1974,9 @@ async def test_impossible_battery_voltage_is_refused_and_surfaced(
         push_lock._update_any_state([BatteryState(voltage=voltage, percentage=0)])
 
     assert push_lock.battery is None
-    assert "Battery voltage is impossible" in caplog.text
-    # The warning says how long the lock will not be asked again.
-    assert f"not asking again for {BATTERY_TIMEOUT_COOLDOWN} seconds" in caplog.text
+    assert caplog.records[0].getMessage() == (
+        f"Test Lock: Battery voltage is impossible: {voltage}"
+    )
     # Warning, not error: the lock behaved unexpectedly, the host did not fail.
     assert caplog.records[0].levelno == logging.WARNING
     # A refused reading must not suppress the next poll.
@@ -10725,7 +10730,9 @@ async def test_every_supported_option_is_accepted_by_configure() -> None:
 @pytest.mark.asyncio
 async def test_supported_options_names_exactly_the_option_keys() -> None:
     """The names are listed here, so a key added or removed fails this test."""
-    assert PushLock.supported_options() == frozenset({"always_connected"})
+    assert PushLock.supported_options() == frozenset(
+        {"always_connected", "battery_reporting", "door_sense"}
+    )
 
 
 @pytest.mark.asyncio
@@ -10762,6 +10769,12 @@ async def test_configure_with_nothing_to_apply_reports_two_empty_sets() -> None:
             1,
             "option 'always_connected' must be bool or None, got int",
         ),
+        (
+            "battery_reporting",
+            1,
+            "option 'battery_reporting' must be bool or None, got int",
+        ),
+        ("door_sense", "yes", "option 'door_sense' must be bool or None, got str"),
     ],
 )
 async def test_configure_rejects_a_wrong_type_naming_the_key(
@@ -10789,6 +10802,10 @@ async def test_configure_refuses_a_name_that_is_not_a_string() -> None:
     "options",
     [
         pytest.param({"always_connected": True, 1: True}, id="a-name-after-a-value"),
+        pytest.param(
+            {"battery_reporting": True, "door_sense": "yes"},
+            id="a-wrong-type-after-a-value",
+        ),
     ],
 )
 async def test_configure_applies_nothing_when_a_call_raises(
@@ -10801,6 +10818,8 @@ async def test_configure_applies_nothing_when_a_call_raises(
         push_lock.configure(options)
 
     assert push_lock._always_connected is False
+    assert push_lock._battery_reporting is None
+    assert push_lock._door_sense_override is None
 
 
 @pytest.mark.asyncio
@@ -10830,6 +10849,14 @@ async def test_configure_applies_nothing_when_a_call_raises(
             "_always_connected",
             True,
             id="key-left-out",
+        ),
+        pytest.param(
+            False,
+            {"battery_reporting": True},
+            {"battery_reporting": None},
+            "_battery_reporting",
+            None,
+            id="none-restores-a-default-of-none",
         ),
     ],
 )
@@ -10969,6 +10996,12 @@ async def test_configure_report_is_unchanged_by_a_call_that_raises(
             "always_connected=None; ignored none",
             id="none",
         ),
+        pytest.param(
+            {"door_sense": True, "always_connected": False, "battery_reporting": None},
+            "always_connected=False, battery_reporting=None, door_sense=True; "
+            "ignored none",
+            id="several-in-name-order",
+        ),
         pytest.param({}, "none; ignored none", id="empty"),
     ],
 )
@@ -11003,6 +11036,342 @@ async def test_configure_logs_no_configuration_line_when_it_raises(
         push_lock.configure(options)
 
     assert "Configured options" not in caplog.text
+
+
+# A model on the battery deny list.
+NO_BATTERY_LOCK_INFO = LockInfo(
+    manufacturer="Yale",
+    model="SL-103",
+    serial="12346",
+    firmware="2.0.0",
+)
+
+# A model on the door sense deny list, which the library never asks.
+NO_DOOR_SENSE_LOCK_INFO = LockInfo(
+    manufacturer="August",
+    model="ASL-02",
+    serial="12347",
+    firmware="2.0.0",
+)
+
+# A lock whose model string came back empty; it is not on the deny list.
+EMPTY_MODEL_LOCK_INFO = LockInfo(
+    manufacturer="Yale",
+    model="",
+    serial="12348",
+    firmware="2.0.0",
+)
+
+# The battery_reporting option, the model, and the answer the poll follows.
+_BATTERY_REPORTING_ANSWERS = [
+    pytest.param(False, NO_BATTERY_LOCK_INFO, False, id="off-listed"),
+    pytest.param(True, NO_BATTERY_LOCK_INFO, True, id="on-listed"),
+    pytest.param(None, NO_BATTERY_LOCK_INFO, False, id="unset-listed"),
+    pytest.param(False, TEST_LOCK_INFO, False, id="off-unlisted"),
+    pytest.param(True, TEST_LOCK_INFO, True, id="on-unlisted"),
+    pytest.param(None, TEST_LOCK_INFO, True, id="unset-unlisted"),
+]
+
+
+async def _run_one_cycle(push_lock: PushLock, mock_lock: MagicMock) -> None:
+    """Run one update cycle against mock_lock with the PushLock marked running."""
+    push_lock._running = True
+    with patch.object(
+        push_lock, "_ensure_connected", AsyncMock(return_value=mock_lock)
+    ):
+        await push_lock._update()
+        push_lock._cancel_future_update()
+    push_lock._running = False
+    push_lock._cancel_disconnect_timer()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("option", "info", "answer"), _BATTERY_REPORTING_ANSWERS)
+async def test_battery_reporting_answers_from_the_option_then_the_model(
+    option: bool | None, info: LockInfo, answer: bool
+) -> None:
+    """The option decides when set; with None, the model's place on the list."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:53", always_connected=False)
+    push_lock.configure({"battery_reporting": option})
+    push_lock._lock_info = info
+
+    assert push_lock.battery_reporting is answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("option", "info", "answer"), _BATTERY_REPORTING_ANSWERS)
+async def test_a_due_battery_poll_asks_exactly_when_battery_reporting_is_true(
+    option: bool | None, info: LockInfo, answer: bool
+) -> None:
+    """An update cycle sends the battery request only when battery_reporting is True."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:54", always_connected=False)
+    push_lock.configure({"battery_reporting": option})
+    push_lock._lock_info = info
+    mock_lock = _answering_lock(push_lock)
+
+    await _run_one_cycle(push_lock, mock_lock)
+
+    assert mock_lock.battery.await_count == int(push_lock.battery_reporting)
+    assert mock_lock.battery.await_count == int(answer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("option", "answer"), [(None, False), (True, True)])
+async def test_battery_reporting_before_the_first_update_answers_from_the_option(
+    option: bool | None, answer: bool
+) -> None:
+    """With no LockInfo, the answer is the option when set and False when unset."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:55", always_connected=False)
+    push_lock.configure({"battery_reporting": option})
+
+    assert push_lock._lock_info is None
+    assert push_lock.battery_reporting is answer
+
+
+@pytest.mark.asyncio
+async def test_battery_reporting_off_skips_the_battery_poll() -> None:
+    """Off sends no request and moves no deadline, on a model polled when unset."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:50", always_connected=True)
+    push_lock.configure({"battery_reporting": False})
+    push_lock._lock_info = TEST_LOCK_INFO
+
+    mock_lock = MagicMock()
+    mock_lock.battery = AsyncMock()
+
+    assert await push_lock._poll_battery(mock_lock) is False
+
+    mock_lock.battery.assert_not_awaited()
+    # The gate returns before the cooldown and the refresh eviction, so a
+    # later call with the option back on starts from an untouched deadline.
+    assert push_lock._earliest_battery_attempt_time == NEVER_TIME
+    assert push_lock._next_battery_refresh_time == NEVER_TIME
+    assert BatteryState not in push_lock._seen_this_session
+
+
+@pytest.mark.asyncio
+async def test_battery_reporting_off_logs_no_model_workaround_line(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The model line is for a listed model with the option unset, not for off."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:4f", always_connected=False)
+    push_lock.configure({"battery_reporting": False})
+    push_lock._lock_info = TEST_LOCK_INFO
+
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"):
+        await push_lock._poll_battery(MagicMock())
+
+    assert "Needs battery workaround model" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_battery_reporting_unset_follows_the_model_denylist(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The default keeps today's answer: the model list decides."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:51", always_connected=False)
+    assert push_lock._battery_reporting is None
+
+    mock_lock = MagicMock()
+    mock_lock.battery = AsyncMock()
+
+    push_lock._lock_info = TEST_LOCK_INFO
+    assert await push_lock._poll_battery(mock_lock) is True
+    mock_lock.battery.assert_awaited_once()
+
+    push_lock._lock_info = NO_BATTERY_LOCK_INFO
+    push_lock._seen_this_session.discard(BatteryState)
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"):
+        assert await push_lock._poll_battery(mock_lock) is False
+    mock_lock.battery.assert_awaited_once()
+    assert "Needs battery workaround model SL-103" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_battery_reporting_on_polls_a_denylisted_model() -> None:
+    """On asks a model the library leaves alone by default."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:52", always_connected=False)
+    push_lock.configure({"battery_reporting": True})
+    push_lock._lock_info = NO_BATTERY_LOCK_INFO
+
+    mock_lock = MagicMock()
+    mock_lock.battery = AsyncMock()
+
+    assert await push_lock._poll_battery(mock_lock) is True
+    mock_lock.battery.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_door_sense_off_overrides_a_door_sense_model() -> None:
+    """Off sends no door request on a model LockInfo.door_sense answers True for."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:56", always_connected=False)
+    push_lock.configure({"door_sense": False})
+    push_lock._lock_info = TEST_LOCK_INFO
+    mock_lock = _answering_lock(push_lock)
+
+    await _run_one_cycle(push_lock, mock_lock)
+
+    mock_lock.lock_status.assert_awaited_once()
+    mock_lock.door_status.assert_not_awaited()
+    assert push_lock.door_sense is False
+
+
+@pytest.mark.asyncio
+async def test_door_sense_on_does_not_override_the_denylist() -> None:
+    """door_sense True does not override the deny list."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:57", always_connected=False)
+    push_lock.configure({"door_sense": True})
+    push_lock._lock_info = NO_DOOR_SENSE_LOCK_INFO
+    mock_lock = _answering_lock(push_lock)
+
+    await _run_one_cycle(push_lock, mock_lock)
+
+    mock_lock.door_status.assert_not_awaited()
+    assert push_lock.door_sense is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("option", "asked"), [(None, False), (True, True)])
+async def test_door_sense_answers_a_lock_whose_model_came_back_empty(
+    option: bool | None, asked: bool
+) -> None:
+    """An empty model string is not on the deny list, so the option decides."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:66", always_connected=False)
+    push_lock.configure({"door_sense": option})
+    push_lock._lock_info = EMPTY_MODEL_LOCK_INFO
+    mock_lock = _answering_lock(push_lock)
+
+    await _run_one_cycle(push_lock, mock_lock)
+
+    assert mock_lock.door_status.await_count == int(asked)
+    assert push_lock.door_sense is asked
+
+
+@pytest.mark.asyncio
+async def test_door_sense_follows_the_model_when_unset() -> None:
+    """The default keeps today's answer, including before the probe."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:58", always_connected=False)
+    assert push_lock._door_sense_override is None
+
+    # Before the first cycle there is no LockInfo to read, so the answer is False.
+    assert push_lock.door_sense is False
+
+    push_lock._lock_info = NO_DOOR_SENSE_LOCK_INFO
+    assert push_lock.door_sense is False
+
+    push_lock._lock_info = TEST_LOCK_INFO
+    assert push_lock.door_sense is True
+
+
+@pytest.mark.asyncio
+async def test_battery_reporting_off_still_applies_a_pushed_reading() -> None:
+    """battery_reporting False turns the request off, not the receive path."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:59", always_connected=False)
+    push_lock.configure({"battery_reporting": False})
+    push_lock._lock_info = TEST_LOCK_INFO
+
+    push_lock._state_callback([BatteryState(4.0, 100)])
+
+    assert push_lock.battery == BatteryState(4.0, 100)
+
+    push_lock._cancel_disconnect_timer()
+
+
+@pytest.mark.asyncio
+async def test_door_sense_off_still_applies_a_pushed_door_status() -> None:
+    """door_sense False turns the request off, not the receive path."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:5a", always_connected=False)
+    push_lock.configure({"door_sense": False})
+    push_lock._lock_info = TEST_LOCK_INFO
+
+    push_lock._state_callback([DoorStatus.OPENED])
+
+    assert push_lock.door_status is DoorStatus.OPENED
+    assert push_lock.door_sense is False
+
+    push_lock._cancel_disconnect_timer()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("option", "resolved"), [(None, False), (True, True)])
+async def test_door_sense_before_the_first_update_answers_from_the_option(
+    option: bool | None, resolved: bool
+) -> None:
+    """With no LockInfo, the answer is the option when set and False when unset."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:75", always_connected=False)
+    push_lock.configure({"door_sense": option})
+
+    assert push_lock._lock_info is None
+    assert push_lock.door_sense is resolved
+
+
+@pytest.mark.asyncio
+async def test_door_sense_matches_a_suffixed_variant_on_the_deny_list() -> None:
+    """The deny list matches a suffixed variant of a named model, such as ASL-02-EU."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:76", always_connected=False)
+    push_lock.configure({"door_sense": True})
+    push_lock._lock_info = LockInfo(
+        manufacturer="August",
+        model="ASL-02-EU",
+        serial="12349",
+        firmware="2.0.0",
+    )
+
+    assert push_lock.door_sense is False
+    assert push_lock._lock_info.door_sense is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "option", "door_reads"),
+    [
+        pytest.param("ASL-03", None, 1, id="sensor-unset"),
+        pytest.param("ASL-03", False, 0, id="sensor-off"),
+        pytest.param("ASL-02", True, 0, id="denylisted-on"),
+        pytest.param("", True, 1, id="empty-model-on"),
+    ],
+)
+async def test_keep_alive_door_read_follows_door_sense(
+    model: str, option: bool | None, door_reads: int
+) -> None:
+    """The keep-alive's door read, sent while the battery cools, follows door_sense."""
+    push_lock = _connected_always_on_lock(
+        "aa:bb:cc:dd:ee:77", model, {"door_sense": option}
+    )
+    push_lock._earliest_battery_attempt_time = time.monotonic() + 100.0
+    mock_lock = MagicMock(
+        battery=AsyncMock(), door_status=AsyncMock(), lock_status=AsyncMock()
+    )
+    push_lock._hold_update()
+
+    with patch.object(
+        push_lock, "_ensure_connected", AsyncMock(return_value=mock_lock)
+    ):
+        push_lock._keep_alive()
+        await asyncio.gather(*push_lock._background_tasks)
+
+    assert mock_lock.door_status.await_count == door_reads
+    assert push_lock.door_sense is bool(door_reads)
+
+
+@pytest.mark.asyncio
+async def test_keep_alive_reads_the_door_when_battery_reporting_is_off() -> None:
+    """With the battery poll off, the keep-alive sends the door read instead."""
+    push_lock = _connected_always_on_lock(
+        "aa:bb:cc:dd:ee:78", options={"battery_reporting": False}
+    )
+    mock_lock = MagicMock(
+        battery=AsyncMock(), door_status=AsyncMock(), lock_status=AsyncMock()
+    )
+    push_lock._hold_update()
+
+    with patch.object(
+        push_lock, "_ensure_connected", AsyncMock(return_value=mock_lock)
+    ):
+        push_lock._keep_alive()
+        await asyncio.gather(*push_lock._background_tasks)
+
+    mock_lock.battery.assert_not_awaited()
+    mock_lock.door_status.assert_awaited_once()
 
 
 async def _started_on_a_real_lock(

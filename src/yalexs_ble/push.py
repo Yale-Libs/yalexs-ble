@@ -240,6 +240,8 @@ async def _get_log(lock: Lock) -> bytes:
 # have besides None, which restores the attribute's default.
 _OPTIONS: dict[str, tuple[str, tuple[type, ...]]] = {
     "always_connected": ("_always_connected", (bool,)),
+    "battery_reporting": ("_battery_reporting", (bool,)),
+    "door_sense": ("_door_sense_override", (bool,)),
 }
 
 
@@ -606,6 +608,29 @@ class PushLock:
         return self._lock_state.door if self._lock_state else DoorStatus.UNKNOWN
 
     @property
+    def door_sense(self) -> bool:
+        """Return whether the lock is treated as having a door sensor.
+
+        The library sends a door request only when this is True, and a door
+        status the lock pushes is applied either way. The answer can change
+        once the lock info is read; _door_sense_resolved() holds the rule.
+        """
+        return self._door_sense_resolved()
+
+    @property
+    def battery_reporting(self) -> bool:
+        """Return whether the library polls the lock's battery.
+
+        The battery_reporting option decides when set. With it unset,
+        LockInfo.battery_reporting decides, so the answer is False until the
+        lock info is read and can change then. A battery value the lock pushes
+        is applied either way.
+        """
+        if self._battery_reporting is not None:
+            return self._battery_reporting
+        return bool(self._lock_info and self._lock_info.battery_reporting)
+
+    @property
     def lock_status(self) -> LockStatus:
         """Return the current lock status."""
         return self._lock_state.lock if self._lock_state else LockStatus.UNKNOWN
@@ -710,8 +735,10 @@ class PushLock:
     def _init_options(self, always_connected: bool) -> None:
         """Set each option's field to its default and record the defaults."""
         self._always_connected = always_connected
+        self._battery_reporting: bool | None = None
+        self._door_sense_override: bool | None = None
         # The values configure() restores for an option given as None.
-        self._option_defaults: dict[str, bool] = {
+        self._option_defaults: dict[str, bool | None] = {
             field: getattr(self, field) for field, _ in _OPTIONS.values()
         }
 
@@ -726,7 +753,8 @@ class PushLock:
         None restores an option's value from before the first call. Raises
         RuntimeError while the PushLock is running; validate() runs its cycle
         without starting the PushLock. An accepted name is one this version
-        knows, not one whose value took effect.
+        knows, not one whose value took effect; the door_sense and
+        battery_reporting properties return the answers the library acts on.
         """
         if self._running:
             raise RuntimeError(f"{self.name}: configure() must run before start()")
@@ -849,7 +877,7 @@ class PushLock:
                 return
             try:
                 asked = await self._poll_battery(lock, force=True)
-                if not asked and info.door_sense:
+                if not asked and self._door_sense_resolved():
                     await lock.door_status()
                     asked = True
             except (TimeoutError, *RETRYABLE_EXCEPTIONS) as ex:
@@ -1607,18 +1635,16 @@ class PushLock:
         changes: dict[str, Any] = {}
         for state in states:
             if isinstance(state, BatteryState) and state.voltage <= 3.0:
-                # A refused reading must not stand as seen, so _poll_battery
-                # can ask again; the cooldown paces that next ask.
+                # A refused reading must not suppress the next battery poll,
+                # which waits out the cooldown while battery_reporting is True.
                 self._seen_this_session.discard(BatteryState)
                 self._earliest_battery_attempt_time = (
                     time.monotonic() + BATTERY_TIMEOUT_COOLDOWN
                 )
                 _LOGGER.warning(
-                    "%s: Battery voltage is impossible: %s; "
-                    "not asking again for %d seconds",
+                    "%s: Battery voltage is impossible: %s",
                     self.name,
                     state.voltage,
-                    BATTERY_TIMEOUT_COOLDOWN,
                 )
                 continue
             self._seen_this_session.add(type(state))
@@ -1695,12 +1721,13 @@ class PushLock:
         Returns True if the lock was asked, whether or not it answered.
         """
         assert self._lock_info is not None  # nosec
-        if not self._lock_info.battery_reporting:
-            _LOGGER.debug(
-                "%s: Needs battery workaround model %s",
-                self.name,
-                self._lock_info.model,
-            )
+        if not self.battery_reporting:
+            if self._battery_reporting is None:
+                _LOGGER.debug(
+                    "%s: Needs battery workaround model %s",
+                    self.name,
+                    self._lock_info.model,
+                )
             return False
 
         now = time.monotonic()
@@ -1766,6 +1793,22 @@ class PushLock:
         _LOGGER.debug("Obtained lock info: %s", lock_info)
         return lock_info
 
+    def _door_sense_resolved(self) -> bool:
+        """Return whether the lock is treated as having a door sensor.
+
+        False for a model in NO_DOOR_SENSE_MODELS whatever the option says;
+        otherwise the door_sense option when set, else LockInfo.door_sense, or
+        False before the lock info is read.
+        """
+        info = self._lock_info
+        # LockInfo.door_sense is False for a listed model and for an empty model
+        # string; only a listed model wins over the option.
+        if info is not None and info.model and not info.door_sense:
+            return False
+        if self._door_sense_override is not None:
+            return self._door_sense_override
+        return bool(info and info.door_sense)
+
     @operation_lock
     async def _update(self) -> None:
         """Run one update cycle under the operation lock."""
@@ -1797,11 +1840,7 @@ class PushLock:
         # getting into a bad state.
         made_request = await self._poll_battery(lock)
 
-        if (
-            DoorStatus not in self._seen_this_session
-            and self._lock_info
-            and self._lock_info.door_sense
-        ):
+        if DoorStatus not in self._seen_this_session and self._door_sense_resolved():
             made_request = True
             await lock.door_status()
             self._record_auth_success()
