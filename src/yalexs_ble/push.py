@@ -202,6 +202,28 @@ COMBINED_STATUS_POLL_FAILURE_BACKOFF = 86400
 # than one, so that one lost notification does not.
 COMBINED_STATUS_POLL_FAILURE_THRESHOLD = 3
 
+# How often to poll the activity log's unread count (15 minutes). The count is
+# a level that moves at the pace of lock use, and fifteen minutes is the
+# interval the field series was sampled at. Not conditioned on
+# always_connected: in on-demand mode the cycle it rides is whatever update the
+# consumer asks for, so the interval is a floor on the spacing rather than a
+# schedule.
+ACTIVITY_LOG_POLL_INTERVAL = 900
+
+# How many count polls in a row may time out or have their reply frame rejected
+# before the poll stands down (3). Each failure below the threshold puts the
+# next poll a full interval away. One answer of either kind is not enough to say
+# the lock will not serve the subtype: a timeout may be a lost notification, and
+# a rejected reply frame may be a damaged one. A poll that returns a count
+# resets the failures, so a lock that answers intermittently is never stood down
+# and pays a session wait on each silent poll.
+ACTIVITY_LOG_POLL_FAILURE_THRESHOLD = 3
+
+# How long the count poll is left off once the threshold is reached (24 hours).
+# After it one poll is sent: if that times out or its reply frame is rejected
+# the backoff is set again; if it returns a count the failures reset.
+ACTIVITY_LOG_POLL_FAILURE_BACKOFF = 86400
+
 # Failed drains in a row before the drain backs off for FAILURE_BACKOFF seconds.
 ACTIVITY_DRAIN_FAILURE_THRESHOLD = 3
 ACTIVITY_DRAIN_FAILURE_BACKOFF = 3600
@@ -257,6 +279,7 @@ def _drainable_count(count: int) -> int:
 # Option name to the attribute configure() sets and the type its value has
 # besides None, which restores the attribute's default.
 _OPTIONS: dict[str, tuple[str, type]] = {
+    "activity_count": ("_activity_count", bool),
     "always_connected": ("_always_connected", bool),
     "battery_reporting": ("_battery_reporting", bool),
     "clock": ("_clock", bool),
@@ -615,6 +638,19 @@ class PushLock:
         # Unanswered combined polls in a row (see
         # COMBINED_STATUS_POLL_FAILURE_THRESHOLD).
         self._unanswered_combined_status_polls = 0
+        # Whether a cycle has completed while the watcher was running. The count
+        # poll waits for it, so the first running cycle of a PushLock, which a
+        # consumer's first update resolves from, sends no count poll: a session
+        # wait inside that budget can push the update past it, and a consumer that
+        # treats a failed first update as a failed start rebuilds the watcher with
+        # a fresh failure count. Neither a reconnect nor start() resets it, nor the
+        # two fields below.
+        self._first_running_cycle_complete = False
+        # Next unread count poll; NEVER_TIME so the first cycle that may poll does.
+        self._next_activity_log_poll_time = NEVER_TIME
+        # Count polls in a row that timed out after a write that returned, or
+        # whose reply frame the session rejected.
+        self._activity_log_poll_failures = 0
 
     @property
     def local_name(self) -> str | None:
@@ -685,6 +721,11 @@ class PushLock:
     def auth(self) -> AuthState | None:
         """Return the current auth state."""
         return self._lock_state.auth if self._lock_state else None
+
+    @property
+    def unread_event_count(self) -> int | None:
+        """Return the activity log's unread count, None until a count has been read."""
+        return self._lock_state.unread_event_count if self._lock_state else None
 
     @property
     def lock_state(self) -> LockState | None:
@@ -780,6 +821,7 @@ class PushLock:
         self._always_connected = always_connected
         self._battery_reporting: bool | None = None
         self._door_sense_override: bool | None = None
+        self._activity_count: bool | None = None
         # No library code acts on these: an accepted name tells a consumer that
         # this version has the calls the name stands for.
         self._clock: bool | None = None
@@ -1734,6 +1776,12 @@ class PushLock:
                 raise ValueError(f"Unexpected state type: {state}")
         self._apply_changes(lock_state, changes)
 
+    def _publish_unread_event_count(self, count: int) -> None:
+        """Publish an unread count Lock.unread_event_count() returned, if it changed."""
+        lock_state = self._get_current_state()
+        if lock_state.unread_event_count != count:
+            self._apply_changes(lock_state, {"unread_event_count": count})
+
     def _apply_changes(self, lock_state: LockState, changes: dict[str, Any]) -> None:
         """Publish lock_state with changes applied, if any."""
         if not changes:
@@ -1903,6 +1951,80 @@ class PushLock:
         self._record_auth_success()
         return True
 
+    def _activity_log_poll_failed(self, reason: str, now: float) -> None:
+        """Count a failed unread count poll and set the time of the next one.
+
+        Below the threshold the next poll is one interval away; at it the poll
+        stands down for ACTIVITY_LOG_POLL_FAILURE_BACKOFF.
+        """
+        self._activity_log_poll_failures += 1
+        if self._activity_log_poll_failures < ACTIVITY_LOG_POLL_FAILURE_THRESHOLD:
+            _LOGGER.debug(
+                "%s: Unread count request %s, %d in a row",
+                self.name,
+                reason,
+                self._activity_log_poll_failures,
+            )
+            self._next_activity_log_poll_time = now + ACTIVITY_LOG_POLL_INTERVAL
+            return
+        _LOGGER.warning(
+            "%s: Unread count request %s, %d in a row; not asking again for %d seconds",
+            self.name,
+            reason,
+            self._activity_log_poll_failures,
+            ACTIVITY_LOG_POLL_FAILURE_BACKOFF,
+        )
+        self._next_activity_log_poll_time = now + ACTIVITY_LOG_POLL_FAILURE_BACKOFF
+
+    async def _poll_activity_log_depth(self, lock: Lock) -> bool:
+        """Poll the unread count when activity_count is True and the interval passed.
+
+        Returns True only when the lock answered with a count. A timeout after a
+        write that returned counts a failure; a rejected reply frame counts one and
+        is raised. Any other retryable error, and a timeout after a write that did
+        not return, move the deadline and are raised uncounted. The poll waits for
+        a cycle that completed while the watcher was running.
+        """
+        if (
+            not self._activity_count
+            or not self._running
+            or not self._first_running_cycle_complete
+        ):
+            return False
+        now = time.monotonic()
+        if now < self._next_activity_log_poll_time:
+            # No line here: it would print on every cycle between polls, and an
+            # always-connected lock runs one at each keep-alive.
+            return False
+        try:
+            count = await lock.unread_event_count()
+        except RETRYABLE_EXCEPTIONS as err:
+            if isinstance(err, ResponseError):
+                # The session rejected the reply frame, which is no evidence that
+                # the key works.
+                self._activity_log_poll_failed(
+                    f"had its reply frame rejected ({type(err).__name__})", now
+                )
+                raise
+            if isinstance(err, TimeoutError) and not _session_write_failed(lock):
+                self._activity_log_poll_failed("timed out", now)
+                return False
+            # Not counted, since activity_count is opt-in and a lock whose link fails on
+            # this subtype is its consumer's to turn the option off for; the deadline
+            # moves so that each such fault costs one reconnect per interval.
+            self._next_activity_log_poll_time = now + ACTIVITY_LOG_POLL_INTERVAL
+            _LOGGER.debug(
+                "%s: Unread count request failed with %s",
+                self.name,
+                type(err).__name__,
+            )
+            raise
+        self._record_auth_success()
+        self._activity_log_poll_failures = 0
+        self._next_activity_log_poll_time = now + ACTIVITY_LOG_POLL_INTERVAL
+        self._publish_unread_event_count(count)
+        return True
+
     def _combined_status_poll_in_use(self) -> bool:
         """Return whether the status poll asks for the door status as well."""
         return (
@@ -2063,6 +2185,16 @@ class PushLock:
             self._last_operation_complete_time = time.monotonic()
             self._reschedule_next_keep_alive()
 
+        # After the cycle is published and stamped, so only a count the lock
+        # answered moves the stamp and a silent wait cannot push the keep-alive
+        # past the lock's idle window.
+        if await self._poll_activity_log_depth(lock):
+            self._last_operation_complete_time = time.monotonic()
+            self._reschedule_next_keep_alive()
+
+        if self._running:
+            self._first_running_cycle_complete = True
+
     def _activity_drain_due(self) -> bool:
         """True when a registered consumer is owed a drain and no backoff holds it."""
         return bool(
@@ -2139,10 +2271,15 @@ class PushLock:
             if self._backlog_remaining is not None:
                 return await lock.get_log()
             first = await lock.unread_event_count()
+            if self._activity_count:
+                self._publish_unread_event_count(first)
             if first < UNREAD_COUNT_LIMIT:
                 return _drainable_count(first)
             await lock.clear_log()
-            count = _drainable_count(await lock.unread_event_count())
+            count = await lock.unread_event_count()
+            if self._activity_count:
+                self._publish_unread_event_count(count)
+            _drainable_count(count)
             _LOGGER.warning(
                 "%s: Activity log unread count %d is too large to read, so those"
                 " records are not read; the lock answered ClearLog and reports %d",

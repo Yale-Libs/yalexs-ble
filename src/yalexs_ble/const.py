@@ -243,6 +243,8 @@ class LockState:
     # Status of the secure lock: LOCKED when the lock is in securemode, so
     # SECUREMODE itself never appears here.
     secure: LockStatus = LockStatus.UNKNOWN
+    # The activity log's unread count, None until a count has been read.
+    unread_event_count: int | None = None
 
 
 LockStateValue = LockStatus | DoorStatus | BatteryState
