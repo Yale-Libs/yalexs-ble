@@ -3481,17 +3481,23 @@ def _latch_reauth(address: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("method", "args", "name"),
+    ("method", "args", "name", "detail"),
     [
-        ("set_keycode", (1, "135790"), "set_keycode"),
-        ("get_unity_parameter", (0x01,), "get_unity_parameter 0x01"),
-        ("set_unity_parameter", (0x0D, 0xFF), "set_unity_parameter 0x0D"),
+        (
+            "set_keycode",
+            (1, "135790"),
+            "set_keycode",
+            ": no KEYCODE_CLEAR reply",
+        ),
+        ("get_unity_parameter", (0x01,), "get_unity_parameter 0x01", ""),
+        ("set_unity_parameter", (0x0D, 0xFF), "set_unity_parameter 0x0D", ""),
     ],
 )
 async def test_push_lock_command_timeout_keeps_the_connection(
     method: str,
     args: tuple[object, ...],
     name: str,
+    detail: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     push_lock, lock, _session, client = _keycode_real_session(
@@ -3514,7 +3520,7 @@ async def test_push_lock_command_timeout_keeps_the_connection(
             wraps=push_lock._disconnect_with_timer,
         ) as idle_timer,
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.3)),
-        pytest.raises(TimeoutError, match=f"did not answer {name}$") as raised,
+        pytest.raises(TimeoutError, match=f"did not answer {name}{detail}$") as raised,
     ):
         push_lock._reset_disconnect_timer()
         await getattr(push_lock, method)(*args)
@@ -3530,7 +3536,7 @@ async def test_push_lock_command_timeout_keeps_the_connection(
         (
             logging.DEBUG,
             f"Test Lock: {name} failed: TimeoutError: "
-            f"Test Lock: lock did not answer {name}",
+            f"Test Lock: lock did not answer {name}{detail}",
         )
     ]
 
@@ -3548,13 +3554,126 @@ async def test_push_lock_keycode_write_that_hangs_ends_the_link() -> None:
     with (
         patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
-        pytest.raises(TimeoutError, match="did not answer get_keycode"),
+        pytest.raises(
+            TimeoutError, match="did not answer get_keycode: no KEYCODE_GET reply"
+        ),
     ):
         await push_lock.get_keycode(200)
     await asyncio.sleep(0)
 
     assert client.write_gatt_char.await_count == 1
     client.disconnect.assert_awaited_once()
+
+
+def _keycode_reply(command: bytes) -> bytes:
+    """A keycode reply holding the command's bytes 4 to 14 and COMM_SUCCESS."""
+    return with_checksum(f"bb{command[0x01]:02x}0000{command[0x04:0x0F].hex()}000000")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("opcode", "other"),
+    [
+        # Replies for set_keycode(8, "135790") with PIN 246801, access type 0x01
+        # and slot 7.
+        pytest.param(
+            Commands.KEYCODE_SET, "bb270000246801ffffffff00000000000000", id="Set-pin"
+        ),
+        pytest.param(
+            Commands.KEYCODE_ACCESS,
+            "bb2b00000000000000000000010000000000",
+            id="Access-schedule",
+        ),
+        pytest.param(
+            Commands.KEYCODE_COMMIT,
+            "bb2c0000135790ffffffff07000000000000",
+            id="Commit-slot",
+        ),
+    ],
+)
+async def test_push_lock_keycode_timeout_after_a_reply_with_other_fields(
+    opcode: Commands, other: str
+) -> None:
+    push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:37")
+    session.cipher_encrypt = MagicMock(update=bytes)
+
+    async def answer(_char: object, command: bytes, _response: bool) -> None:
+        if command[0x01] == opcode:
+            session._notify(0, bytearray(with_checksum(other)))
+        else:
+            session._notify(0, bytearray(_keycode_reply(command)))
+
+    client.write_gatt_char = AsyncMock(side_effect=answer)
+
+    with (
+        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+        patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
+        pytest.raises(
+            TimeoutError,
+            match=f"did not answer set_keycode: no matching {opcode.name} reply$",
+        ) as raised,
+    ):
+        await push_lock.set_keycode(8, "135790")
+
+    assert isinstance(raised.value.__cause__, TimeoutError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frame",
+    [
+        pytest.param("aa390000c800000000000000000000000000", id="ack"),
+        pytest.param("bb280000ffffffffffffffc8000000000000", id="Clear-reply"),
+    ],
+)
+async def test_push_lock_keycode_timeout_after_frames_of_other_opcodes(
+    frame: str,
+) -> None:
+    push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:38")
+
+    async def deliver(*_args: object) -> None:
+        session._notify(0, bytearray(with_checksum(frame)))
+
+    client.write_gatt_char = AsyncMock(side_effect=deliver)
+
+    with (
+        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+        patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
+        pytest.raises(
+            TimeoutError, match="did not answer get_keycode: no KEYCODE_GET reply"
+        ),
+    ):
+        await push_lock.get_keycode(200)
+
+
+@pytest.mark.asyncio
+async def test_push_lock_keycode_timeout_reads_only_its_own_wait() -> None:
+    """A reply with other fields in one wait is not reported by the next."""
+    push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:39")
+    other_slot = with_checksum("bb390000c900000000000000000000000000")
+    answer = with_checksum("bb390000c800135790ffffffff0000000000")
+    writes = 0
+
+    async def answer_the_first(*_args: object) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == 1:
+            session._notify(0, bytearray(other_slot))
+            session._notify(0, bytearray(answer))
+
+    client.write_gatt_char = AsyncMock(side_effect=answer_the_first)
+
+    with (
+        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+        patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
+    ):
+        assert await push_lock.get_keycode(200) == "135790"
+        with pytest.raises(
+            TimeoutError, match="did not answer get_keycode: no KEYCODE_GET reply"
+        ):
+            await push_lock.get_keycode(200)
+
+    assert writes == 2
 
 
 @pytest.mark.asyncio

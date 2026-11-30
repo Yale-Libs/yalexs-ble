@@ -58,7 +58,7 @@ from yalexs_ble.lock import (
     Lock,
     _ack_matcher,
     _first_reply_matcher,
-    _keycode_response_matcher,
+    _keycode_reply_matcher,
     _operation_response_matcher,
     _parameter_response_matcher,
     _poll_response_matcher,
@@ -1148,10 +1148,24 @@ def _result(opcode: int, error: int = 0, slot: int = 0) -> bytes:
     return bytes(frame)
 
 
-class _KeycodeSession:
-    """Session stand-in that records commands and replays canned frames."""
+def _reply(command: bytearray, error: int = 0) -> bytes:
+    """A constructed 0xBB reply holding the command's bytes 4 to 14 and error at 15."""
+    frame = bytearray(18)
+    frame[0x00] = 0xBB
+    frame[0x01] = command[0x01]
+    frame[0x04:0x0F] = command[0x04:0x0F]
+    frame[0x0F] = error
+    return bytes(frame)
 
-    def __init__(self, responses: list[bytes]) -> None:
+
+class _KeycodeSession:
+    """Session stand-in that records commands and replays canned frames.
+
+    An int in responses stands for _reply(command, int). Each replayed frame is
+    asserted to pass the command's matcher.
+    """
+
+    def __init__(self, responses: list[bytes | int]) -> None:
         self.sent: list[bytearray] = []
         self.responses = responses
 
@@ -1165,11 +1179,13 @@ class _KeycodeSession:
     ) -> bytes:
         self.sent.append(command)
         response = self.responses.pop(0)
+        if isinstance(response, int):
+            response = _reply(command, response)
         assert response_matcher(response)
         return response
 
 
-def _keycode_lock(responses: list[bytes]) -> tuple[Lock, _KeycodeSession]:
+def _keycode_lock(responses: list[bytes | int]) -> tuple[Lock, _KeycodeSession]:
     session = _KeycodeSession(responses)
     lock = _make_lock()
     lock.session = session  # type: ignore[assignment]
@@ -1207,7 +1223,7 @@ async def test_get_keycode_reports_the_lock_error() -> None:
 
 @pytest.mark.asyncio
 async def test_unknown_error_code_is_carried_as_an_int() -> None:
-    lock, _ = _keycode_lock([_result(Commands.KEYCODE_CLEAR.value, 0x7F)])
+    lock, _ = _keycode_lock([0x7F])
     with pytest.raises(KeycodeError) as exc_info:
         await lock.clear_keycode(5)
     assert exc_info.value.error == 0x7F
@@ -1216,7 +1232,7 @@ async def test_unknown_error_code_is_carried_as_an_int() -> None:
 
 @pytest.mark.asyncio
 async def test_clear_keycode_command_layout() -> None:
-    lock, session = _keycode_lock([_result(Commands.KEYCODE_CLEAR.value)])
+    lock, session = _keycode_lock([0])
     await lock.clear_keycode(0x01C8)
     cmd = session.sent[0]
     assert cmd[0x01] == Commands.KEYCODE_CLEAR.value
@@ -1227,7 +1243,7 @@ async def test_clear_keycode_command_layout() -> None:
 
 @pytest.mark.asyncio
 async def test_set_keycode_runs_clear_set_access_commit_in_order() -> None:
-    lock, session = _keycode_lock([_result(op) for op in SET_KEYCODE_STEPS])
+    lock, session = _keycode_lock([0] * len(SET_KEYCODE_STEPS))
     await lock.set_keycode(200, "135790")
     clear, set_, access, commit = session.sent
     assert [c[0x01] for c in session.sent] == list(SET_KEYCODE_STEPS)
@@ -1244,7 +1260,7 @@ async def test_set_keycode_runs_clear_set_access_commit_in_order() -> None:
 
 @pytest.mark.asyncio
 async def test_set_keycode_odd_length_pin_and_high_slot() -> None:
-    lock, session = _keycode_lock([_result(op) for op in SET_KEYCODE_STEPS])
+    lock, session = _keycode_lock([0] * len(SET_KEYCODE_STEPS))
     await lock.set_keycode(0x0102, "12345")
     assert session.sent[1][0x04:0x0B] == bytes.fromhex("12345fffffffff")
     assert (session.sent[3][0x0B], session.sent[3][0x0D]) == (0x02, 0x01)
@@ -1259,8 +1275,8 @@ async def test_set_keycode_stops_at_the_failing_step(
     error: int, failing_step: int
 ) -> None:
     steps = SET_KEYCODE_STEPS
-    responses = [
-        _result(op, error if op == failing_step else 0)
+    responses: list[bytes | int] = [
+        error if op == failing_step else 0
         for op in steps[: steps.index(failing_step) + 1]
     ]
     lock, session = _keycode_lock(responses)
@@ -1269,6 +1285,13 @@ async def test_set_keycode_stops_at_the_failing_step(
     assert exc_info.value.error == error
     assert session.sent[-1][0x01] == failing_step
     assert len(session.sent) == steps.index(failing_step) + 1
+
+
+@pytest.mark.asyncio
+async def test_set_keycode_ignores_byte_15_of_the_set_and_access_replies() -> None:
+    lock, session = _keycode_lock([0, 0x07, 0x07, 0])
+    await lock.set_keycode(200, "135790")
+    assert [c[0x01] for c in session.sent] == list(SET_KEYCODE_STEPS)
 
 
 @pytest.mark.asyncio
@@ -1330,16 +1353,97 @@ def test_encode_decode_keycode_pin() -> None:
             util.decode_keycode_pin(bytes.fromhex(malformed))
 
 
-def test_keycode_matcher_takes_only_the_result_frame() -> None:
-    matches = _keycode_response_matcher(Commands.KEYCODE_CLEAR.value)
-    assert matches(_result(0x28))
+def _keycode_command(opcode: int, key: str = "135790", slot: int = 200) -> bytearray:
+    """A constructed keycode command for one opcode.
+
+    A Get holds the slot at 4 and 5, and an Access holds 0x80 at 12. A Set, Commit
+    or Clear holds the key at 4 to 10 and the slot at 11 and 13.
+    """
+    command = Session.build_command(MagicMock(), opcode)
+    if opcode == Commands.KEYCODE_GET.value:
+        command[0x04:0x06] = slot.to_bytes(2, "little")
+    elif opcode == Commands.KEYCODE_ACCESS.value:
+        command[0x0C] = 0x80
+    else:
+        command[0x04:0x0B] = util.encode_keycode_pin(key)
+        command[0x0B] = slot & 0xFF
+        command[0x0D] = slot >> 8
+    return command
+
+
+def _changed(frame: bytes, offset: int) -> bytes:
+    changed = bytearray(frame)
+    changed[offset] ^= 0x01
+    return bytes(changed)
+
+
+@pytest.mark.parametrize(
+    ("opcode", "differing_offsets", "ignored_offsets"),
+    [
+        pytest.param(
+            Commands.KEYCODE_SET.value,
+            (0x04, 0x06),
+            (0x0A, 0x0B, 0x0C, 0x0D),
+            id="Set-pin",
+        ),
+        pytest.param(
+            Commands.KEYCODE_ACCESS.value,
+            (0x04, 0x0C),
+            (0x0D, 0x0E),
+            id="Access-schedule",
+        ),
+        pytest.param(
+            Commands.KEYCODE_COMMIT.value, (0x0B, 0x0C, 0x0D), (0x04,), id="Commit"
+        ),
+        pytest.param(Commands.KEYCODE_GET.value, (0x04, 0x05), (0x06,), id="Get-slot"),
+        pytest.param(Commands.KEYCODE_CLEAR.value, (), (), id="Clear"),
+    ],
+)
+def test_keycode_reply_matcher_compares_the_command_fields(
+    opcode: int, differing_offsets: tuple[int, ...], ignored_offsets: tuple[int, ...]
+) -> None:
+    command = _keycode_command(opcode)
+    matches = _keycode_reply_matcher(command)
+    reply = _reply(command)
+    assert matches(reply)
+    for offset in differing_offsets:
+        assert not matches(_changed(reply, offset))
+    for offset in ignored_offsets:
+        assert matches(_changed(reply, offset))
+    assert not matches(bytes([0xAA]) + reply[1:])
+    assert not matches(reply[:15])
+    other_opcode = Commands.KEYCODE_SET.value
+    if opcode == other_opcode:
+        other_opcode = Commands.KEYCODE_CLEAR.value
+    assert not matches(bytes([0xBB, other_opcode]) + reply[2:])
+
+
+@pytest.mark.parametrize(
+    ("key", "taken"),
+    [
+        pytest.param("1234f000000000", True, id="same-digits-other-padding"),
+        pytest.param("1234a5ffffffff", True, id="digits-end-at-0xA"),
+        pytest.param("1235ffffffffff", False, id="other-pin"),
+        pytest.param("12345fffffffff", False, id="longer-pin"),
+        pytest.param("123fffffffffff", False, id="shorter-pin"),
+        pytest.param("f1234fffffffff", False, id="no-digits"),
+    ],
+)
+def test_keycode_set_matcher_compares_the_pin_digits(key: str, taken: bool) -> None:
+    command = _keycode_command(Commands.KEYCODE_SET.value, key="1234")
+    reply = bytearray(_reply(command))
+    reply[0x04:0x0B] = bytes.fromhex(key)
+    assert _keycode_reply_matcher(command)(bytes(reply)) is taken
+
+
+def test_keycode_clear_matcher_takes_any_clear_reply() -> None:
+    matches = _keycode_reply_matcher(_keycode_command(Commands.KEYCODE_CLEAR.value))
+    assert matches(_result(Commands.KEYCODE_CLEAR.value, 0x06, 7))
     assert not matches(ACK_CLEAR)
-    assert not matches(_result(0x27))
-    assert not matches(_result(0x28)[:15])
 
 
-def test_keycode_get_matcher_requires_the_echoed_slot() -> None:
-    matches = _keycode_response_matcher(Commands.KEYCODE_GET.value, 200)
+def test_keycode_get_matcher_takes_the_captured_replies_for_its_slot() -> None:
+    matches = _keycode_reply_matcher(_keycode_command(Commands.KEYCODE_GET.value))
     assert matches(GET_200_PIN)
     assert matches(GET_200_EMPTY)
     assert not matches(GET_1_NOSPACE)
