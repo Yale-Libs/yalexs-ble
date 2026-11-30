@@ -10731,8 +10731,79 @@ async def test_every_supported_option_is_accepted_by_configure() -> None:
 async def test_supported_options_names_exactly_the_option_keys() -> None:
     """The names are listed here, so a key added or removed fails this test."""
     assert PushLock.supported_options() == frozenset(
-        {"always_connected", "battery_reporting", "door_sense"}
+        {
+            "always_connected",
+            "battery_reporting",
+            "clock",
+            "door_sense",
+            "parameters",
+            "secure_mode",
+            "status",
+            "unity_parameters",
+            "unlatch",
+        }
     )
+
+
+# The keys whose value the library stores and reads nowhere.
+_STORED_KEYS = (
+    "clock",
+    "parameters",
+    "secure_mode",
+    "status",
+    "unity_parameters",
+    "unlatch",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", _STORED_KEYS)
+async def test_each_stored_key_sets_its_own_field(key: str) -> None:
+    """Each stored key is accepted and sets its own field."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:a2", always_connected=False)
+
+    report = push_lock.configure({key: True})
+
+    assert report.accepted == frozenset({key})
+    assert {name: getattr(push_lock, _OPTIONS[name][0]) for name in _STORED_KEYS} == {
+        name: True if name == key else None for name in _STORED_KEYS
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["status", "clock"])
+@pytest.mark.parametrize("value", [True, False, None])
+async def test_the_status_and_clock_keys_are_accepted_with_each_value(
+    key: str, value: bool | None
+) -> None:
+    """status and clock each take True, False and None."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:a3", always_connected=False)
+
+    report = push_lock.configure({key: value})
+
+    assert report == ConfigureReport(frozenset({key}), frozenset())
+    assert getattr(push_lock, _OPTIONS[key][0]) is value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [True, False])
+async def test_the_stored_keys_change_nothing_an_update_cycle_sends(
+    value: bool,
+) -> None:
+    """An update cycle makes the same calls with the stored keys set as with none."""
+    calls = []
+    for options in ({}, dict.fromkeys(_STORED_KEYS, value)):
+        push_lock = _named_push_lock("aa:bb:cc:dd:ee:a4", always_connected=False)
+        push_lock.configure(options)
+        push_lock._lock_info = TEST_LOCK_INFO
+        mock_lock = _answering_lock(push_lock)
+
+        await _run_one_cycle(push_lock, mock_lock)
+
+        calls.append(mock_lock.mock_calls)
+
+    assert calls[0]
+    assert calls[1] == calls[0]
 
 
 @pytest.mark.asyncio
@@ -10775,6 +10846,16 @@ async def test_configure_with_nothing_to_apply_reports_two_empty_sets() -> None:
             "option 'battery_reporting' must be bool or None, got int",
         ),
         ("door_sense", "yes", "option 'door_sense' must be bool or None, got str"),
+        ("clock", 1, "option 'clock' must be bool or None, got int"),
+        ("parameters", 1, "option 'parameters' must be bool or None, got int"),
+        ("secure_mode", 1, "option 'secure_mode' must be bool or None, got int"),
+        ("status", 1, "option 'status' must be bool or None, got int"),
+        (
+            "unity_parameters",
+            1,
+            "option 'unity_parameters' must be bool or None, got int",
+        ),
+        ("unlatch", 1, "option 'unlatch' must be bool or None, got int"),
     ],
 )
 async def test_configure_rejects_a_wrong_type_naming_the_key(
@@ -11001,6 +11082,11 @@ async def test_configure_report_is_unchanged_by_a_call_that_raises(
             "always_connected=False, battery_reporting=None, door_sense=True; "
             "ignored none",
             id="several-in-name-order",
+        ),
+        pytest.param(
+            {"unlatch": None, "keypad_backlight": True, "status": False, "clock": True},
+            "clock=True, status=False, unlatch=None; ignored keypad_backlight",
+            id="each-value-and-an-ignored-name",
         ),
         pytest.param({}, "none; ignored none", id="empty"),
     ],

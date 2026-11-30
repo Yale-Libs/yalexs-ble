@@ -241,7 +241,13 @@ async def _get_log(lock: Lock) -> bytes:
 _OPTIONS: dict[str, tuple[str, tuple[type, ...]]] = {
     "always_connected": ("_always_connected", (bool,)),
     "battery_reporting": ("_battery_reporting", (bool,)),
+    "clock": ("_clock", (bool,)),
     "door_sense": ("_door_sense_override", (bool,)),
+    "parameters": ("_parameters", (bool,)),
+    "secure_mode": ("_secure_mode", (bool,)),
+    "status": ("_status", (bool,)),
+    "unity_parameters": ("_unity_parameters", (bool,)),
+    "unlatch": ("_unlatch", (bool,)),
 }
 
 
@@ -737,6 +743,15 @@ class PushLock:
         self._always_connected = always_connected
         self._battery_reporting: bool | None = None
         self._door_sense_override: bool | None = None
+        # Read nowhere in the library: an accepted name tells a consumer that
+        # this version has the calls the name stands for, and the value is kept
+        # for a later use.
+        self._clock: bool | None = None
+        self._parameters: bool | None = None
+        self._secure_mode: bool | None = None
+        self._status: bool | None = None
+        self._unity_parameters: bool | None = None
+        self._unlatch: bool | None = None
         # The values configure() restores for an option given as None.
         self._option_defaults: dict[str, bool | None] = {
             field: getattr(self, field) for field, _ in _OPTIONS.values()
