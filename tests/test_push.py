@@ -14,7 +14,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import contextmanager, nullcontext, suppress
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, TypeVar, cast
@@ -67,6 +67,7 @@ from yalexs_ble.lock import RTC_SEND_LEAD, Lock
 from yalexs_ble.push import (
     _AUTH_FAILURE_HISTORY,
     _LOCK_OPERATION,
+    _OPTIONS,
     _PENDING_TEARDOWNS,
     _SECUREMODE_OPERATION,
     _UNLOCK_OPERATION,
@@ -94,6 +95,7 @@ from yalexs_ble.push import (
     SLOW_MIN_INTERVAL,
     SLOW_TIMEOUT,
     UNREAD_COUNT_LIMIT,
+    ConfigureReport,
     LogRecordCallback,
     PushLock,
     operation_lock,
@@ -10702,6 +10704,305 @@ async def test_a_unity_parameter_error_byte_raises_unity_parameter_error(
     assert [(command[0x01], command[0x04]) for command in written] == [
         (opcode.value, parameter)
     ]
+
+
+@pytest.mark.asyncio
+async def test_every_supported_option_is_accepted_by_configure() -> None:
+    """Every name supported_options() returns is accepted and moves its field."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:89", always_connected=False)
+    keys = PushLock.supported_options()
+    assert keys
+
+    for value in (True, False):
+        report = push_lock.configure(dict.fromkeys(keys, value))
+
+        assert report.accepted == keys
+        assert report.ignored == frozenset()
+        for key in report.accepted:
+            assert getattr(push_lock, _OPTIONS[key][0]) is value
+
+
+@pytest.mark.asyncio
+async def test_supported_options_names_exactly_the_option_keys() -> None:
+    """The names are listed here, so a key added or removed fails this test."""
+    assert PushLock.supported_options() == frozenset({"always_connected"})
+
+
+@pytest.mark.asyncio
+async def test_configure_accepts_known_keys_and_reports_unknown_ones() -> None:
+    """A known key sets its field; an unknown one is reported, not refused."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:80", always_connected=False)
+
+    report = push_lock.configure(
+        {"always_connected": True, "keypad_backlight": True, "chime_volume": False}
+    )
+
+    assert report.accepted == frozenset({"always_connected"})
+    assert report.ignored == frozenset({"chime_volume", "keypad_backlight"})
+    assert push_lock._always_connected is True
+
+
+@pytest.mark.asyncio
+async def test_configure_with_nothing_to_apply_reports_two_empty_sets() -> None:
+    """An empty mapping changes no field and returns two empty sets."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:81", always_connected=False)
+
+    report = push_lock.configure({})
+
+    assert report == ConfigureReport(frozenset(), frozenset())
+    assert push_lock._always_connected is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "value", "expected"),
+    [
+        (
+            "always_connected",
+            1,
+            "option 'always_connected' must be bool or None, got int",
+        ),
+    ],
+)
+async def test_configure_rejects_a_wrong_type_naming_the_key(
+    key: str, value: Any, expected: str
+) -> None:
+    """A wrong type raises TypeError naming the key and the types it takes."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:82", always_connected=False)
+
+    with pytest.raises(TypeError, match=expected):
+        push_lock.configure({key: value})
+
+
+@pytest.mark.asyncio
+async def test_configure_refuses_a_name_that_is_not_a_string() -> None:
+    """A name that is not a str raises TypeError naming the type it has."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:65", always_connected=False)
+    options: dict[Any, Any] = {1: True}
+
+    with pytest.raises(TypeError, match="option name must be str, got int"):
+        push_lock.configure(options)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({"always_connected": True, 1: True}, id="a-name-after-a-value"),
+    ],
+)
+async def test_configure_applies_nothing_when_a_call_raises(
+    options: dict[Any, Any],
+) -> None:
+    """A call that raises TypeError leaves every field as it was."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:83", always_connected=False)
+
+    with pytest.raises(TypeError):
+        push_lock.configure(options)
+
+    assert push_lock._always_connected is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("always_connected", "first", "second", "field", "expected"),
+    [
+        pytest.param(
+            False,
+            {"always_connected": True},
+            {"always_connected": None},
+            "_always_connected",
+            False,
+            id="none-after-true",
+        ),
+        pytest.param(
+            True,
+            {"always_connected": False},
+            {"always_connected": None},
+            "_always_connected",
+            True,
+            id="none-after-false",
+        ),
+        pytest.param(
+            False,
+            {"always_connected": True},
+            {},
+            "_always_connected",
+            True,
+            id="key-left-out",
+        ),
+    ],
+)
+async def test_configure_restores_the_default_for_none(
+    always_connected: bool,
+    first: dict[str, bool],
+    second: dict[str, bool | None],
+    field: str,
+    expected: bool | None,
+) -> None:
+    """None restores the value before the first call; a key left out keeps its value."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:88", always_connected=always_connected)
+    push_lock.configure(first)
+
+    report = push_lock.configure(second)
+
+    assert report.accepted == frozenset(second)
+    assert report.ignored == frozenset()
+    assert getattr(push_lock, field) is expected
+
+
+@pytest.mark.asyncio
+async def test_configure_merges_with_an_earlier_call() -> None:
+    """A second call applies its own keys and leaves the rest standing."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:84", always_connected=False)
+
+    push_lock.configure({"always_connected": True})
+    report = push_lock.configure({"keypad_backlight": True})
+
+    assert report.accepted == frozenset()
+    assert report.ignored == frozenset({"keypad_backlight"})
+    assert push_lock._always_connected is True
+
+
+@pytest.mark.asyncio
+async def test_configure_refuses_while_running() -> None:
+    """configure() on a running PushLock raises RuntimeError and changes nothing."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:85", always_connected=False)
+    push_lock._running = True
+
+    with pytest.raises(
+        RuntimeError, match="configure\\(\\) must run before start\\(\\)"
+    ):
+        push_lock.configure({"always_connected": True})
+
+    push_lock._running = False
+    assert push_lock._always_connected is False
+
+
+@pytest.mark.asyncio
+async def test_configure_and_the_constructor_set_the_same_always_connected_field() -> (
+    None
+):
+    """The always_connected keyword and key set the same field."""
+    from_keyword = _named_push_lock("aa:bb:cc:dd:ee:86", always_connected=True)
+
+    from_configure = _named_push_lock("aa:bb:cc:dd:ee:87", always_connected=False)
+    from_configure.configure({"always_connected": True})
+
+    assert from_keyword._always_connected == from_configure._always_connected is True
+
+
+@pytest.mark.asyncio
+async def test_configure_report_is_reachable_from_the_package_root() -> None:
+    """ConfigureReport is exported from the package root."""
+    assert yalexs_ble.ConfigureReport is ConfigureReport
+    assert "ConfigureReport" in yalexs_ble.__all__
+
+
+@pytest.mark.asyncio
+async def test_configure_report_is_none_before_any_call() -> None:
+    """A new PushLock has no configure report."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:e0", always_connected=False)
+
+    assert push_lock.configure_report is None
+
+
+@pytest.mark.asyncio
+async def test_configure_report_is_the_report_of_the_last_call() -> None:
+    """The property returns the report the last configure() call returned."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:e1", always_connected=False)
+
+    first = push_lock.configure({"always_connected": True})
+    assert push_lock.configure_report is first
+
+    second = push_lock.configure({"keypad_backlight": True})
+    assert push_lock.configure_report is second
+
+
+@pytest.mark.asyncio
+async def test_configure_report_cannot_be_changed() -> None:
+    """Assigning to a field of a ConfigureReport raises FrozenInstanceError."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:e5", always_connected=False)
+    report = push_lock.configure({"always_connected": True})
+
+    with pytest.raises(FrozenInstanceError):
+        report.accepted = frozenset()  # type: ignore[misc]
+
+
+# A configure() call that raises: its options, its exception, and whether the
+# PushLock is started before it.
+_RAISING_CONFIGURE_CALLS = [
+    pytest.param({"always_connected": 1}, TypeError, False, id="wrong-type"),
+    pytest.param({1: True}, TypeError, False, id="name-not-a-string"),
+    pytest.param({"always_connected": True}, RuntimeError, True, id="after-start"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("options", "error", "started"), _RAISING_CONFIGURE_CALLS)
+async def test_configure_report_is_unchanged_by_a_call_that_raises(
+    options: dict[Any, Any], error: type[Exception], started: bool
+) -> None:
+    """A call that raises leaves the report of the call before it."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:e2", always_connected=False)
+    report = push_lock.configure({"always_connected": True})
+    if started:
+        await _start(push_lock)
+
+    with pytest.raises(error):
+        push_lock.configure(options)
+
+    assert push_lock.configure_report is report
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("options", "line"),
+    [
+        pytest.param(
+            {"always_connected": True, "keypad_backlight": True, "chime_volume": False},
+            "always_connected=True; ignored chime_volume, keypad_backlight",
+            id="accepted-and-ignored",
+        ),
+        pytest.param(
+            {"always_connected": None},
+            "always_connected=None; ignored none",
+            id="none",
+        ),
+        pytest.param({}, "none; ignored none", id="empty"),
+    ],
+)
+async def test_configure_logs_each_accepted_value_and_the_ignored_names(
+    caplog: pytest.LogCaptureFixture, options: dict[str, bool | None], line: str
+) -> None:
+    """One INFO line gives each accepted key with its value, then the ignored names."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:e3", always_connected=False)
+
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"):
+        push_lock.configure(options)
+
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (logging.INFO, f"Test Lock: Configured options: {line}")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("options", "error", "started"), _RAISING_CONFIGURE_CALLS)
+async def test_configure_logs_no_configuration_line_when_it_raises(
+    caplog: pytest.LogCaptureFixture,
+    options: dict[Any, Any],
+    error: type[Exception],
+    started: bool,
+) -> None:
+    """A call that raises logs no configuration line."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:e4", always_connected=False)
+    if started:
+        await _start(push_lock)
+
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"), suppress(error):
+        push_lock.configure(options)
+
+    assert "Configured options" not in caplog.text
 
 
 async def _started_on_a_real_lock(

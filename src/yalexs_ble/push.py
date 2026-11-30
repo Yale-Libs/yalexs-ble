@@ -236,6 +236,25 @@ async def _get_log(lock: Lock) -> bytes:
     return await lock.get_log()
 
 
+# Option name to the attribute configure() sets and the types its value may
+# have besides None, which restores the attribute's default.
+_OPTIONS: dict[str, tuple[str, tuple[type, ...]]] = {
+    "always_connected": ("_always_connected", (bool,)),
+}
+
+
+@dataclass(frozen=True)
+class ConfigureReport:
+    """The result of configure().
+
+    accepted holds the names passed that this version knows, ignored the names
+    passed that it does not.
+    """
+
+    accepted: frozenset[str]
+    ignored: frozenset[str]
+
+
 def operation_lock(func: WrapFuncType) -> WrapFuncType:
     """Define a wrapper to only allow a single operation at a time."""
 
@@ -551,7 +570,8 @@ class PushLock:
         self._earliest_update_time = NEVER_TIME
         self._last_operation_complete_time = NEVER_TIME
         self._reconnect_backoff = 0.0
-        self._always_connected = always_connected
+        self._init_options(always_connected)
+        self._configure_report: ConfigureReport | None = None
         self._slow_params_set = False
         # Earliest next battery poll attempt (cooldown)
         self._earliest_battery_attempt_time = NEVER_TIME
@@ -623,6 +643,11 @@ class PushLock:
         return self._brand or Brand.AUGUST
 
     @property
+    def configure_report(self) -> ConfigureReport | None:
+        """Return the report of the last configure() call that returned, or None."""
+        return self._configure_report
+
+    @property
     def connection_info(self) -> ConnectionInfo | None:
         """Return the current connection info."""
         if self._advertisement_data:
@@ -681,6 +706,71 @@ class PushLock:
         """Set the lock key."""
         self._lock_key = key
         self._lock_key_index = slot
+
+    def _init_options(self, always_connected: bool) -> None:
+        """Set each option's field to its default and record the defaults."""
+        self._always_connected = always_connected
+        # The values configure() restores for an option given as None.
+        self._option_defaults: dict[str, bool] = {
+            field: getattr(self, field) for field, _ in _OPTIONS.values()
+        }
+
+    @classmethod
+    def supported_options(cls) -> frozenset[str]:
+        """Return the option names this version of configure() accepts."""
+        return frozenset(_OPTIONS)
+
+    def configure(self, options: Mapping[str, Any]) -> ConfigureReport:
+        """Set per-lock options before start() and return a ConfigureReport.
+
+        None restores an option's value from before the first call. Raises
+        RuntimeError while the PushLock is running; validate() runs its cycle
+        without starting the PushLock. An accepted name is one this version
+        knows, not one whose value took effect.
+        """
+        if self._running:
+            raise RuntimeError(f"{self.name}: configure() must run before start()")
+        accepted: dict[str, Any] = {}
+        ignored: set[str] = set()
+        to_apply: list[tuple[str, Any]] = []
+        for key, value in options.items():
+            if not isinstance(key, str):
+                # Checked before any write: the log line's join would raise
+                # later, after the writes, with a message that names no option.
+                raise TypeError(
+                    f"{self.name}: option name must be str, got {type(key).__name__}"
+                )
+            if (option := _OPTIONS.get(key)) is None:
+                # Unknown names are reported rather than refused, so a consumer
+                # written for another version of the library still runs.
+                ignored.add(key)
+                continue
+            field, allowed = option
+            accepted[key] = value
+            if value is None:
+                to_apply.append((field, self._option_defaults[field]))
+                continue
+            if not isinstance(value, allowed):
+                raise TypeError(
+                    f"{self.name}: option {key!r} must be "
+                    f"{' or '.join(t.__name__ for t in allowed)} or None, "
+                    f"got {type(value).__name__}"
+                )
+            to_apply.append((field, value))
+        # Applied only after every value has passed, so a TypeError changes nothing.
+        for field, value in to_apply:
+            setattr(self, field, value)
+        _LOGGER.info(
+            "%s: Configured options: %s; ignored %s",
+            self.name,
+            ", ".join(f"{name}={value}" for name, value in sorted(accepted.items()))
+            or "none",
+            ", ".join(sorted(ignored)) or "none",
+        )
+        self._configure_report = ConfigureReport(
+            frozenset(accepted), frozenset(ignored)
+        )
+        return self._configure_report
 
     def set_ble_device(self, ble_device: BLEDevice) -> None:
         """Set the ble device."""
