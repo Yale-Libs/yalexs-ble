@@ -469,10 +469,15 @@ class Session:
         except Exception:
             _LOGGER.info("%s: %s", self.name, what, exc_info=True)
 
+    @property
+    def write_failed(self) -> bool:
+        """Return True once a write on this session has raised while the link was up."""
+        return self._disconnect_task is not None
+
     def _check_link_for_write(self) -> None:
         if not self.client.is_connected:
             raise DisconnectedError(f"{self.name}: disconnected")
-        if self._disconnect_task is not None:
+        if self.write_failed:
             raise DisconnectedError(f"{self.name}: a write on this session failed")
 
     async def _locked_write(
