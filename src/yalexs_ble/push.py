@@ -1418,8 +1418,9 @@ class PushLock:
             with self._call_scope(name):
                 outcome = await self._attempt_on_lock(name, operation)
             if isinstance(outcome, TimeoutError):
+                detail = f": {outcome}" if str(outcome) else ""
                 raise TimeoutError(  # noqa: TRY301
-                    f"{self.name}: lock did not answer {name}"
+                    f"{self.name}: lock did not answer {name}{detail}"
                 ) from outcome
         except Exception as err:
             detail = f": {err}" if str(err) else ""
