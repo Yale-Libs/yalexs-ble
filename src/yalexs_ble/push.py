@@ -236,18 +236,18 @@ async def _get_log(lock: Lock) -> bytes:
     return await lock.get_log()
 
 
-# Option name to the attribute configure() sets and the types its value may
-# have besides None, which restores the attribute's default.
-_OPTIONS: dict[str, tuple[str, tuple[type, ...]]] = {
-    "always_connected": ("_always_connected", (bool,)),
-    "battery_reporting": ("_battery_reporting", (bool,)),
-    "clock": ("_clock", (bool,)),
-    "door_sense": ("_door_sense_override", (bool,)),
-    "parameters": ("_parameters", (bool,)),
-    "secure_mode": ("_secure_mode", (bool,)),
-    "status": ("_status", (bool,)),
-    "unity_parameters": ("_unity_parameters", (bool,)),
-    "unlatch": ("_unlatch", (bool,)),
+# Option name to the attribute configure() sets and the type its value has
+# besides None, which restores the attribute's default.
+_OPTIONS: dict[str, tuple[str, type]] = {
+    "always_connected": ("_always_connected", bool),
+    "battery_reporting": ("_battery_reporting", bool),
+    "clock": ("_clock", bool),
+    "door_sense": ("_door_sense_override", bool),
+    "parameters": ("_parameters", bool),
+    "secure_mode": ("_secure_mode", bool),
+    "status": ("_status", bool),
+    "unity_parameters": ("_unity_parameters", bool),
+    "unlatch": ("_unlatch", bool),
 }
 
 
@@ -775,7 +775,6 @@ class PushLock:
             raise RuntimeError(f"{self.name}: configure() must run before start()")
         accepted: dict[str, Any] = {}
         ignored: set[str] = set()
-        to_apply: list[tuple[str, Any]] = []
         for key, value in options.items():
             if not isinstance(key, str):
                 # Checked before any write: the log line's join would raise
@@ -788,21 +787,18 @@ class PushLock:
                 # written for another version of the library still runs.
                 ignored.add(key)
                 continue
-            field, allowed = option
-            accepted[key] = value
-            if value is None:
-                to_apply.append((field, self._option_defaults[field]))
-                continue
-            if not isinstance(value, allowed):
+            if value is not None and not isinstance(value, option[1]):
                 raise TypeError(
                     f"{self.name}: option {key!r} must be "
-                    f"{' or '.join(t.__name__ for t in allowed)} or None, "
-                    f"got {type(value).__name__}"
+                    f"{option[1].__name__} or None, got {type(value).__name__}"
                 )
-            to_apply.append((field, value))
+            accepted[key] = value
         # Applied only after every value has passed, so a TypeError changes nothing.
-        for field, value in to_apply:
-            setattr(self, field, value)
+        for key, value in accepted.items():
+            field = _OPTIONS[key][0]
+            setattr(
+                self, field, self._option_defaults[field] if value is None else value
+            )
         _LOGGER.info(
             "%s: Configured options: %s; ignored %s",
             self.name,
@@ -887,8 +883,7 @@ class PushLock:
                 return
             # Connected, so this hands back the link without a connect.
             lock = await self._ensure_connected()
-            info = self._lock_info
-            if info is None:
+            if self._lock_info is None:
                 return
             try:
                 asked = await self._poll_battery(lock, force=True)
