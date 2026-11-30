@@ -1327,10 +1327,14 @@ class PushLock:
         encode_keycode_pin(pin)
         await self._run_on_lock("set_keycode", lambda lock: lock.set_keycode(slot, pin))
 
-    async def clear_keycode(self, slot: int) -> None:
-        """Clear a keypad slot."""
+    async def clear_keycode(self, slot: int, pin: str | None = None) -> None:
+        """Clear a keypad slot; the key is pin, or seven 0xFF when pin is None."""
         validate_keycode_slot(slot)
-        await self._run_on_lock("clear_keycode", lambda lock: lock.clear_keycode(slot))
+        if pin is not None:
+            encode_keycode_pin(pin)
+        await self._run_on_lock(
+            "clear_keycode", lambda lock: lock.clear_keycode(slot, pin)
+        )
 
     async def get_status(self, status_type: int) -> StatusReply:
         """Send a status poll for one status type and return its value and times."""

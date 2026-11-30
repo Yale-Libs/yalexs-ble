@@ -827,11 +827,14 @@ class Lock:
         return util.decode_keycode_pin(response[0x06:0x0D])
 
     @raise_if_not_connected
-    async def clear_keycode(self, slot: int) -> None:
-        """Clear a keypad slot without needing to know its PIN."""
+    async def clear_keycode(self, slot: int, pin: str | None = None) -> None:
+        """Clear a keypad slot; the key is pin, or seven 0xFF when pin is None."""
         validate_keycode_slot(slot)
-        blank = b"\xff" * util.KEYCODE_PIN_BYTES
-        cmd = self._keycode_slot_command(Commands.KEYCODE_CLEAR, blank, slot)
+        if pin is None:
+            key = b"\xff" * util.KEYCODE_PIN_BYTES
+        else:
+            key = util.encode_keycode_pin(pin)
+        cmd = self._keycode_slot_command(Commands.KEYCODE_CLEAR, key, slot)
         self._keycode_result("clear_keycode", await self._send_keycode(cmd))
 
     @raise_if_not_connected

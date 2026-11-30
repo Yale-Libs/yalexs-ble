@@ -1231,12 +1231,19 @@ async def test_unknown_error_code_is_carried_as_an_int() -> None:
 
 
 @pytest.mark.asyncio
-async def test_clear_keycode_command_layout() -> None:
+@pytest.mark.parametrize(
+    ("pin", "key"),
+    [
+        pytest.param(None, b"\xff" * 7, id="no-pin"),
+        pytest.param("135790", bytes.fromhex("135790ffffffff"), id="pin"),
+    ],
+)
+async def test_clear_keycode_command_layout(pin: str | None, key: bytes) -> None:
     lock, session = _keycode_lock([0])
-    await lock.clear_keycode(0x01C8)
+    await lock.clear_keycode(0x01C8, pin)
     cmd = session.sent[0]
     assert cmd[0x01] == Commands.KEYCODE_CLEAR.value
-    assert cmd[0x04:0x0B] == b"\xff" * 7
+    assert cmd[0x04:0x0B] == key
     assert (cmd[0x0B], cmd[0x0C], cmd[0x0D]) == (0xC8, 0x00, 0x01)
     assert cmd[0x10] == 0x02
 
@@ -1309,10 +1316,11 @@ async def test_keycode_slot_validation(slot: int) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pin", ["", "12a4", "123456789012345", "12 4", "١٢٣٤"])
-async def test_set_keycode_pin_validation(pin: str) -> None:
+async def test_keycode_pin_validation(pin: str) -> None:
     lock, session = _keycode_lock([])
-    with pytest.raises(ValueError, match="PIN must be"):
-        await lock.set_keycode(1, pin)
+    for call in (lock.set_keycode(1, pin), lock.clear_keycode(1, pin)):
+        with pytest.raises(ValueError, match="PIN must be"):
+            await call
     assert session.sent == []
 
 

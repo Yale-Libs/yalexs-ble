@@ -2977,10 +2977,10 @@ async def test_push_lock_keycode_round_trip() -> None:
     with patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)):
         assert await push_lock.get_keycode(200) == "135790"
         await push_lock.set_keycode(200, "135790")
-        await push_lock.clear_keycode(200)
+        await push_lock.clear_keycode(200, "135790")
     lock.get_keycode.assert_awaited_once_with(200)
     lock.set_keycode.assert_awaited_once_with(200, "135790")
-    lock.clear_keycode.assert_awaited_once_with(200)
+    lock.clear_keycode.assert_awaited_once_with(200, "135790")
     assert push_lock._last_operation_complete_time != NEVER_TIME
     assert push_lock._disconnect_timer is not None
 
@@ -3047,7 +3047,7 @@ async def test_push_lock_keycode_stopped_in_flight_is_not_sent_again(
 ) -> None:
     push_lock, lock = _keycode_push_lock()
 
-    async def _stopped_in_flight(_slot: int) -> None:
+    async def _stopped_in_flight(_slot: int, _pin: str | None) -> None:
         push_lock._running = False
         raise DisconnectedError("stopping")
 
@@ -3065,7 +3065,7 @@ async def test_push_lock_keycode_stopped_in_flight_is_not_sent_again(
 
     assert isinstance(raised.value, YaleXSBLEError)
     ensure_connected.assert_awaited_once()
-    lock.clear_keycode.assert_awaited_once_with(1)
+    lock.clear_keycode.assert_awaited_once_with(1, None)
     assert _failure_lines(caplog) == [
         (
             logging.DEBUG,
@@ -3378,7 +3378,9 @@ async def test_push_lock_keycode_stopped_after_the_last_write_is_unknown(
     push_lock, lock = _keycode_push_lock()
     writes = 0
 
-    async def _stopped_in_flight_on_the_last_attempt(_slot: int) -> None:
+    async def _stopped_in_flight_on_the_last_attempt(
+        _slot: int, _pin: str | None
+    ) -> None:
         nonlocal writes
         writes += 1
         if writes < DEFAULT_ATTEMPTS:
@@ -3735,8 +3737,9 @@ async def test_push_lock_keycode_refuses_a_bad_slot_without_connecting(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pin", ["", "12a4", "1" * 15])
+@pytest.mark.parametrize("name", ["set_keycode", "clear_keycode"])
 async def test_push_lock_keycode_refuses_a_bad_pin_without_connecting(
-    pin: str, caplog: pytest.LogCaptureFixture
+    name: str, pin: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     push_lock, lock = _keycode_push_lock()
 
@@ -3747,10 +3750,10 @@ async def test_push_lock_keycode_refuses_a_bad_pin_without_connecting(
         ) as ensure_connected,
         pytest.raises(ValueError, match="PIN must be"),
     ):
-        await push_lock.set_keycode(1, pin)
+        await getattr(push_lock, name)(1, pin)
 
     ensure_connected.assert_not_awaited()
-    lock.set_keycode.assert_not_awaited()
+    getattr(lock, name).assert_not_awaited()
     assert not caplog.records
 
 
