@@ -1318,9 +1318,10 @@ class PushLock:
         )
 
     async def set_keycode(self, slot: int, pin: str) -> None:
-        """Program a PIN into a keypad slot.
+        """Program a PIN into a keypad slot with an always-valid schedule.
 
-        The slot is cleared first, so any failure after the Clear can leave it empty.
+        Sends KeyCode_Set, KeyCode_Access, and KeyCode_Commit; the slot is not
+        cleared first, and clear_keycode does that for a caller that wants it.
         """
         validate_keycode_slot(slot)
         encode_keycode_pin(pin)

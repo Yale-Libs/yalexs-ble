@@ -1194,7 +1194,7 @@ def _keycode_lock(responses: list[bytes | int]) -> tuple[Lock, _KeycodeSession]:
     return lock, session
 
 
-SET_KEYCODE_STEPS = (0x28, 0x27, 0x2B, 0x2C)
+SET_KEYCODE_STEPS = (0x27, 0x2B, 0x2C)
 
 
 @pytest.mark.asyncio
@@ -1242,18 +1242,17 @@ async def test_clear_keycode_command_layout() -> None:
 
 
 @pytest.mark.asyncio
-async def test_set_keycode_runs_clear_set_access_commit_in_order() -> None:
+async def test_set_keycode_runs_set_access_commit_in_order() -> None:
     lock, session = _keycode_lock([0] * len(SET_KEYCODE_STEPS))
     await lock.set_keycode(200, "135790")
-    clear, set_, access, commit = session.sent
+    set_, access, commit = session.sent
     assert [c[0x01] for c in session.sent] == list(SET_KEYCODE_STEPS)
-    assert clear[0x04:0x0B] == b"\xff" * 7
-    assert clear[0x0B] == 200
     assert set_[0x04:0x0B] == bytes.fromhex("135790ffffffff")
     assert set_[0x0C] == 0x00
     assert access[0x04:0x0C] == bytes(8)
     assert access[0x0C] == 0x80
     assert access[0x0D] == 0x00
+    assert access[0x0E:0x10] == bytes(2)
     assert commit[0x04:0x0B] == bytes.fromhex("135790ffffffff")
     assert (commit[0x0B], commit[0x0C], commit[0x0D]) == (200, 0x00, 0x00)
 
@@ -1262,14 +1261,14 @@ async def test_set_keycode_runs_clear_set_access_commit_in_order() -> None:
 async def test_set_keycode_odd_length_pin_and_high_slot() -> None:
     lock, session = _keycode_lock([0] * len(SET_KEYCODE_STEPS))
     await lock.set_keycode(0x0102, "12345")
-    assert session.sent[1][0x04:0x0B] == bytes.fromhex("12345fffffffff")
-    assert (session.sent[3][0x0B], session.sent[3][0x0D]) == (0x02, 0x01)
+    assert session.sent[0][0x04:0x0B] == bytes.fromhex("12345fffffffff")
+    assert (session.sent[2][0x0B], session.sent[2][0x0D]) == (0x02, 0x01)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("error", "failing_step"),
-    [(0x06, 0x2C), (0x39, 0x2C), (0x07, 0x28)],
+    [(0x06, 0x2C), (0x39, 0x2C)],
 )
 async def test_set_keycode_stops_at_the_failing_step(
     error: int, failing_step: int
@@ -1289,7 +1288,7 @@ async def test_set_keycode_stops_at_the_failing_step(
 
 @pytest.mark.asyncio
 async def test_set_keycode_ignores_byte_15_of_the_set_and_access_replies() -> None:
-    lock, session = _keycode_lock([0, 0x07, 0x07, 0])
+    lock, session = _keycode_lock([0x07, 0x07, 0])
     await lock.set_keycode(200, "135790")
     assert [c[0x01] for c in session.sent] == list(SET_KEYCODE_STEPS)
 

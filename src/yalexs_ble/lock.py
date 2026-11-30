@@ -838,13 +838,12 @@ class Lock:
     async def set_keycode(self, slot: int, pin: str) -> None:
         """Program a PIN into a keypad slot with an always-valid schedule.
 
-        The slot is cleared first, so a KeycodeError from a later step
-        leaves the slot empty; the error names the step that failed.
+        Sends KeyCode_Set, KeyCode_Access, and KeyCode_Commit; the slot is not
+        cleared first.
         """
         validate_keycode_slot(slot)
         encoded = util.encode_keycode_pin(pin)
         assert self.session is not None  # nosec
-        await self.clear_keycode(slot)
 
         cmd = self.session.build_command(Commands.KEYCODE_SET)
         util._copy(cmd, encoded, destLocation=0x04)

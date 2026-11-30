@@ -3487,7 +3487,7 @@ def _latch_reauth(address: str) -> None:
             "set_keycode",
             (1, "135790"),
             "set_keycode",
-            ": no KEYCODE_CLEAR reply",
+            ": no KEYCODE_SET reply",
         ),
         ("get_unity_parameter", (0x01,), "get_unity_parameter 0x01", ""),
         ("set_unity_parameter", (0x0D, 0xFF), "set_unity_parameter 0x0D", ""),
