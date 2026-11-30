@@ -13576,52 +13576,43 @@ def test_a_four_argument_lock_state_has_no_unread_event_count() -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_unread_event_count_property_returns_the_published_count() -> None:
-    """The property is None on a new lock and returns a count once published."""
-    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:9c")
-    assert push_lock.unread_event_count is None
-
-    push_lock._publish_unread_event_count(242)
-
-    assert push_lock.unread_event_count == 242
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("before", "count"), [(None, 0), (242, 243)])
-async def test_a_changed_unread_count_is_published(
-    before: int | None, count: int
+@pytest.mark.parametrize(
+    ("before", "count", "published"),
+    [
+        pytest.param(None, 0, [0], id="first"),
+        pytest.param(242, 243, [243], id="changed"),
+        pytest.param(242, 242, [], id="unchanged"),
+    ],
+)
+async def test_only_a_changed_unread_count_is_published(
+    before: int | None, count: int, published: list[int]
 ) -> None:
-    """A count that differs from the published one reaches the callback."""
-    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:9d")
+    """Only a count that differs from the published one reaches the callback."""
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:9d")
     if before is not None:
         push_lock._publish_unread_event_count(before)
-    published: list[LockState] = []
-    push_lock.register_callback(lambda state, info, conn: published.append(state))
+    assert push_lock.unread_event_count == before
+    counts: list[int | None] = []
+    push_lock.register_callback(
+        lambda state, info, conn: counts.append(state.unread_event_count)
+    )
 
     push_lock._publish_unread_event_count(count)
 
-    assert [state.unread_event_count for state in published] == [count]
-
-
-@pytest.mark.asyncio
-async def test_an_unchanged_unread_count_publishes_nothing() -> None:
-    """The count is a level, so the same count again is not a change."""
-    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:9e")
-    push_lock._publish_unread_event_count(242)
-    published: list[LockState] = []
-    push_lock.register_callback(lambda state, info, conn: published.append(state))
-
-    push_lock._publish_unread_event_count(242)
-
-    assert published == []
+    assert counts == published
+    assert push_lock.unread_event_count == count
 
 
 def _count_poll_push_lock(
-    address: str, *, always_connected: bool = False, first_cycle_complete: bool = True
+    address: str,
+    *,
+    always_connected: bool = False,
+    first_cycle_complete: bool = True,
+    activity_count: bool | None = True,
 ) -> PushLock:
-    """A running PushLock with activity_count True, by default past its first cycle."""
+    """A running PushLock with activity_count set, by default past its first cycle."""
     push_lock = _named_push_lock(address, always_connected=always_connected)
-    push_lock.configure({"activity_count": True})
+    push_lock.configure({"activity_count": activity_count})
     push_lock._lock_info = TEST_LOCK_INFO
     push_lock._running = True
     push_lock._advertisement_data = _advertisement({})
@@ -13645,10 +13636,8 @@ def _count_poll_lock(push_lock: PushLock, *answers: Any) -> MagicMock:
 
 def _nothing_else_due(push_lock: PushLock) -> None:
     """Mark lock, door and battery as current, so a cycle sends none of their polls."""
-    push_lock._update_any_state(
-        [LockStatus.LOCKED, DoorStatus.CLOSED, BatteryState(4.0, 90)]
-    )
-    push_lock._next_battery_refresh_time = time.monotonic() + BATTERY_REFRESH_INTERVAL
+    push_lock._update_any_state([LockStatus.LOCKED, DoorStatus.CLOSED])
+    _battery_current(push_lock)
 
 
 def _count_poll_lines(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
@@ -13693,11 +13682,9 @@ async def test_the_count_poll_sends_nothing_unless_activity_count_is_true(
     option: bool | None,
 ) -> None:
     """With activity_count False or None, no cycle sends an unread count request."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:b1", always_connected=False)
-    push_lock.configure({"activity_count": option})
-    push_lock._lock_info = TEST_LOCK_INFO
-    push_lock._running = True
-    push_lock._advertisement_data = _advertisement({})
+    push_lock = _count_poll_push_lock(
+        "aa:bb:cc:dd:ee:b1", activity_count=option, first_cycle_complete=False
+    )
     mock_lock = _count_poll_lock(push_lock)
 
     # The second cycle follows a completed running cycle, so it is one that may poll.
@@ -14030,17 +14017,6 @@ async def test_a_raised_count_poll_failure_ends_the_link_and_is_not_asked_again(
     assert events == ["callback", "count request", "disconnect", "callback"]
     assert _count_poll_lines(caplog, logging.DEBUG) == [line]
     assert push_lock.unread_event_count is None
-
-
-@pytest.mark.asyncio
-async def test_a_rejected_reply_frame_records_no_auth_success() -> None:
-    """A frame the session rejected is no evidence that the key works."""
-    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:bd")
-    mock_lock = _count_poll_lock(push_lock, ResponseError("bad frame"))
-
-    with pytest.raises(ResponseError, match="bad frame"):
-        await push_lock._poll_activity_log_depth(mock_lock)
-
     assert push_lock.auth is None
 
 
@@ -14280,9 +14256,8 @@ async def test_a_cycle_that_does_not_poll_the_count_stamps_as_before(case: str) 
         "aa:bb:cc:dd:ee:c7",
         always_connected=True,
         first_cycle_complete=case != "first-running-cycle",
+        activity_count=None if case == "option-off" else True,
     )
-    if case == "option-off":
-        push_lock._activity_count = None
     if case == "inside-the-interval":
         push_lock._next_activity_log_poll_time = (
             time.monotonic() + ACTIVITY_LOG_POLL_INTERVAL
