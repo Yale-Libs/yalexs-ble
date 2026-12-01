@@ -178,13 +178,14 @@ def response_matcher(
             f"Least frame length out of range ({least} to {RESPONSE_FRAME_LEN}): "
             f"{min_length}"
         )
+    field = None if value is None else value.to_bytes(length, "little")
 
     def matches(data: bytes) -> bool:
         return (
             len(data) >= min_length
             and data[0x00] in magics
             and data[0x01] == opcode
-            and (offset is None or util._bytes_to_int(data[offset:end]) == value)
+            and (field is None or data[offset:end] == field)
         )
 
     return matches

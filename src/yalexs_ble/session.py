@@ -253,7 +253,7 @@ class Session:
                 f"in frame {response.hex()}"
             )
 
-        if response[0x00] != Magic.RESPONSE and response[0x00] != Magic.ACKNOWLEDGE:
+        if response[0x00] not in (Magic.RESPONSE, Magic.ACKNOWLEDGE):
             raise ResponseError(f"Incorrect flag in response: {response[0x00]}")
 
     async def _write(

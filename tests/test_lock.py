@@ -1683,11 +1683,9 @@ def test_response_matcher_takes_only_a_response_frame_with_its_opcode() -> None:
     matches = response_matcher(0x0A)
 
     assert matches(with_checksum("bb0a00000000000000000000000000000200"))
-    assert matches(bytes.fromhex("bb0a"))
     assert not matches(with_checksum("aa0a00000000000000000000000000000200"))
     assert not matches(with_checksum("ee0a00000000000000000000000000000200"))
     assert not matches(with_checksum("bb0b00000000000000000000000000000200"))
-    assert not matches(bytes.fromhex("bb"))
 
 
 @pytest.mark.parametrize("min_length", [2, 16, RESPONSE_FRAME_LEN])

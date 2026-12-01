@@ -1,6 +1,8 @@
-"""Frames and helpers shared by the lock and push tests."""
+"""Frames and helpers shared by the lock, push and session tests."""
 
+import asyncio
 import math
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -28,6 +30,15 @@ def with_checksum(hex_str: str) -> bytes:
     return bytes(frame)
 
 
+async def spin_until(predicate: Callable[[], object]) -> None:
+    """Yield to the event loop until predicate() holds, a thousand times at most."""
+    for _ in range(1000):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("the condition was never reached")
+
+
 def call_method(
     target: object, method: str, args: tuple[Any, ...] | dict[str, Any]
 ) -> Any:
@@ -37,6 +48,8 @@ def call_method(
     return getattr(target, method)(*args)
 
 
+# The Nop as the session builds it, before encryption.
+NOP_FRAME = bytes.fromhex("ee2200ee0000000000000000000000000200")
 # A SetRTC acknowledgment captured on 2026-11-04 from a Yale lock.
 CLOCK_WRITE_ACK = bytes.fromhex("aa1000c7b376ea6a00000000000000000200")
 # The time CLOCK_WRITE_ACK answers.

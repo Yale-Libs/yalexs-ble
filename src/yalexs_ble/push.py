@@ -984,18 +984,16 @@ class PushLock:
         if (leased := self._active_lease()) is not None:
             self._schedule_next_keep_alive(self._keep_lease_alive(leased))
             return
-        if not self._always_connected:
-            self._schedule_next_keep_alive(KEEP_ALIVE_TIME)
-            return
-        _LOGGER.debug("%s: Executing keep alive", self.name)
-        if not self._update_in_flight():
-            if self.is_connected and self._floor_outlasts_the_link():
-                # A read that returns no position keeps the link up when the
-                # floor's end would come after the lock's idle cutoff.
-                self.background_task(self._keep_link_alive())
-            # Debounced so a backoff longer than KEEP_ALIVE_TIME is not pushed
-            # out on every tick; a running update re-arms on its own exit.
-            self._schedule_future_update_with_debounce(self._reconnect_backoff)
+        if self._always_connected:
+            _LOGGER.debug("%s: Executing keep alive", self.name)
+            if not self._update_in_flight():
+                if self.is_connected and self._floor_outlasts_the_link():
+                    # A read that returns no position keeps the link up when the
+                    # floor's end would come after the lock's idle cutoff.
+                    self.background_task(self._keep_link_alive())
+                # Debounced so a backoff longer than KEEP_ALIVE_TIME is not pushed
+                # out on every tick; a running update re-arms on its own exit.
+                self._schedule_future_update_with_debounce(self._reconnect_backoff)
         self._schedule_next_keep_alive(KEEP_ALIVE_TIME)
 
     def _active_lease(self) -> LeasedLock | None:
