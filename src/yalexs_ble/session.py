@@ -42,6 +42,9 @@ ACK_TIMEOUT = 8.0
 # Whole-operation budget, command write to op-response.
 OPERATION_RESPONSE_TIMEOUT = 12.0
 
+# Nop, the command that draws no reply.
+_NOP = 0x22
+
 
 class YaleXSBLEError(Exception):
     """Base class for YaleXSBLE errors."""
@@ -186,6 +189,10 @@ class Session:
         self._enable_cooldown = False
         self._disconnect_task: asyncio.Task[None] | None = None
         self._stopped = False
+        # Held from each frame's encryption to its write; a Nop takes only this
+        # lock, so it is written in order while a command waits for its reply.
+        self._frame_writes = asyncio.Lock()
+        self._last_write_time = monotonic()
         self.loop = asyncio.get_running_loop()
 
     def set_key(self, key: bytes | bytearray) -> None:
@@ -429,8 +436,38 @@ class Session:
         if (future := self._disarm_wait()) is not None and not future.done():
             future.set_result(decrypted_data)
 
+    def time_since_last_write(self) -> float:
+        """Return the seconds since the latest frame written or the session's start."""
+        return monotonic() - self._last_write_time
+
+    async def write_nop(self, wanted: Callable[[], bool]) -> None:
+        """After the cooldown, write a Nop as an ATT Write Command if wanted() holds.
+
+        wanted() is asked once no other frame is being written.
+        """
+        await self._wait_for_cooldown()
+        command = self.build_command(_NOP)
+        self._write_checksum(command)
+        async with self._frame_writes:
+            if not wanted():
+                return
+            # The Nop has no reply wait to bound a write that does not return.
+            async with util.asyncio_timeout(RESPONSE_TIMEOUT):
+                await self._write_frame(command, "Nop", response=False)
+
     async def _write_command(self, command: bytearray, command_name: str) -> None:
         """Encrypt the command and write it; a write that fails ends the link."""
+        async with self._frame_writes:
+            await self._write_frame(command, command_name, response=True)
+
+    async def _write_frame(
+        self, command: bytearray, command_name: str, *, response: bool
+    ) -> None:
+        """Encrypt the command and write it while _frame_writes is held.
+
+        The link is checked here, so a frame that waited for a failed write is refused.
+        """
+        self._check_link_for_write()
         assert self.cipher_encrypt is not None, "Cipher not set"  # nosec
         # Each write is encrypted afresh, a retry included, because on the plain
         # session the lock's CBC context advances with each frame it decrypts.
@@ -442,8 +479,11 @@ class Session:
             self.write_characteristic,
             frame.hex(),
         )
+        self._last_write_time = monotonic()
         try:
-            await self.client.write_gatt_char(self.write_characteristic, frame, True)
+            await self.client.write_gatt_char(
+                self.write_characteristic, frame, response
+            )
         except BaseException:
             # The lock may not have received this frame, and on the plain session
             # the next frame would then decrypt at the lock to other bytes.
@@ -499,7 +539,6 @@ class Session:
                                 command, prepare, future
                             )
                     if not future.done():
-                        self._check_link_for_write()
                         request_written = time()
                         await self._write_command(command, command_name)
                         _LOGGER.debug("%s: Waiting for response", self.name)

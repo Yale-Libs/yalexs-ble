@@ -69,6 +69,7 @@ from .session import (
     OperationIncompleteError,
     ResponseError,
     ResultUnknownError,
+    Session,
     YaleXSBLEError,
 )
 from .util import (
@@ -980,7 +981,11 @@ class PushLock:
 
     def _keep_alive(self) -> None:
         """Keep the lock connection alive."""
+        if (leased := self._active_lease()) is not None:
+            self._schedule_next_keep_alive(self._keep_lease_alive(leased))
+            return
         if not self._always_connected:
+            self._schedule_next_keep_alive(KEEP_ALIVE_TIME)
             return
         _LOGGER.debug("%s: Executing keep alive", self.name)
         if not self._update_in_flight():
@@ -992,6 +997,38 @@ class PushLock:
             # out on every tick; a running update re-arms on its own exit.
             self._schedule_future_update_with_debounce(self._reconnect_backoff)
         self._schedule_next_keep_alive(KEEP_ALIVE_TIME)
+
+    def _active_lease(self) -> LeasedLock | None:
+        """Return the lease that holds the lock, if one does."""
+        if (leased := self._leased_lock) is not None and not leased._ended:
+            return leased
+        return None
+
+    def _keep_lease_alive(self, leased: LeasedLock) -> float:
+        """Start a Nop if one is due; return the seconds until the next is due."""
+        lock = leased._lock
+        if not lock.is_connected:
+            return KEEP_ALIVE_TIME
+        session = lock.session
+        assert session is not None  # nosec
+        if (due_in := self._nop_due_in(session)) > 0:
+            return due_in
+        self.background_task(self._write_nop(leased, session))
+        return KEEP_ALIVE_TIME
+
+    def _nop_due_in(self, session: Session) -> float:
+        """Return the seconds until a Nop is due, from the latest frame written."""
+        return KEEP_ALIVE_TIME - session.time_since_last_write()
+
+    async def _write_nop(self, leased: LeasedLock, session: Session) -> None:
+        """Write a Nop unless the lease ended or another frame was written first."""
+        try:
+            await session.write_nop(
+                lambda: not leased._ended and self._nop_due_in(session) <= 0
+            )
+        # A failed Nop ended the link or found it ended, so the next exchange raises.
+        except RETRYABLE_EXCEPTIONS as ex:
+            _LOGGER.debug("%s: Keep-alive Nop failed: %s", self.name, _exc_cause(ex))
 
     async def _keep_link_alive(self) -> None:
         """Send a read that returns no position: the battery, or else the door."""
@@ -1048,7 +1085,7 @@ class PushLock:
     def _schedule_next_keep_alive(self, delay: float) -> None:
         """Schedule the next keep alive."""
         self._cancel_keepalive_timer()
-        if not self._always_connected or not self._running:
+        if not self._running:
             return
         _LOGGER.debug(
             "%s: Scheduling next keep alive in %s seconds",
@@ -1706,6 +1743,8 @@ class PushLock:
         task: asyncio.Future[_T] | None = None
         self._leased_lock = leased = LeasedLock(name, lock, watchdog, max_time)
         try:
+            # The timer armed before the lease may fire after the first Nop is due.
+            self._keep_alive()
             task = asyncio.ensure_future(operation(leased))
             task.add_done_callback(lambda _: leased._end())
             await asyncio.wait(
@@ -1791,8 +1830,17 @@ class PushLock:
             # Raised, it would make the retry decorator reconnect and resend.
             return err
         self._record_auth_success()
-        self._complete_operation(time.monotonic())
+        self._complete_operation(self._answered_at(lock))
         return result
+
+    def _answered_at(self, lock: Lock) -> float:
+        """Return the time to record the command that just ended as answered at."""
+        now = time.monotonic()
+        if self._leased_lock is None or not lock.is_connected:
+            return now
+        # The lock's idle window runs from the latest frame it received.
+        assert lock.session is not None  # nosec
+        return now - lock.session.time_since_last_write()
 
     def _raise_if_stopped(self, name: str) -> None:
         """Raise the stopped error for name when the PushLock is not running."""
@@ -2557,7 +2605,7 @@ class PushLock:
             future.exception()
         self._cancel_future_update()
         self._cancel_keepalive_timer()
-        if (leased := self._leased_lock) is not None and not leased._ended:
+        if (leased := self._active_lease()) is not None:
             leased._take_back("at a stop")
         if self._activity_drain_task is not None:
             self._activity_drain_task.cancel()

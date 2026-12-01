@@ -2569,3 +2569,72 @@ async def test_a_matcher_that_raises_on_a_cancelled_wait_does_not_raise() -> Non
     session._notify(0, bytearray(READ_ANSWER))
 
     assert received == [READ_ANSWER]
+
+
+# The Nop as the session builds it, before encryption.
+NOP = bytes.fromhex("ee2200ee0000000000000000000000000200")
+
+
+@pytest.mark.asyncio
+async def test_a_nop_written_during_a_reply_wait_reaches_the_lock_in_order() -> None:
+    """A Nop is written while a command's reply wait holds the write lock.
+
+    The frames decrypt at the lock to the command and the Nop, in that order.
+    """
+    write_lock = asyncio.Lock()
+    client = MagicMock(is_connected=True, write_gatt_char=AsyncMock())
+    session = Session(client, "testlock", write_lock, set(), set())
+    session.cipher_encrypt = Cipher(
+        algorithms.AES(SESSION_KEY), modes.CBC(bytes(0x10))
+    ).encryptor()
+    command = session.build_command(Commands.GETSTATUS)
+    expected = bytearray(command)
+    session._write_checksum(expected)
+
+    poll = asyncio.ensure_future(session.execute(command, "lock_status"))
+    await _spin_until_written(client)
+    assert write_lock.locked()
+    await asyncio.wait_for(session.write_nop(lambda: True), 1)
+    session._notify(0, _with_checksum("bb0200000200000005000000000000000000"))
+    await asyncio.wait_for(poll, 1)
+
+    decrypt_at_the_lock = _lock_decryptor(SESSION_KEY, modes.CBC(bytes(0x10)))
+    assert [
+        (decrypt_at_the_lock(written.args[1]), written.args[2])
+        for written in client.write_gatt_char.await_args_list
+    ] == [(bytes(expected), True), (NOP, False)]
+
+
+async def _link_down(session: Session) -> None:
+    session.client.is_connected = False
+
+
+async def _stopped(session: Session) -> None:
+    session.mark_stopped()
+
+
+async def _after_a_failed_write(session: Session) -> None:
+    session.client.write_gatt_char = AsyncMock(side_effect=BleakError("write failed"))
+    with pytest.raises(BleakError):
+        await _poll(session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refuse",
+    [_link_down, _stopped, _after_a_failed_write],
+    ids=["link-down", "stopped", "after-a-failed-write"],
+)
+async def test_a_nop_on_a_link_refused_for_writes_raises_and_writes_nothing(
+    refuse: Callable[[Session], Awaitable[None]],
+) -> None:
+    """write_nop refuses a link that is down, stopped, or after a failed write."""
+    session = _make_session([])
+    session.client.write_gatt_char = AsyncMock()
+    await refuse(session)
+    writes = session.client.write_gatt_char.await_count
+
+    with pytest.raises(DisconnectedError):
+        await session.write_nop(lambda: True)
+
+    assert session.client.write_gatt_char.await_count == writes
