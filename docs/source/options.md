@@ -49,11 +49,12 @@ A door state the lock pushes, and a battery reading above 3.0 V, update the publ
 
 Before the lock info is read, `PushLock.door_sense` and `PushLock.battery_reporting` each return the option's value, or `False` when the option is `None`. Once the lock info is read, the model decides an option left at `None`, and `door_sense` returns `False` for a model on `NO_DOOR_SENSE_MODELS` whatever the option says.
 
-No library code acts on the other six keys. `PushLock.options` returns each one's value, `None` by default, and a key's acceptance tells a consumer that the installed library has the key's calls:
+No library code acts on the other seven keys. `PushLock.options` returns each one's value, `None` by default, and a key's acceptance tells a consumer that the installed library has the key's calls:
 
 | Key                | Calls on `PushLock`                          |
 | ------------------ | -------------------------------------------- |
 | `clock`            | `sync_rtc`, `set_rtc`, `set_timezone_info`   |
+| `lease`            | `lease_lock`                                 |
 | `parameters`       | `get_parameter`, `set_parameter`             |
 | `secure_mode`      | `securemode`                                 |
 | `status`           | `get_status`                                 |
