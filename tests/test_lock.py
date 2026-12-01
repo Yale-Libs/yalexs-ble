@@ -78,12 +78,18 @@ from yalexs_ble.lock import (
     convert_voltage_to_percentage,
     response_matcher,
 )
+from yalexs_ble.push import (
+    LEASE_MAX_TIME,
+    LEASE_WATCHDOG,
+    LeasedLock,
+)
 from yalexs_ble.secure_session import SecureSession
 from yalexs_ble.session import (
     COOLDOWN_TIME,
     AuthError,
     DisconnectedError,
     KeycodeError,
+    LeaseEndedError,
     NotRunningError,
     OperationFailedError,
     OperationIncompleteError,
@@ -2116,9 +2122,14 @@ def test_an_error_is_reachable_from_the_package_root(error: type[Exception]) -> 
     ("name", "value"),
     [
         ("ExchangeTimes", ExchangeTimes),
+        ("LEASE_MAX_TIME", LEASE_MAX_TIME),
+        ("LEASE_WATCHDOG", LEASE_WATCHDOG),
+        ("LeaseEndedError", LeaseEndedError),
+        ("LeasedLock", LeasedLock),
         ("Magic", Magic),
         ("NotRunningError", NotRunningError),
         ("OperationFailedError", OperationFailedError),
+        ("ResponseError", ResponseError),
         ("ResultUnknownError", ResultUnknownError),
         ("RtcWrite", RtcWrite),
         ("StatusReply", StatusReply),

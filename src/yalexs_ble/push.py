@@ -28,6 +28,7 @@ from .const import (
     HAP_FIRST_BYTE,
     LOG_TYPE_GET_LOG_ERROR,
     MANUAL_INTERVENTION_STATUSES,
+    RESPONSE_FRAME_LEN,
     SETUP_CONDITION_STATUSES,
     YALE_MFR_IDS,
     AuthState,
@@ -35,6 +36,7 @@ from .const import (
     Brand,
     ConnectionInfo,
     DoorStatus,
+    ExchangeTimes,
     LockInfo,
     LockState,
     LockStateValue,
@@ -55,9 +57,11 @@ from .lock import (
     validate_unity_parameter_value,
 )
 from .session import (
+    RESPONSE_TIMEOUT,
     AuthError,
     BluetoothError,
     DisconnectedError,
+    LeaseEndedError,
     NoAdvertisementError,
     NotRunningError,
     OperationFailedError,
@@ -97,6 +101,11 @@ DISCONNECT_DELAY_PENDING_UPDATE = 12.5
 # The lock drops an idle link after this long.
 IDLE_DISCONNECT_TIME = 30.0
 KEEP_ALIVE_TIME = 25.0
+
+# The default watchdog: a lease is taken back after this long with no exchange open.
+LEASE_WATCHDOG = 10.0
+# The longest a lease lasts, whatever its holder is doing.
+LEASE_MAX_TIME = 900.0
 
 # Reconnect delay while updates keep failing; doubles per failure up to the
 # cap. A state-changing advertisement still pulls an update earlier.
@@ -232,6 +241,7 @@ _OPTIONS: dict[str, tuple[str, type]] = {
     "battery_reporting": ("_battery_reporting", bool),
     "clock": ("_clock", bool),
     "door_sense": ("_door_sense_override", bool),
+    "lease": ("_lease", bool),
     "parameters": ("_parameters", bool),
     "secure_mode": ("_secure_mode", bool),
     "status": ("_status", bool),
@@ -346,6 +356,16 @@ def _retry_lock_operation(func: WrapFuncType) -> WrapFuncType:
     """
     return _retry_on_connection_error(
         func, lambda lock, error: lock._end_a_retry_under_precedence(error)
+    )
+
+
+def _retry_until_leased(func: WrapFuncType) -> WrapFuncType:
+    """Retry as retry_bluetooth_connection_error does until a lease calls its operation.
+
+    From then an error is raised as the last attempt raises it.
+    """
+    return _retry_on_connection_error(
+        func, lambda lock, error: lock._end_a_retry_once_leased(error)
     )
 
 
@@ -495,6 +515,95 @@ _UNLATCH_OPERATION = _LockOperation(
 )
 # The name of a lock operation in the errors for a PushLock that is not running.
 _OPERATION_CALL_NAME = "Lock operation"
+
+
+class LeasedLock:
+    """The lock as the holder of a lease has it, until the lease ends."""
+
+    def __init__(self, name: str, lock: Lock, watchdog: float, max_time: float) -> None:
+        """Start the lease named name, with its watchdog and its longest time."""
+        self._name = name
+        self._lock = lock
+        lock._leased = True
+        self._watchdog = watchdog
+        self._exchanges = asyncio.Lock()
+        self._loop = asyncio.get_running_loop()
+        # Holds why the lease was taken back, once it was.
+        self._taken_back: asyncio.Future[str] = self._loop.create_future()
+        self._ended = False
+        # When the watchdog takes the lease back; None while an exchange is open.
+        self._watchdog_end: float | None = None
+        self._restart_watchdog()
+        self._max_time_timer = self._loop.call_later(
+            max_time, self._take_back, f"at its longest time, {max_time} seconds"
+        )
+
+    async def exchange(
+        self,
+        command: bytes,
+        *,
+        reply: Callable[[bytes], bool],
+        timeout: float = RESPONSE_TIMEOUT,
+        resend: bool = True,
+    ) -> tuple[bytes, ExchangeTimes]:
+        """Write command and return the first frame reply accepts, with its times.
+
+        The session writes the checksum and encrypts the command. Once the lease
+        has ended, LeaseEndedError is raised and nothing is written.
+        """
+        if len(command) != RESPONSE_FRAME_LEN:
+            raise ValueError(
+                f"{self._lock.name}: a command is {RESPONSE_FRAME_LEN} bytes, "
+                f"got {len(command)}"
+            )
+        if not timeout > 0:
+            raise ValueError(
+                f"{self._lock.name}: timeout must be above zero, got {timeout}"
+            )
+        async with self._exchanges:
+            if self._ended:
+                raise LeaseEndedError(
+                    f"{self._lock.name}: the lease {self._name} has ended, "
+                    "and this exchange wrote nothing"
+                )
+            self._watchdog_end = None
+            session = self._lock.session
+            assert session is not None  # nosec
+            try:
+                return await session.execute_timed(
+                    bytearray(command),
+                    self._name,
+                    reply,
+                    timeout=timeout,
+                    resend=resend,
+                )
+            finally:
+                if not self._ended:
+                    self._restart_watchdog()
+
+    def _restart_watchdog(self) -> None:
+        """Set the watchdog's end time watchdog seconds ahead and arm its timer."""
+        self._watchdog_end = end = time.monotonic() + self._watchdog
+        self._loop.call_later(self._watchdog, self._watchdog_lapsed, end)
+
+    def _watchdog_lapsed(self, end: float) -> None:
+        """Take the lease back unless an exchange opened or moved the end time."""
+        if self._watchdog_end == end:
+            self._take_back(f"after {self._watchdog} seconds with no exchange")
+
+    def _take_back(self, reason: str) -> None:
+        """End the lease and wake the library's wait for its operation."""
+        self._end()
+        self._taken_back.set_result(reason)
+
+    def _end(self) -> None:
+        """End the lease: later exchanges raise, and neither timer takes it back."""
+        if self._ended:
+            return
+        self._ended = True
+        self._lock._leased = False
+        self._watchdog_end = None
+        self._max_time_timer.cancel()
 
 
 class PushLock:
@@ -754,6 +863,7 @@ class PushLock:
         # No library code acts on these: an accepted name tells a consumer that
         # this version has the calls the name stands for.
         self._clock: bool | None = None
+        self._lease: bool | None = None
         self._parameters: bool | None = None
         self._secure_mode: bool | None = None
         self._status: bool | None = None
@@ -1209,6 +1319,8 @@ class PushLock:
         self._operation_answered = False
         self._operation_failure = None
         self._command_may_have_reached_lock = False
+        # The lease whose operation the current attempt on the lock called, if any.
+        self._leased_lock: LeasedLock | None = None
 
     @operation_lock
     async def _run_lock_operation(self, operation: _LockOperation) -> None:
@@ -1546,6 +1658,84 @@ class PushLock:
             "set_timezone_info", lambda lock: lock.set_timezone_info(payload)
         )
 
+    async def lease_lock(
+        self,
+        name: str,
+        operation: Callable[[LeasedLock], Awaitable[_T]],
+        *,
+        watchdog: float = LEASE_WATCHDOG,
+        max_time: float = LEASE_MAX_TIME,
+    ) -> _T:
+        """Lease the lock to operation, call it once, and return what it returns.
+
+        The lease is taken back after watchdog seconds with no exchange open, after
+        min(max_time, LEASE_MAX_TIME) seconds, or at a stop.
+        """
+        if not watchdog > 0:
+            raise ValueError(
+                f"{self.name}: watchdog must be above zero, got {watchdog}"
+            )
+        if not max_time > 0:
+            raise ValueError(
+                f"{self.name}: max_time must be above zero, got {max_time}"
+            )
+        longest = min(max_time, LEASE_MAX_TIME)
+        return await self._run_on_lock(
+            name, lambda lock: self._run_lease(name, lock, operation, watchdog, longest)
+        )
+
+    async def _run_lease(
+        self,
+        name: str,
+        lock: Lock,
+        operation: Callable[[LeasedLock], Awaitable[_T]],
+        watchdog: float,
+        max_time: float,
+    ) -> _T:
+        """Run operation in a task until it ends or the lease is taken back."""
+        task: asyncio.Future[_T] | None = None
+        self._leased_lock = leased = LeasedLock(name, lock, watchdog, max_time)
+        try:
+            task = asyncio.ensure_future(operation(leased))
+            task.add_done_callback(lambda _: leased._end())
+            await asyncio.wait(
+                (task, leased._taken_back), return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            leased._end()
+            # Not awaited, so the holder's cleanup cannot hold _operation_lock.
+            if task is not None and task.cancel():
+                task.add_done_callback(
+                    functools.partial(self._log_lease_cleanup_error, name)
+                )
+        if not leased._taken_back.done():
+            return task.result()
+        self._raise_if_stopped(name)
+        raise TimeoutError(
+            f"{self.name}: the lease {name} was taken back "
+            f"{leased._taken_back.result()}"
+        )
+
+    def _log_lease_cleanup_error(self, name: str, task: asyncio.Future[Any]) -> None:
+        """Log at debug the error a cancelled lease's operation ended with."""
+        if not task.cancelled() and (err := task.exception()) is not None:
+            _LOGGER.debug(
+                "%s: The cancelled operation of the lease %s raised %s: %s",
+                self.name,
+                name,
+                type(err).__name__,
+                err,
+            )
+
+    def _end_a_retry_once_leased(self, error: Exception | None) -> None:
+        """Raise error as the last attempt would once a lease called its operation."""
+        if self._leased_lock is None:
+            return
+        assert error is not None  # nosec
+        if isinstance(error, AuthError) or is_disconnected_error(error):
+            raise DisconnectedError(str(error)) from error
+        raise error
+
     @operation_lock
     async def _run_on_lock(
         self, name: str, operation: Callable[[Lock], Awaitable[_T]]
@@ -1555,6 +1745,8 @@ class PushLock:
             with self._call_scope(name):
                 outcome = await self._attempt_on_lock(name, operation)
             if isinstance(outcome, TimeoutError):
+                if (leased := self._leased_lock) and leased._taken_back.done():
+                    raise outcome  # noqa: TRY301
                 raise TimeoutError(  # noqa: TRY301
                     f"{self.name}: lock did not answer {name}"
                 ) from outcome
@@ -1566,11 +1758,12 @@ class PushLock:
             raise
         return outcome
 
-    @retry_bluetooth_connection_error
+    @_retry_until_leased
     async def _attempt_on_lock(
         self, name: str, operation: Callable[[Lock], Awaitable[_T]]
     ) -> _T | TimeoutError:
         """Run one attempt; a TimeoutError from the command's wait is returned."""
+        self._leased_lock = None
         # Not reconnected to resend after a stop.
         self._raise_if_stopped(name)
         lock = await self._connect_for(name)
@@ -2248,6 +2441,8 @@ class PushLock:
         if self._update_task is not None:
             self._update_task.cancel()
         self._cancel_keepalive_timer()
+        if (leased := self._leased_lock) is not None and not leased._ended:
+            leased._take_back("at a stop")
         if not self._operation_in_flight:
             # Kept while a command is in flight so a jam reported during it
             # still ends its attempts; the stopped exit resets it instead.

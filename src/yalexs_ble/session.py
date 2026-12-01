@@ -104,6 +104,10 @@ class UnityParameterError(YaleXSBLEError):
         )
 
 
+class LeaseEndedError(YaleXSBLEError):
+    """Raised by an exchange of a lease that has ended; that exchange wrote nothing."""
+
+
 class DisconnectedError(YaleXSBLEError):
     """Disconnected during response."""
 
@@ -391,9 +395,16 @@ class Session:
             return
         if self._notify_future is None:
             return
-        if self._notify_matcher is not None and not self._notify_matcher(
-            decrypted_data
-        ):
+        try:
+            answers = self._notify_matcher is None or self._notify_matcher(
+                decrypted_data
+            )
+        except Exception as err:
+            # A caller's matcher may raise: its error ends the wait, not the callback.
+            if (future := self._disarm_wait()) is not None and not future.done():
+                future.set_exception(err)
+            return
+        if not answers:
             # A valid frame, but not the answer this command is waiting for
             # (for example the acknowledgment (Magic.ACKNOWLEDGE) that precedes
             # a settings response). It has already been passed to the state
@@ -482,17 +493,20 @@ class Session:
         command_name: str,
         response_matcher: Callable[[bytes], bool] | None = None,
         prepare: Callable[[bytearray], Awaitable[None]] | None = None,
+        timeout: float = RESPONSE_TIMEOUT,
+        resend: bool = True,
     ) -> tuple[bytes, ExchangeTimes]:
         if prepare is not None:
             await prepare(command)
+        writes = 3 if resend else 1
         # The loop never exhausts: the last attempt re-raises, so the only
         # ways out are break and raise.
-        for attempt in range(3):  # pragma: no branch
+        for attempt in range(writes):  # pragma: no branch
             future = self.loop.create_future()
             self._notify_future = future
             self._notify_matcher = response_matcher
             try:
-                async with util.asyncio_timeout(RESPONSE_TIMEOUT):
+                async with util.asyncio_timeout(timeout):
                     if attempt:
                         await self._wait_for_cooldown(future)
                         if prepare is not None:
@@ -510,7 +524,7 @@ class Session:
                     reply_received = time()
                 break
             except ResponseError:
-                if attempt == 2:
+                if attempt == writes - 1:
                     raise
                 _LOGGER.debug("%s: Invalid response, retrying", self.name)
             finally:
@@ -748,8 +762,13 @@ class Session:
         response_matcher: Callable[[bytes], bool] | None = None,
         *,
         prepare: Callable[[bytearray], Awaitable[None]] | None = None,
+        timeout: float = RESPONSE_TIMEOUT,
+        resend: bool = True,
     ) -> tuple[bytes, ExchangeTimes]:
         """Execute command as execute() does; also return the times of its exchange.
+
+        timeout is the wait for the answer after each write, and with resend false
+        an invalid answer raises ResponseError after one write.
 
         prepare, when given, is awaited with the command after the cooldown and
         before its checksum is written, and with a copy of the command before each
@@ -760,7 +779,7 @@ class Session:
         try:
             async with self._command_scope(command), self._lock:
                 return await self._locked_write(
-                    command, command_name, response_matcher, prepare
+                    command, command_name, response_matcher, prepare, timeout, resend
                 )
         except BleakError as err:
             self._raise_for_bleak_error(err)
