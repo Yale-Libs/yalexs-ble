@@ -66,12 +66,18 @@ from yalexs_ble.lock import (
     convert_voltage_to_percentage,
     response_matcher,
 )
+from yalexs_ble.push import (
+    LEASE_MAX_TIME,
+    LEASE_WATCHDOG,
+    LeasedLock,
+)
 from yalexs_ble.secure_session import SecureSession
 from yalexs_ble.session import (
     COOLDOWN_TIME,
     AuthError,
     DisconnectedError,
     KeycodeError,
+    LeaseEndedError,
     NotRunningError,
     OperationFailedError,
     OperationIncompleteError,
@@ -2202,9 +2208,14 @@ async def test_force_unlatch_does_not_retry_a_raising_write() -> None:
     [
         ("Commands", Commands),
         ("ExchangeTimes", ExchangeTimes),
+        ("LEASE_MAX_TIME", LEASE_MAX_TIME),
+        ("LEASE_WATCHDOG", LEASE_WATCHDOG),
+        ("LeaseEndedError", LeaseEndedError),
+        ("LeasedLock", LeasedLock),
         ("Magic", Magic),
         ("NotRunningError", NotRunningError),
         ("OperationFailedError", OperationFailedError),
+        ("ResponseError", ResponseError),
         ("ResultUnknownError", ResultUnknownError),
         ("RtcWrite", RtcWrite),
         ("StatusReply", StatusReply),

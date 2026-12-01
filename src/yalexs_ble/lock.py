@@ -445,6 +445,8 @@ class Lock:
         self.is_secure = False
         self._lock = asyncio.Lock()
         self._lock_info = info
+        # Set while a lease holds the lock, whose frames are the holder's traffic.
+        self._leased = False
         self.client: BleakClientWithServiceCache | None = None
         self._state_callback = state_callback
         # Called on every LOCK/UNLOCK op-response, ours or not.
@@ -614,7 +616,12 @@ class Lock:
         parsed_state = self._parse_state(state)
         if parsed_state is None:
             # Unrecognized frame - surface it for diagnosis.
-            _LOGGER.info("%s: Unknown state: %s", self.name, state.hex())
+            _LOGGER.log(
+                logging.DEBUG if self._leased else logging.INFO,
+                "%s: Unknown state: %s",
+                self.name,
+                state.hex(),
+            )
         elif parsed_state:
             # Non-empty iterable - emit the state(s) to the consumer.
             self._state_callback(parsed_state)

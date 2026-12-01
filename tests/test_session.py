@@ -2494,3 +2494,78 @@ async def test_a_settled_status_push_completes_neither_operation_stage() -> None
     assert progress.acknowledged is True
     # Both settled pushes stayed on the state-callback path, never claimed.
     assert seen.count(settled_unlocked) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_wait_given_its_own_timeout_ends_after_that_timeout() -> None:
+    """Row 18. A timeout given to execute_timed bounds the wait after the write."""
+    session = _make_session([])
+    session.client.write_gatt_char = AsyncMock()
+    started = time.monotonic()
+
+    with pytest.raises(TimeoutError):
+        await session.execute_timed(bytearray(18), "command", timeout=0.02)
+
+    assert time.monotonic() - started < 1.0
+    assert session.client.write_gatt_char.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resend", "writes"), [(True, 3), (False, 1)], ids=["resend", "no-resend"]
+)
+async def test_an_invalid_answer_is_written_again_only_with_resend(
+    resend: bool, writes: int
+) -> None:
+    """Row 20. With resend false an invalid answer raises after one write."""
+    session = _make_session([])
+
+    async def deliver(*_args: object, **_kwargs: object) -> None:
+        session._notify(0, bytearray(CORRUPT_ANSWER))
+
+    session.client.write_gatt_char = AsyncMock(side_effect=deliver)
+
+    with pytest.raises(ResponseError):
+        await session.execute_timed(bytearray(18), "command", resend=resend)
+
+    assert session.client.write_gatt_char.await_count == writes
+
+
+@pytest.mark.asyncio
+async def test_a_matcher_that_raises_ends_the_wait_with_its_error() -> None:
+    """Row 23. The matcher's error ends the wait; the frame still reaches the state."""
+    received: list[bytes] = []
+    session = _make_session(received)
+
+    def matcher(_frame: bytes) -> bool:
+        raise ValueError("the matcher failed")
+
+    async def deliver(*_args: object, **_kwargs: object) -> None:
+        session._notify(0, bytearray(READ_ANSWER))
+
+    session.client.write_gatt_char = AsyncMock(side_effect=deliver)
+
+    with pytest.raises(ValueError, match="the matcher failed"):
+        await session.execute_timed(bytearray(18), "command", matcher)
+
+    assert received == [READ_ANSWER]
+
+
+@pytest.mark.asyncio
+async def test_a_matcher_that_raises_on_a_cancelled_wait_does_not_raise() -> None:
+    """Row 23. The frame reaches the state callback when a matcher raises on a wait that
+    already ended."""
+    received: list[bytes] = []
+    session = _make_session(received)
+    future: asyncio.Future[bytes] = session.loop.create_future()
+    session._notify_future = future
+
+    def matcher(_frame: bytes) -> bool:
+        raise ValueError("the matcher failed")
+
+    session._notify_matcher = matcher
+    future.cancel()
+
+    session._notify(0, bytearray(READ_ANSWER))
+
+    assert received == [READ_ANSWER]

@@ -73,14 +73,22 @@ from .const import (
     YaleXSBLEDiscovery,
 )
 from .lock import Lock, response_matcher
-from .push import ConfigureReport, PushLock
+from .push import (
+    LEASE_MAX_TIME,
+    LEASE_WATCHDOG,
+    ConfigureReport,
+    LeasedLock,
+    PushLock,
+)
 from .session import (
     AuthError,
     DisconnectedError,
     KeycodeError,
+    LeaseEndedError,
     NotRunningError,
     OperationFailedError,
     OperationIncompleteError,
+    ResponseError,
     ResultUnknownError,
     UnityParameterError,
     YaleXSBLEError,
@@ -98,6 +106,8 @@ __version__ = "10.0.0"
 
 __all__ = [
     "GET_LOG_ERROR_DIRTY_BIT",
+    "LEASE_MAX_TIME",
+    "LEASE_WATCHDOG",
     "LOG_TYPE_GET_LOG_ERROR",
     "MANUAL_INTERVENTION_STATUSES",
     "AllCodesDeleted",
@@ -137,6 +147,8 @@ __all__ = [
     "KeypadInfo",
     "KeypadOpen",
     "KeypadWrongCode",
+    "LeaseEndedError",
+    "LeasedLock",
     "LocalEventNotification",
     "Lock",
     "LockCred",
@@ -167,6 +179,7 @@ __all__ = [
     "OutOfScheduleType",
     "ProductMessage",
     "PushLock",
+    "ResponseError",
     "ResultUnknownError",
     "RtcWrite",
     "StatusReply",
