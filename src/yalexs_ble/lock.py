@@ -216,6 +216,14 @@ _KEYCODE_REPLY_FIELDS: dict[int, tuple[slice, ...]] = {
     Commands.KEYCODE_GET.value: (slice(0x04, 0x06),),
     Commands.KEYCODE_CLEAR.value: (),
 }
+# The keycode replies that hold a result at byte 15; the Set and Access replies do not.
+_KEYCODE_RESULT_OPCODES = frozenset(
+    {
+        Commands.KEYCODE_CLEAR.value,
+        Commands.KEYCODE_COMMIT.value,
+        Commands.KEYCODE_GET.value,
+    }
+)
 # set_keycode_schedule's reply must also return the slot at bytes 14 and 15; neither
 # of the vendor's apps compares the credential type at byte 13.
 _KEYCODE_SCHEDULE_REPLY_FIELDS = (slice(0x04, 0x0D), slice(0x0E, 0x10))
@@ -800,9 +808,12 @@ class Lock:
     async def _send_keycode(
         self, command: bytearray, fields: tuple[slice, ...] | None = None
     ) -> bytes:
-        """Send a keycode command and return the reply its matcher takes."""
+        """Send a keycode command and return the reply its matcher takes.
+
+        Raises KeycodeError when a reply that holds a result reports a failure.
+        """
         assert self.session is not None  # nosec
-        name = Commands(command[0x01]).name
+        opcode = Commands(command[0x01])
         matches = _keycode_reply_matcher(command, fields)
         has_opcode = _operation_response_matcher(command[0x01])
         other_fields = False
@@ -816,18 +827,17 @@ class Lock:
             return False
 
         try:
-            return await self.session.execute(command, name, matcher)
+            reply = await self.session.execute(command, opcode.name, matcher)
         except TimeoutError as err:
             if other_fields:
-                raise TimeoutError(f"no matching {name} reply") from err
-            raise TimeoutError(f"no {name} reply") from err
-
-    def _keycode_result(self, reply: bytes) -> None:
-        """Raise KeycodeError for a Clear, Commit or Get reply with a failed result."""
-        if (result := reply[RESULT_BYTE]) != OperationError.COMM_SUCCESS:
-            raise KeycodeError(
-                Commands(reply[0x01]), VALUE_TO_OPERATION_ERROR.get(result, result)
-            )
+                raise TimeoutError(f"no matching {opcode.name} reply") from err
+            raise TimeoutError(f"no {opcode.name} reply") from err
+        if (
+            opcode in _KEYCODE_RESULT_OPCODES
+            and (result := reply[RESULT_BYTE]) != OperationError.COMM_SUCCESS
+        ):
+            raise KeycodeError(opcode, VALUE_TO_OPERATION_ERROR.get(result, result))
+        return reply
 
     def _keycode_slot_command(self, opcode: int, pin: bytes, slot: int) -> bytearray:
         """Build the CLEAR or COMMIT frame: PIN, slot and credential type."""
@@ -847,7 +857,6 @@ class Lock:
         cmd = self.session.build_command(Commands.KEYCODE_GET)
         cmd[0x04:0x06] = util._int_to_bytes(slot, 2)
         response = await self._send_keycode(cmd)
-        self._keycode_result(response)
         return util.decode_keycode_pin(response[0x06:0x0D])
 
     @raise_if_not_connected
@@ -859,7 +868,7 @@ class Lock:
         else:
             key = util.encode_keycode_pin(pin)
         cmd = self._keycode_slot_command(Commands.KEYCODE_CLEAR, key, slot)
-        self._keycode_result(await self._send_keycode(cmd))
+        await self._send_keycode(cmd)
 
     @raise_if_not_connected
     async def set_keycode(self, slot: int, pin: str) -> None:
@@ -883,7 +892,7 @@ class Lock:
         await self._send_keycode(cmd)
 
         cmd = self._keycode_slot_command(Commands.KEYCODE_COMMIT, encoded, slot)
-        self._keycode_result(await self._send_keycode(cmd))
+        await self._send_keycode(cmd)
 
     @raise_if_not_connected
     async def set_keycode_schedule(
@@ -899,8 +908,7 @@ class Lock:
         cmd = self.session.build_command(Commands.KEYCODE_ACCESS)
         cmd[0x0C] = KEYCODE_ACCESS_ALWAYS
         cmd[0x0D] = credential_type
-        cmd[0x0E] = slot & 0xFF
-        cmd[0x0F] = slot >> 8
+        cmd[0x0E:0x10] = util._int_to_bytes(slot, 2)
         await self._send_keycode(cmd, _KEYCODE_SCHEDULE_REPLY_FIELDS)
 
     async def securemode(self) -> None:

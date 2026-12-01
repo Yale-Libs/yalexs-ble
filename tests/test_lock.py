@@ -1137,7 +1137,6 @@ GET_200_EMPTY = bytes.fromhex("bb39004bc800ffffffffffffff0000000000")
 GET_1_NOSPACE = bytes.fromhex("bb3900000100000000000000000000070000")
 # A constructed UnityGetKeyCode reply for an empty slot 0.
 GET_0_EMPTY = bytes.fromhex("bb3900000000ffffffffffffff0000000000")
-ACK_CLEAR = bytes.fromhex("aa2800000000000000000000000000000200")
 
 
 def _result(opcode: int, error: int = 0, slot: int = 0) -> bytes:
@@ -1150,24 +1149,28 @@ def _result(opcode: int, error: int = 0, slot: int = 0) -> bytes:
     return bytes(frame)
 
 
-def _reply(command: bytearray, error: int = 0) -> bytes:
-    """A constructed 0xBB reply holding the command's bytes 4 to 14 and error at 15."""
+def _reply(command: bytearray, error: int | None = None) -> bytes:
+    """A constructed 0xBB reply holding the command's bytes 4 to 15.
+
+    A given error replaces byte 15.
+    """
     frame = bytearray(18)
     frame[0x00] = 0xBB
     frame[0x01] = command[0x01]
-    frame[0x04:0x0F] = command[0x04:0x0F]
-    frame[0x0F] = error
+    frame[0x04:0x10] = command[0x04:0x10]
+    if error is not None:
+        frame[0x0F] = error
     return bytes(frame)
 
 
 class _KeycodeSession:
     """Session stand-in that records commands and replays canned frames.
 
-    An int in responses stands for _reply(command, int). Each replayed frame is
-    asserted to pass the command's matcher.
+    An int or None in responses stands for _reply(command, response). Each replayed
+    frame is asserted to pass the command's matcher.
     """
 
-    def __init__(self, responses: list[bytes | int]) -> None:
+    def __init__(self, responses: list[bytes | int | None]) -> None:
         self.sent: list[bytearray] = []
         self.matchers: list[Callable[[bytes], bool]] = []
         self.responses = responses
@@ -1183,13 +1186,15 @@ class _KeycodeSession:
         self.sent.append(command)
         self.matchers.append(response_matcher)
         response = self.responses.pop(0)
-        if isinstance(response, int):
+        if not isinstance(response, bytes):
             response = _reply(command, response)
         assert response_matcher(response)
         return response
 
 
-def _keycode_lock(responses: list[bytes | int]) -> tuple[Lock, _KeycodeSession]:
+def _keycode_lock(
+    responses: list[bytes | int | None],
+) -> tuple[Lock, _KeycodeSession]:
     session = _KeycodeSession(responses)
     lock = _make_lock()
     lock.session = session  # type: ignore[assignment]
@@ -1286,7 +1291,7 @@ async def test_set_keycode_stops_at_the_failing_step(
     error: int, failing_step: int
 ) -> None:
     steps = SET_KEYCODE_STEPS
-    responses: list[bytes | int] = [
+    responses: list[bytes | int | None] = [
         error if op == failing_step else 0
         for op in steps[: steps.index(failing_step) + 1]
     ]
@@ -1347,9 +1352,7 @@ async def test_keycode_slot_0_reaches_the_lock() -> None:
 async def test_set_keycode_schedule_command_layout(
     slot: int, kwargs: dict[str, int], expected: tuple[int, int, int]
 ) -> None:
-    # The constructed reply holds the slot's high byte at byte 15, which the matcher
-    # compares.
-    lock, session = _keycode_lock([slot >> 8])
+    lock, session = _keycode_lock([None])
     await lock.set_keycode_schedule(slot, **kwargs)
     (cmd,) = session.sent
     assert cmd[0x01] == Commands.KEYCODE_ACCESS.value
@@ -1361,12 +1364,10 @@ async def test_set_keycode_schedule_command_layout(
 
 @pytest.mark.asyncio
 async def test_set_keycode_schedule_completes_on_the_matching_reply() -> None:
-    # Byte 15 of the constructed reply is the slot's high byte, 0x01 for slot 0x0102,
-    # and is not read as a result.
-    lock, session = _keycode_lock([0x01])
+    lock, session = _keycode_lock([None])
     await lock.set_keycode_schedule(0x0102)
     (matches,) = session.matchers
-    reply = _reply(session.sent[0], 0x01)
+    reply = _reply(session.sent[0])
     for offset in (0x04, 0x0C, 0x0E, 0x0F):
         assert not matches(_changed(reply, offset))
     assert matches(_changed(reply, 0x0D))
@@ -1473,7 +1474,7 @@ def _changed(frame: bytes, offset: int) -> bytes:
             Commands.KEYCODE_COMMIT.value, (0x0B, 0x0C, 0x0D), (0x04,), id="Commit"
         ),
         pytest.param(Commands.KEYCODE_GET.value, (0x04, 0x05), (0x06,), id="Get-slot"),
-        pytest.param(Commands.KEYCODE_CLEAR.value, (), (), id="Clear"),
+        pytest.param(Commands.KEYCODE_CLEAR.value, (), (0x04, 0x0B, 0x0D), id="Clear"),
     ],
 )
 def test_keycode_reply_matcher_compares_the_command_fields(
@@ -1511,12 +1512,6 @@ def test_keycode_set_matcher_compares_the_pin_digits(key: str, taken: bool) -> N
     reply = bytearray(_reply(command))
     reply[0x04:0x0B] = bytes.fromhex(key)
     assert _keycode_reply_matcher(command)(bytes(reply)) is taken
-
-
-def test_keycode_clear_matcher_takes_any_clear_reply() -> None:
-    matches = _keycode_reply_matcher(_keycode_command(Commands.KEYCODE_CLEAR.value))
-    assert matches(_result(Commands.KEYCODE_CLEAR.value, 0x06, 7))
-    assert not matches(ACK_CLEAR)
 
 
 def test_keycode_get_matcher_takes_the_captured_replies_for_its_slot() -> None:
