@@ -45,6 +45,7 @@ from yalexs_ble.const import (
     LockInfo,
     LockStateValue,
     LockStatus,
+    Magic,
     OpCode,
     OperationError,
     RtcWrite,
@@ -1930,6 +1931,7 @@ async def test_force_unlatch_does_not_retry_a_raising_write() -> None:
     [
         ("Commands", Commands),
         ("ExchangeTimes", ExchangeTimes),
+        ("Magic", Magic),
         ("NotRunningError", NotRunningError),
         ("OperationFailedError", OperationFailedError),
         ("ResultUnknownError", ResultUnknownError),

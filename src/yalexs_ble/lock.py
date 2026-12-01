@@ -35,6 +35,7 @@ from .const import (
     LockInfo,
     LockStateValue,
     LockStatus,
+    Magic,
     OperationError,
     RtcWrite,
     StatusReply,
@@ -126,17 +127,17 @@ def convert_voltage_to_percentage(voltage: float) -> int:
 
 
 def _parameter_response_matcher(opcode: int, parameter: int) -> Callable[[bytes], bool]:
-    """Match the 0xBB reply with a command's opcode at byte 1 and its id at byte 4.
+    """Match the Magic.RESPONSE reply with a command's opcode at byte 1.
 
-    A command's 0xAA acknowledgment, which may precede the response, is not
-    matched: its value field holds zero on a read and the written value on a
-    write.
+    The reply also has the command's id at byte 4. A command's acknowledgment
+    (Magic.ACKNOWLEDGE), which may precede the response, is not matched: its value
+    field holds zero on a read and the written value on a write.
     """
 
     def matches(data: bytes) -> bool:
         return (
             len(data) >= 0x0C
-            and data[0x00] == 0xBB
+            and data[0x00] == Magic.RESPONSE
             and data[0x01] == opcode
             and data[0x04] == parameter
         )
@@ -147,7 +148,7 @@ def _parameter_response_matcher(opcode: int, parameter: int) -> Callable[[bytes]
 def _poll_response_matcher(
     opcode: int, subtype: int | None = None
 ) -> Callable[[bytes], bool]:
-    """Match the 0xBB frame answering one status poll.
+    """Match the Magic.RESPONSE frame answering one status poll.
 
     An answer carries the polled opcode in byte[1] and declares its own status
     type in byte[4], which the poll compares against the one it asked for.
@@ -162,7 +163,7 @@ def _poll_response_matcher(
     type in byte[4] rather than a status type, so it matches on the opcode
     alone; an acknowledgment carries back the request's own byte[4], which is
     zero for that command and reads as a lock operation record, so requiring
-    the 0xBB frame keeps an acknowledgment from being returned as a record.
+    the Magic.RESPONSE frame keeps an acknowledgment from being returned as a record.
     """
 
     def matches(data: bytes) -> bool:
@@ -172,7 +173,7 @@ def _poll_response_matcher(
             # matcher's own floor, for a caller with no session behind it, and
             # it covers the highest byte the match reads, the subtype at 0x04.
             len(data) > 0x04
-            and data[0x00] == 0xBB
+            and data[0x00] == Magic.RESPONSE
             and data[0x01] == opcode
             and (subtype is None or data[0x04] == subtype)
         )
@@ -202,7 +203,7 @@ KEYCODE_CREDENTIAL_PIN = 0x00
 # The value of LockCred.ALL, the credential type set_keycode_schedule sends by default.
 KEYCODE_CREDENTIAL_ALL = 0xFF
 KEYCODE_MAX_SLOT = 0xFFFF
-# Result code of a 0xBB op-response or keycode result.
+# Result code of a Magic.RESPONSE op-response or keycode result.
 RESULT_BYTE = 0x0F
 
 
@@ -237,9 +238,10 @@ def _keycode_digits(key: bytes | bytearray) -> str:
 def _keycode_reply_matcher(
     command: bytearray, fields: tuple[slice, ...] | None = None
 ) -> Callable[[bytes], bool]:
-    """Match a keycode command's 0xBB reply on the fields in _KEYCODE_REPLY_FIELDS.
+    """Match a keycode command's Magic.RESPONSE reply on the opcode's fields.
 
-    fields replaces the opcode's entry.
+    The opcode's fields are in _KEYCODE_REPLY_FIELDS. fields replaces the opcode's
+    entry.
     """
     matches_reply = _operation_response_matcher(command[0x01])
     if fields is None:
@@ -349,7 +351,7 @@ def validate_unity_parameter_value(value: int) -> None:
 
 
 def _ack_matcher(opcode: int, operation_byte: int) -> Callable[[bytes], bool]:
-    """Match the acknowledgment (0xAA + opcode + operation byte) of a command.
+    """Match a command's acknowledgment (Magic.ACKNOWLEDGE + opcode + operation byte).
 
     The operation byte tells a securemode acknowledgment from a plain lock's.
     """
@@ -357,7 +359,7 @@ def _ack_matcher(opcode: int, operation_byte: int) -> Callable[[bytes], bool]:
     def _matches(data: bytes) -> bool:
         return (
             len(data) > 0x04
-            and data[0x00] == 0xAA
+            and data[0x00] == Magic.ACKNOWLEDGE
             and data[0x01] == opcode
             and data[0x04] == operation_byte
         )
@@ -366,23 +368,34 @@ def _ack_matcher(opcode: int, operation_byte: int) -> Callable[[bytes], bool]:
 
 
 def _operation_response_matcher(opcode: int) -> Callable[[bytes], bool]:
-    """Match the 0xBB result frame for opcode; the floor admits the result byte.
+    """Match the Magic.RESPONSE result frame for opcode.
 
-    The operation byte is not matched: a securemode command carries 0x04 there
-    and its op-response carries 0x00.
+    The floor admits the result byte. The operation byte is not matched: a
+    securemode command has 0x04 there and its op-response has 0x00.
     """
 
     def _matches(data: bytes) -> bool:
-        return len(data) > RESULT_BYTE and data[0x00] == 0xBB and data[0x01] == opcode
+        return (
+            len(data) > RESULT_BYTE
+            and data[0x00] == Magic.RESPONSE
+            and data[0x01] == opcode
+        )
 
     return _matches
 
 
 def _first_reply_matcher(opcode: int) -> Callable[[bytes], bool]:
-    """Match an 0xAA or 0xBB frame whose byte 1 is opcode, whatever byte 4 holds."""
+    """Match a Magic.ACKNOWLEDGE or Magic.RESPONSE frame whose byte 1 is opcode.
+
+    Byte 4 is not matched, whatever it holds.
+    """
 
     def _matches(data: bytes) -> bool:
-        return len(data) > 0x01 and data[0x00] in (0xAA, 0xBB) and data[0x01] == opcode
+        return (
+            len(data) > 0x01
+            and data[0x00] in (Magic.ACKNOWLEDGE, Magic.RESPONSE)
+            and data[0x01] == opcode
+        )
 
     return _matches
 
@@ -518,10 +531,13 @@ class Lock:
         raise BleakError(f"Missing characteristic {char_uuid}")
 
     def _parse_state(self, state: bytes) -> Iterable[LockStateValue] | None:
-        if state[0] in (0xAA, 0xBB) and state[1] in NO_STATE_OPCODES:
+        if (
+            state[0] in (Magic.ACKNOWLEDGE, Magic.RESPONSE)
+            and state[1] in NO_STATE_OPCODES
+        ):
             return ()  # Answered to the waiting command; carries no state
-        if state[0] == 0xBB:
-            # Op-response for LOCK/UNLOCK (0xBB + 0x0A/0x0B), emitted when the
+        if state[0] == Magic.RESPONSE:
+            # Op-response for LOCK/UNLOCK (Magic.RESPONSE + 0x0A/0x0B), emitted when the
             # motor stops. The operation result is byte[15]: 0x00 = success,
             # any non-zero = failure (0x1E-0x23 = MECH_* motor stall / jam).
             if (
@@ -565,9 +581,10 @@ class Lock:
                 # Any other status type holds no lock state, so the reply
                 # publishes nothing; the call waiting for it returns its value.
                 return ()
-        elif state[0] == 0xAA:
+        elif state[0] == Magic.ACKNOWLEDGE:
             if state[1] in (Commands.UNLOCK.value, Commands.LOCK.value):
-                return ()  # Operation ack; state arrives in the 0xBB op-response
+                # Operation ack; state arrives in the Magic.RESPONSE op-response
+                return ()
         return None
 
     def _internal_state_callback(self, state: bytes) -> None:

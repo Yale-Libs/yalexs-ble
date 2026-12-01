@@ -24,6 +24,7 @@ from .const import (
     WRITE_CHARACTERISTIC,
     Commands,
     ExchangeTimes,
+    Magic,
     OperationError,
 )
 
@@ -219,7 +220,7 @@ class Session:
 
     def build_command(self, opcode: int) -> bytearray:
         cmd = bytearray(RESPONSE_FRAME_LEN)
-        cmd[0x00] = 0xEE
+        cmd[0x00] = Magic.COMMAND
         cmd[0x01] = opcode
         cmd[0x10] = 0x02
         return cmd
@@ -241,7 +242,7 @@ class Session:
                 f"in frame {response.hex()}"
             )
 
-        if response[0x00] != 0xBB and response[0x00] != 0xAA:
+        if response[0x00] != Magic.RESPONSE and response[0x00] != Magic.ACKNOWLEDGE:
             raise ResponseError(f"Incorrect flag in response: {response[0x00]}")
 
     async def _write(
@@ -390,9 +391,9 @@ class Session:
             decrypted_data
         ):
             # A valid frame, but not the answer this command is waiting for
-            # (for example the 0xAA acknowledgment that precedes a settings response).
-            # It has already been passed to the state callback above; keep the
-            # future armed for the real answer.
+            # (for example the acknowledgment (Magic.ACKNOWLEDGE) that precedes
+            # a settings response). It has already been passed to the state
+            # callback above; keep the future armed for the real answer.
             _LOGGER.debug(
                 "%s: Response is not the awaited frame, waiting for next one",
                 self.name,
