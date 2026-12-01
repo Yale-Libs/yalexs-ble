@@ -7,6 +7,7 @@
 installation
 usage
 options
+lease
 ```
 
 ```{toctree}
