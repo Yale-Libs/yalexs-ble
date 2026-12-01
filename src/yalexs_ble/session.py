@@ -270,7 +270,7 @@ class Session:
                 f"in frame {response.hex()}"
             )
 
-        if response[0x00] != Magic.RESPONSE and response[0x00] != Magic.ACKNOWLEDGE:
+        if response[0x00] not in (Magic.RESPONSE, Magic.ACKNOWLEDGE):
             raise ResponseError(f"Incorrect flag in response: {response[0x00]}")
 
     def _disarm_wait(self) -> asyncio.Future[bytes] | None:

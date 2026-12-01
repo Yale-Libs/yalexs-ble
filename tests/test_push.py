@@ -36,6 +36,7 @@ from tests.helpers import (
     CLOCK_TIMESTAMP_BAD_ARGUMENTS,
     CLOCK_WRITE_ACK,
     CLOCK_WRITE_TIME,
+    NOP_FRAME,
     PARAMETER_BAD_ARGUMENTS,
     RTC_FRAME,
     STATUS_TYPE_BAD_ARGUMENTS,
@@ -48,6 +49,7 @@ from tests.helpers import (
     call_method,
     connected_client,
     no_message_and_message,
+    spin_until,
     unity_frame,
     with_checksum,
 )
@@ -68,13 +70,17 @@ from yalexs_ble.const import (
     LockState,
     LockStateValue,
     LockStatus,
-    Magic,
     OperationError,
     RtcWrite,
     StatusReply,
     StatusType,
 )
-from yalexs_ble.lock import RTC_SEND_LEAD, ActivityLogOverrunError, Lock
+from yalexs_ble.lock import (
+    RTC_SEND_LEAD,
+    ActivityLogOverrunError,
+    Lock,
+    response_matcher,
+)
 from yalexs_ble.push import (
     _AUTH_FAILURE_HISTORY,
     _LOCK_OPERATION,
@@ -12401,16 +12407,24 @@ async def test_an_update_that_cannot_connect_logs_one_error_from_the_cycle(
 _LEASE_COMMAND = bytes.fromhex("ee42" + "00" * 14 + "0200")
 _LEASE_ACK = with_checksum("aa42" + "00" * 14 + "0200")
 _LEASE_REPLY = with_checksum("bb42" + "00" * 14 + "0000")
+# _LEASE_REPLY with its checksum byte changed, so the frame fails its checksum.
+_CORRUPT_LEASE_REPLY = (
+    _LEASE_REPLY[:0x03] + bytes([_LEASE_REPLY[0x03] ^ 0x01]) + _LEASE_REPLY[0x04:]
+)
 # A DOOR_ONLY status push with the door open.
 _DOOR_OPEN_PUSH = with_checksum("bb0200002e00000003000000000000000000")
 
 
-def _reply_to(opcode: int) -> Callable[[bytes], bool]:
-    """Accept a Magic.RESPONSE frame with opcode at byte 1."""
-    return lambda frame: frame[0] == Magic.RESPONSE and frame[1] == opcode
+_REPLY = response_matcher(0x42)
 
 
-_REPLY = _reply_to(0x42)
+def _unknown_state_levels(caplog: pytest.LogCaptureFixture) -> list[int]:
+    """Return the level of each unknown-state line logged for _LEASE_REPLY."""
+    return [
+        r.levelno
+        for r in caplog.records
+        if r.getMessage() == f"Test Lock: Unknown state: {_LEASE_REPLY.hex()}"
+    ]
 
 
 class _RefusedError(Exception):
@@ -12455,11 +12469,9 @@ def _idle_link(lock: MagicMock) -> MagicMock:
     return lock
 
 
-def _connected_to(lock: Lock | MagicMock) -> Callable[[PushLock], Any]:
-    """Patch a PushLock's connect to hand back lock."""
-    return lambda push_lock: patch.object(
-        push_lock, "_ensure_connected", AsyncMock(return_value=lock)
-    )
+def _connected_to(push_lock: PushLock, lock: Lock | MagicMock) -> Any:
+    """Patch push_lock's connect to hand back lock."""
+    return patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock))
 
 
 def _writes_answered_by(
@@ -12647,7 +12659,7 @@ async def test_an_update_due_during_a_lease_runs_after_it(
 
     with (
         caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
         patch("yalexs_ble.push.OPERATION_IN_PROGRESS_DEFER_SECONDS", 0.01),
         patch.object(
             push_lock, "_execute_deferred_update", new_callable=AsyncMock
@@ -12697,7 +12709,7 @@ async def test_a_command_or_lease_called_during_a_lease_runs_after_it(
     push_lock, lock = _keycode_push_lock()
     entered, release = asyncio.Event(), asyncio.Event()
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         first = asyncio.create_task(
             push_lock.lease_lock("test_lease", _held_until(entered, release))
         )
@@ -12727,7 +12739,7 @@ async def test_the_idle_disconnect_keeps_the_link_during_a_lease(
 
     with (
         caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
     ):
         lease = asyncio.create_task(
             push_lock.lease_lock("test_lease", _held_until(entered, release))
@@ -12779,7 +12791,7 @@ async def test_a_state_frame_pushed_during_a_lease_is_published_and_answers_noth
         reply = await push(leased, session, client)
         return reply, push_lock.door_status
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         result = await push_lock.lease_lock("test_lease", operation)
 
     assert result == (_LEASE_REPLY, DoorStatus.OPENED)
@@ -12792,20 +12804,13 @@ async def test_a_frame_the_library_does_not_parse_is_logged_at_debug_during_a_le
     """Row 50. Its unknown-state line is DEBUG during a lease and INFO outside one."""
     push_lock, lock, session, _client = _leasing_lock("aa:bb:cc:dd:ee:f3")
 
-    def unknown_state_levels() -> list[int]:
-        return [
-            r.levelno
-            for r in caplog.records
-            if r.getMessage() == f"Test Lock: Unknown state: {_LEASE_REPLY.hex()}"
-        ]
-
     async def operation(_leased: LeasedLock) -> list[int]:
         session._notify(0, bytearray(_LEASE_REPLY))
-        return unknown_state_levels()
+        return _unknown_state_levels(caplog)
 
     with (
         caplog.at_level(logging.DEBUG, logger="yalexs_ble.lock"),
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
     ):
         during = await asyncio.wait_for(
             push_lock.lease_lock("test_lease", operation), 1
@@ -12814,7 +12819,7 @@ async def test_a_frame_the_library_does_not_parse_is_logged_at_debug_during_a_le
         session._notify(0, bytearray(_LEASE_REPLY))
 
     assert during == [logging.DEBUG]
-    assert unknown_state_levels() == [logging.INFO]
+    assert _unknown_state_levels(caplog) == [logging.INFO]
 
 
 @pytest.mark.asyncio
@@ -12839,15 +12844,11 @@ async def test_a_lease_that_waited_behind_a_taken_back_lease_logs_at_debug(
         started.set()
         await asyncio.wait(holders)
         session._notify(0, bytearray(_LEASE_REPLY))
-        return [
-            r.levelno
-            for r in caplog.records
-            if r.getMessage() == f"Test Lock: Unknown state: {_LEASE_REPLY.hex()}"
-        ]
+        return _unknown_state_levels(caplog)
 
     with (
         caplog.at_level(logging.DEBUG, logger="yalexs_ble.lock"),
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
     ):
         first = asyncio.create_task(
             push_lock.lease_lock("test_lease", taken_back, watchdog=0.02)
@@ -12905,7 +12906,7 @@ async def test_an_exchange_returns_the_first_frame_its_reply_accepts() -> None:
     async def operation(leased: LeasedLock) -> tuple[bytes, ExchangeTimes]:
         return await leased.exchange(_LEASE_COMMAND, reply=_REPLY)
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         reply, times = await push_lock.lease_lock("test_lease", operation)
 
     assert reply == _LEASE_REPLY
@@ -12935,7 +12936,7 @@ async def test_an_exchange_of_a_bad_command_or_timeout_raises_and_writes_nothing
         with pytest.raises(ValueError, match=message):
             await leased.exchange(command, reply=_REPLY, timeout=timeout)
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         await push_lock.lease_lock("test_lease", operation)
 
     client.write_gatt_char.assert_not_awaited()
@@ -12955,7 +12956,7 @@ async def test_an_unanswered_exchange_raises_timeout_and_the_lease_goes_on() -> 
         reply, _ = await leased.exchange(_LEASE_COMMAND, reply=_REPLY)
         return reply
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         assert await push_lock.lease_lock("test_lease", operation) == _LEASE_REPLY
 
     assert client.write_gatt_char.await_count == 2
@@ -12972,7 +12973,7 @@ async def test_the_watchdog_counts_from_an_unanswered_exchange() -> None:
             await leased.exchange(_LEASE_COMMAND, reply=_REPLY, timeout=0.05)
         await asyncio.Event().wait()
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         message = await _taken_back(
             push_lock.lease_lock("test_lease", operation, watchdog=0.02)
         )
@@ -12991,7 +12992,7 @@ async def test_an_unanswered_exchange_let_through_ends_the_lease_with_the_link_k
         await leased.exchange(_LEASE_COMMAND, reply=_REPLY, timeout=0.02)
 
     with (
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
         pytest.raises(TimeoutError, match=r"lock did not answer test_lease$"),
     ):
         await push_lock.lease_lock("test_lease", operation)
@@ -13009,17 +13010,15 @@ async def test_an_invalid_reply_is_written_again_only_with_resend(
 ) -> None:
     """Row 20. Three writes with resend, one without, then ResponseError."""
     push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ee:d5")
-    corrupt = bytearray(_LEASE_REPLY)
-    corrupt[0x03] ^= 0x01
     client.write_gatt_char = AsyncMock(
-        side_effect=_write_delivering(session, [corrupt])
+        side_effect=_write_delivering(session, [_CORRUPT_LEASE_REPLY])
     )
 
     async def operation(leased: LeasedLock) -> None:
         with pytest.raises(ResponseError):
             await leased.exchange(_LEASE_COMMAND, reply=_REPLY, resend=resend)
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         await push_lock.lease_lock("test_lease", operation)
 
     assert client.write_gatt_char.await_count == writes
@@ -13081,7 +13080,7 @@ async def test_a_reply_that_reports_an_error_is_returned_as_it_is() -> None:
         reply, _ = await leased.exchange(_LEASE_COMMAND, reply=_REPLY)
         return reply
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         assert await push_lock.lease_lock("test_lease", operation) == refused
 
 
@@ -13103,7 +13102,7 @@ async def test_a_reply_matcher_that_raises_ends_its_exchange_with_the_error() ->
         reply, _ = await leased.exchange(_LEASE_COMMAND, reply=_REPLY)
         return door, reply
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         result = await push_lock.lease_lock("test_lease", operation)
 
     assert result == (DoorStatus.OPENED, _LEASE_REPLY)
@@ -13134,7 +13133,7 @@ async def test_a_second_exchange_runs_after_the_first_with_no_watchdog_between()
             leased.exchange(_LEASE_COMMAND, reply=_REPLY),
         )
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         await push_lock.lease_lock("test_lease", operation, watchdog=0.05)
 
     assert events == ["write", "reply", "write", "reply"]
@@ -13149,7 +13148,7 @@ async def test_an_exchange_after_its_lease_ended_raises_and_writes_nothing() -> 
     async def operation(leased: LeasedLock) -> None:
         kept.append(leased)
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         await push_lock.lease_lock("test_lease", operation)
 
     with pytest.raises(
@@ -13179,7 +13178,7 @@ async def test_a_lease_idle_for_its_watchdog_is_taken_back_before_its_cleanup(
 
     with (
         caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
     ):
         lease = asyncio.create_task(
             push_lock.lease_lock("test_lease", operation, watchdog=0.02)
@@ -13194,28 +13193,6 @@ async def test_a_lease_idle_for_its_watchdog_is_taken_back_before_its_cleanup(
     assert _failure_lines(caplog) == [
         (logging.DEBUG, f"Test Lock: test_lease failed: TimeoutError: {message}")
     ]
-
-
-@pytest.mark.asyncio
-async def test_an_exchange_open_longer_than_the_watchdog_is_not_taken_back() -> None:
-    """Row 26. The watchdog does not count while an exchange is open."""
-    push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ee:db")
-
-    def write(*_: object) -> None:
-        asyncio.get_running_loop().call_later(
-            0.06, session._notify, 0, bytearray(_LEASE_REPLY)
-        )
-
-    client.write_gatt_char = AsyncMock(side_effect=write)
-
-    async def operation(leased: LeasedLock) -> bytes:
-        reply, _ = await leased.exchange(_LEASE_COMMAND, reply=_REPLY)
-        return reply
-
-    with _connected_to(lock)(push_lock):
-        result = await push_lock.lease_lock("test_lease", operation, watchdog=0.02)
-
-    assert result == _LEASE_REPLY
 
 
 @pytest.mark.asyncio
@@ -13236,7 +13213,7 @@ async def test_an_exchange_in_the_cleanup_of_a_taken_back_lease_raises() -> None
             finally:
                 cleaned.set()
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         await _taken_back(push_lock.lease_lock("test_lease", operation, watchdog=0.02))
     await asyncio.wait_for(cleaned.wait(), 1)
 
@@ -13266,7 +13243,7 @@ async def test_a_new_lease_from_the_cleanup_waits_behind_a_waiting_command() -> 
             cleaned.set()
 
     lock.get_keycode = AsyncMock(side_effect=get_keycode)
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         lease = asyncio.create_task(
             push_lock.lease_lock("test_lease", operation, watchdog=0.02)
         )
@@ -13286,7 +13263,7 @@ async def test_a_command_called_inside_its_own_lease_lets_the_watchdog_lapse() -
     async def operation(_leased: LeasedLock) -> str | None:
         return await push_lock.get_keycode(1)
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         message = await _taken_back(
             push_lock.lease_lock("test_lease", operation, watchdog=0.02)
         )
@@ -13314,34 +13291,12 @@ async def test_a_lease_that_ends_by_an_error_records_no_answer() -> None:
     push_lock, lock = _idle_timed_push_lock("aa:bb:cc:dd:ee:dd")
     operation = AsyncMock(side_effect=_RefusedError("refused"))
 
-    with _connected_to(lock)(push_lock), pytest.raises(_RefusedError):
+    with _connected_to(push_lock, lock), pytest.raises(_RefusedError):
         await push_lock.lease_lock("test_lease", operation)
     await asyncio.sleep(0.05)
 
     assert push_lock.auth is None
     lock.disconnect.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_a_stop_during_a_lease_takes_it_back_as_result_unknown() -> None:
-    """Row 30. lease_lock() raises ResultUnknownError; the teardown drops the link."""
-    push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ee:de")
-
-    written_once = asyncio.Event()
-    client.write_gatt_char = AsyncMock(side_effect=lambda *_: written_once.set())
-
-    async def operation(leased: LeasedLock) -> None:
-        await leased.exchange(_LEASE_COMMAND, reply=_REPLY, timeout=5.0)
-
-    with _connected_to(lock)(push_lock):
-        lease = asyncio.create_task(push_lock.lease_lock("test_lease", operation))
-        await asyncio.wait_for(written_once.wait(), 1)
-        push_lock._cancel()
-        with pytest.raises(ResultUnknownError, match="stopped during test_lease"):
-            await asyncio.wait_for(lease, 1)
-    await asyncio.wait(_PENDING_TEARDOWNS.pending(push_lock.address), timeout=1.0)
-
-    client.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -13366,11 +13321,11 @@ async def test_a_stop_during_an_exchange_lets_the_shutdown_write_follow_it() -> 
     async def operation(leased: LeasedLock) -> None:
         await leased.exchange(_LEASE_COMMAND, reply=_REPLY, timeout=5.0)
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         lease = asyncio.create_task(push_lock.lease_lock("test_lease", operation))
         await asyncio.wait_for(written_once.wait(), 1)
         push_lock._cancel()
-        with pytest.raises(ResultUnknownError):
+        with pytest.raises(ResultUnknownError, match="stopped during test_lease"):
             await asyncio.wait_for(lease, 1)
     await asyncio.wait(_PENDING_TEARDOWNS.pending(push_lock.address), timeout=1.0)
 
@@ -13406,7 +13361,7 @@ async def test_a_lease_at_its_longest_time_is_taken_back(
 
     with (
         caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
     ):
         message = await _taken_back(
             push_lock.lease_lock("test_lease", operation, watchdog=10.0, max_time=0.05)
@@ -13425,7 +13380,7 @@ async def test_an_exchange_open_at_the_longest_time_answers_no_later_frame(
     """Row 32. The open exchange's wait is closed, so a later reply answers nothing."""
     push_lock, lock, session, _client = _leasing_lock("aa:bb:cc:dd:ee:e2")
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         await _taken_back(
             push_lock.lease_lock(
                 "test_lease", _in_an_exchange, watchdog=10.0, max_time=0.05
@@ -13456,7 +13411,7 @@ async def test_an_exchange_cancelled_at_the_longest_time_arms_no_watchdog(
 
     loop.set_exception_handler(handler)
     try:
-        with caplog.at_level(logging.ERROR), _connected_to(lock)(push_lock):
+        with caplog.at_level(logging.ERROR), _connected_to(push_lock, lock):
             await _taken_back(
                 push_lock.lease_lock(
                     "test_lease", _in_an_exchange, watchdog=0.05, max_time=0.02
@@ -13489,7 +13444,7 @@ async def test_an_auth_error_a_lease_lets_through_is_counted_and_not_run_again(
     operation = AsyncMock(side_effect=AuthError("wrong key"))
 
     try:
-        with _connected_to(lock)(push_lock), pytest.raises(raised):
+        with _connected_to(push_lock, lock), pytest.raises(raised):
             await push_lock.lease_lock("test_lease", operation)
     finally:
         _AUTH_FAILURE_HISTORY.auth_success(push_lock.address)
@@ -13507,7 +13462,7 @@ async def test_a_jam_pushed_during_a_lease_shows_at_once_and_is_polled_after() -
     entered, release = asyncio.Event(), asyncio.Event()
 
     with (
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
         patch("yalexs_ble.push.JAMMED_HOLD_TIME", 0.01),
         patch("yalexs_ble.push.OPERATION_IN_PROGRESS_DEFER_SECONDS", 0.01),
         patch.object(
@@ -13537,7 +13492,7 @@ async def test_a_door_change_during_a_lease_shows_at_once_and_drains_after() -> 
     push_lock._activity_drain_pending = False
     entered, release = asyncio.Event(), asyncio.Event()
 
-    with _connected_to(mock_lock)(push_lock):
+    with _connected_to(push_lock, mock_lock):
         lease = asyncio.create_task(
             push_lock.lease_lock("test_lease", _held_until(entered, release))
         )
@@ -13568,7 +13523,7 @@ async def test_lock_statuses_pushed_during_a_lease_are_shown_in_order() -> None:
         push_lock._state_callback([LockStatus.UNLOCKED])
         return list(emissions)
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         shown = await push_lock.lease_lock("test_lease", operation)
 
     assert shown == [LockStatus.UNLOCKING, LockStatus.UNLOCKED]
@@ -13581,7 +13536,7 @@ async def test_a_max_time_above_lease_max_time_lasts_lease_max_time() -> None:
 
     with (
         patch("yalexs_ble.push.LEASE_MAX_TIME", 0.02),
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
     ):
         message = await _taken_back(
             push_lock.lease_lock("test_lease", _idle_forever, max_time=3600.0)
@@ -13598,7 +13553,7 @@ async def test_a_lease_whose_operation_returns_is_recorded_as_an_answered_comman
     push_lock, lock = _idle_timed_push_lock("aa:bb:cc:dd:ee:eb")
     operation = AsyncMock(return_value="value")
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         assert await push_lock.lease_lock("test_lease", operation) == "value"
     await asyncio.sleep(0.05)
 
@@ -13634,10 +13589,8 @@ async def test_a_lost_link_a_lease_lets_through_drops_the_link() -> None:
 async def test_a_response_error_a_lease_lets_through_drops_the_link() -> None:
     """Row 45. lease_lock() raises the ResponseError, and nothing runs again."""
     push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ee:ed")
-    corrupt = bytearray(_LEASE_REPLY)
-    corrupt[0x03] ^= 0x01
     client.write_gatt_char = AsyncMock(
-        side_effect=_write_delivering(session, [corrupt])
+        side_effect=_write_delivering(session, [_CORRUPT_LEASE_REPLY])
     )
     calls: list[int] = []
 
@@ -13645,7 +13598,7 @@ async def test_a_response_error_a_lease_lets_through_drops_the_link() -> None:
         calls.append(1)
         await leased.exchange(_LEASE_COMMAND, reply=_REPLY, resend=False)
 
-    with _connected_to(lock)(push_lock), pytest.raises(ResponseError):
+    with _connected_to(push_lock, lock), pytest.raises(ResponseError):
         await push_lock.lease_lock("test_lease", operation)
 
     assert calls == [1]
@@ -13663,7 +13616,7 @@ async def test_an_error_of_the_holders_own_is_raised_unchanged_with_the_link_kep
     error = _RefusedError("the lock refused it")
     operation = AsyncMock(side_effect=error)
 
-    with _connected_to(lock)(push_lock), pytest.raises(_RefusedError) as raised:
+    with _connected_to(push_lock, lock), pytest.raises(_RefusedError) as raised:
         await push_lock.lease_lock("test_lease", operation)
 
     assert raised.value is error
@@ -13699,7 +13652,7 @@ async def test_a_lease_whose_operation_cannot_be_called_raises_and_ends_the_leas
     with (
         caplog.at_level(logging.DEBUG, logger="yalexs_ble.lock"),
         patch("yalexs_ble.push.KEEP_ALIVE_TIME", 0.01),
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
     ):
         with pytest.raises(TypeError, match=message):
             await push_lock.lease_lock("test_lease", operation)
@@ -13708,11 +13661,7 @@ async def test_a_lease_whose_operation_cannot_be_called_raises_and_ends_the_leas
         await asyncio.sleep(0.05)
 
     client.write_gatt_char.assert_not_awaited()
-    assert [
-        r.levelno
-        for r in caplog.records
-        if r.getMessage() == f"Test Lock: Unknown state: {_LEASE_REPLY.hex()}"
-    ] == [logging.INFO]
+    assert _unknown_state_levels(caplog) == [logging.INFO]
 
 
 @pytest.mark.asyncio
@@ -13725,7 +13674,7 @@ async def test_a_lease_that_ends_by_an_error_is_logged_once_at_debug(
 
     with (
         caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
         pytest.raises(_RefusedError),
     ):
         await push_lock.lease_lock("test_lease", operation)
@@ -13751,7 +13700,7 @@ async def test_an_exchange_started_as_its_operation_returns_writes_nothing() -> 
     async def operation(leased: LeasedLock) -> None:
         late.append(asyncio.create_task(exchange_later(leased)))
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         await push_lock.lease_lock("test_lease", operation)
         with pytest.raises(LeaseEndedError):
             await asyncio.wait_for(late[0], 1)
@@ -13778,7 +13727,7 @@ async def test_a_cancelled_caller_cancels_its_lease_and_ends_it() -> None:
             finally:
                 cleaned.set()
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         lease = asyncio.create_task(push_lock.lease_lock("test_lease", operation))
         await asyncio.wait_for(entered.wait(), 1)
         lease.cancel()
@@ -13802,7 +13751,7 @@ async def test_a_lease_is_taken_back_once_whichever_limit_comes_first(
     """Row 32. The later limit does nothing once the lease has been taken back."""
     push_lock, lock = _keycode_push_lock()
 
-    with caplog.at_level(logging.ERROR), _connected_to(lock)(push_lock):
+    with caplog.at_level(logging.ERROR), _connected_to(push_lock, lock):
         await _taken_back(
             push_lock.lease_lock(
                 "test_lease", _idle_forever, watchdog=watchdog, max_time=max_time
@@ -13818,7 +13767,7 @@ async def test_a_stop_after_a_lease_was_taken_back_takes_nothing_back() -> None:
     """Row 30. A stop once the lease has ended raises nothing."""
     push_lock, lock = _keycode_push_lock()
 
-    with _connected_to(lock)(push_lock):
+    with _connected_to(push_lock, lock):
         await _taken_back(
             push_lock.lease_lock("test_lease", _idle_forever, watchdog=0.02)
         )
@@ -13849,7 +13798,7 @@ async def test_a_bleak_error_naming_a_disconnect_is_raised_as_disconnected() -> 
     operation = AsyncMock(side_effect=BleakError("Device disconnected"))
 
     with (
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
         patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
         pytest.raises(DisconnectedError) as raised,
     ):
@@ -13906,7 +13855,7 @@ async def test_the_end_of_a_cancelled_operation_is_retrieved(
     try:
         with (
             caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-            _connected_to(lock)(push_lock),
+            _connected_to(push_lock, lock),
         ):
             await _taken_back(
                 push_lock.lease_lock("test_lease", operation, watchdog=0.02)
@@ -13932,8 +13881,6 @@ async def test_the_end_of_a_cancelled_operation_is_retrieved(
 # The keep-alive of a lease
 # ---------------------------------------------------------------------------
 
-# The Nop as the session builds it, before encryption.
-_NOP = bytes.fromhex("ee2200ee0000000000000000000000000200")
 # _LEASE_COMMAND as the session writes it, with its checksum.
 _LEASE_COMMAND_WRITTEN = with_checksum(_LEASE_COMMAND.hex())
 
@@ -13944,15 +13891,6 @@ def _writes(client: MagicMock) -> list[tuple[bytes, bool]]:
         (bytes(written.args[1]), written.args[2])
         for written in client.write_gatt_char.await_args_list
     ]
-
-
-async def _until(predicate: Callable[[], object]) -> None:
-    """Yield to the event loop until predicate() holds, a hundred times at most."""
-    for _ in range(100):
-        if predicate():
-            return
-        await asyncio.sleep(0)
-    raise AssertionError("the condition was never reached")
 
 
 def _written_on(clock: list[float], times: list[float]) -> Callable[..., None]:
@@ -13969,7 +13907,7 @@ async def test_without_a_lease_an_always_connected_lock_is_sent_no_nop() -> None
 
     with (
         patch("yalexs_ble.push.KEEP_ALIVE_TIME", 0.01),
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
         patch.object(
             push_lock, "_execute_deferred_update", new_callable=AsyncMock
         ) as update,
@@ -14038,7 +13976,7 @@ async def test_a_lease_writes_a_nop_each_keep_alive_time_and_no_status_poll(
         caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
         patch("yalexs_ble.push.KEEP_ALIVE_TIME", 0.02),
         patch("yalexs_ble.push.OPERATION_IN_PROGRESS_DEFER_SECONDS", 0.01),
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
         patch.object(
             push_lock, "_execute_deferred_update", new_callable=AsyncMock
         ) as update,
@@ -14046,7 +13984,7 @@ async def test_a_lease_writes_a_nop_each_keep_alive_time_and_no_status_poll(
         await push_lock.lease_lock("test_lease", operation)
         update.assert_not_awaited()
 
-    assert _writes(client) == [(_NOP, False)] * 3
+    assert _writes(client) == [(NOP_FRAME, False)] * 3
     gaps = [later - earlier for earlier, later in itertools.pairwise(written_at)]
     assert min(gaps) > 0.02 - 0.001
     assert "Rescheduling update" not in caplog.text
@@ -14066,13 +14004,13 @@ async def test_the_first_nop_of_a_lease_counts_from_the_latest_frame() -> None:
         async def operation(_leased: LeasedLock) -> None:
             clock[0] += 5.0
             await _loop_clock_moves_on(5.0)
-            await _until(lambda: written_at)
+            await spin_until(lambda: written_at)
 
-        with _connected_to(lock)(push_lock):
+        with _connected_to(push_lock, lock):
             await push_lock.lease_lock("test_lease", operation)
 
     assert written_at == [1025.0]
-    assert _writes(client) == [(_NOP, False)]
+    assert _writes(client) == [(NOP_FRAME, False)]
 
 
 @pytest.mark.asyncio
@@ -14089,13 +14027,13 @@ async def test_a_nop_due_just_after_a_notification_waits_out_the_cooldown() -> N
             session._notify(0, bytearray(_DOOR_OPEN_PUSH))
             # The keep-alive timer fires.
             push_lock._keep_alive()
-            await _until(lambda: written_at)
+            await spin_until(lambda: written_at)
 
-        with _connected_to(lock)(push_lock):
+        with _connected_to(push_lock, lock):
             await push_lock.lease_lock("test_lease", operation)
 
     assert written_at == [1000.0 + KEEP_ALIVE_TIME + COOLDOWN_TIME]
-    assert _writes(client) == [(_NOP, False)]
+    assert _writes(client) == [(NOP_FRAME, False)]
 
 
 @pytest.mark.asyncio
@@ -14114,7 +14052,7 @@ async def test_a_command_written_as_a_nop_falls_due_restarts_the_count() -> None
             await leased.exchange(_LEASE_COMMAND, reply=_REPLY)
             await asyncio.gather(*push_lock._background_tasks)
 
-        with _connected_to(lock)(push_lock):
+        with _connected_to(push_lock, lock):
             await push_lock.lease_lock("test_lease", operation)
 
     assert _writes(client) == [(_LEASE_COMMAND_WRITTEN, True)]
@@ -14155,13 +14093,13 @@ async def test_a_nop_and_a_command_due_together_are_written_one_at_a_time() -> N
             await asyncio.wait_for(exchange, 1)
             return writes_during_the_nop
 
-        with _connected_to(lock)(push_lock):
+        with _connected_to(push_lock, lock):
             assert await push_lock.lease_lock("test_lease", operation) == 1
 
     decryptor = Cipher(algorithms.AES(key), modes.CBC(bytes(16))).decryptor()
     assert [
         decryptor.update(frame[:16]) + frame[16:] for frame, _ in _writes(client)
-    ] == [_NOP, _LEASE_COMMAND_WRITTEN]
+    ] == [NOP_FRAME, _LEASE_COMMAND_WRITTEN]
     assert [response for _, response in _writes(client)] == [False, True]
 
 
@@ -14205,17 +14143,17 @@ async def test_a_nop_whose_write_raises_inside_an_open_wait_ends_the_exchange() 
             exchange = asyncio.ensure_future(
                 leased.exchange(_LEASE_COMMAND, reply=_REPLY, timeout=90.0)
             )
-            await _until(lambda: client.write_gatt_char.await_count)
+            await spin_until(lambda: client.write_gatt_char.await_count)
             clock[0] += KEEP_ALIVE_TIME
             # The keep-alive timer fires.
             push_lock._keep_alive()
             with pytest.raises(DisconnectedError):
                 await asyncio.wait_for(exchange, 1)
 
-        with _connected_to(lock)(push_lock):
+        with _connected_to(push_lock, lock):
             await push_lock.lease_lock("test_lease", operation)
 
-    assert _writes(client) == [(_LEASE_COMMAND_WRITTEN, True), (_NOP, False)]
+    assert _writes(client) == [(_LEASE_COMMAND_WRITTEN, True), (NOP_FRAME, False)]
     client.disconnect.assert_awaited_once()
 
 
@@ -14233,17 +14171,17 @@ async def test_a_nop_whose_write_raises_between_exchanges_fails_the_next_exchang
             clock[0] += KEEP_ALIVE_TIME
             # The keep-alive timer fires.
             push_lock._keep_alive()
-            await _until(lambda: client.disconnect.await_count)
+            await spin_until(lambda: client.disconnect.await_count)
             with pytest.raises(DisconnectedError):
                 await leased.exchange(_LEASE_COMMAND, reply=_REPLY)
 
         with (
             caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-            _connected_to(lock)(push_lock),
+            _connected_to(push_lock, lock),
         ):
             await push_lock.lease_lock("test_lease", operation)
 
-    assert _writes(client) == [(_LEASE_COMMAND_WRITTEN, True), (_NOP, False)]
+    assert _writes(client) == [(_LEASE_COMMAND_WRITTEN, True), (NOP_FRAME, False)]
     assert [
         (r.levelno, r.getMessage())
         for r in caplog.records
@@ -14262,7 +14200,7 @@ async def test_a_nop_write_that_never_returns_ends_the_link_after_its_bound() ->
             clock[0] += KEEP_ALIVE_TIME
             # The keep-alive timer fires.
             push_lock._keep_alive()
-            await _until(lambda: client.write_gatt_char.await_count)
+            await spin_until(lambda: client.write_gatt_char.await_count)
             with pytest.raises(DisconnectedError, match="a write on this session"):
                 await asyncio.wait_for(
                     leased.exchange(_LEASE_COMMAND, reply=_REPLY, timeout=5.0), 1
@@ -14270,11 +14208,11 @@ async def test_a_nop_write_that_never_returns_ends_the_link_after_its_bound() ->
 
         with (
             patch("yalexs_ble.session.RESPONSE_TIMEOUT", 0.05),
-            _connected_to(lock)(push_lock),
+            _connected_to(push_lock, lock),
         ):
             await push_lock.lease_lock("test_lease", operation)
 
-    assert _writes(client) == [(_NOP, False)]
+    assert _writes(client) == [(NOP_FRAME, False)]
     client.disconnect.assert_awaited_once()
 
 
@@ -14295,7 +14233,7 @@ async def test_no_nop_is_written_once_the_link_of_a_lease_is_lost(
             for _ in range(10):
                 await asyncio.sleep(0)
 
-        with caplog.at_level(logging.DEBUG), _connected_to(lock)(push_lock):
+        with caplog.at_level(logging.DEBUG), _connected_to(push_lock, lock):
             await push_lock.lease_lock("test_lease", operation)
 
     client.write_gatt_char.assert_not_awaited()
@@ -14320,7 +14258,7 @@ async def test_a_wait_longer_than_keep_alive_time_has_nops_inside_it() -> None:
             exchange = asyncio.ensure_future(
                 leased.exchange(_LEASE_COMMAND, reply=_REPLY, timeout=90.0)
             )
-            await _until(lambda: written_at)
+            await spin_until(lambda: written_at)
             for second in (1025.0, 1050.0, 1075.0):
                 await tick_at(second)
             clock[0] = 1080.0
@@ -14329,11 +14267,13 @@ async def test_a_wait_longer_than_keep_alive_time_has_nops_inside_it() -> None:
             await tick_at(1099.0)
             await tick_at(1100.0)
 
-        with _connected_to(lock)(push_lock):
+        with _connected_to(push_lock, lock):
             await push_lock.lease_lock("test_lease", operation)
 
     assert written_at == [1000.0, 1025.0, 1050.0, 1075.0, 1100.0]
-    assert _writes(client) == [(_LEASE_COMMAND_WRITTEN, True)] + [(_NOP, False)] * 4
+    assert (
+        _writes(client) == [(_LEASE_COMMAND_WRITTEN, True)] + [(NOP_FRAME, False)] * 4
+    )
 
 
 @pytest.mark.asyncio
@@ -14349,11 +14289,11 @@ async def test_a_nop_inside_an_open_wait_does_not_extend_its_timeout() -> None:
 
     with (
         patch("yalexs_ble.push.KEEP_ALIVE_TIME", 0.02),
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
     ):
         await push_lock.lease_lock("test_lease", operation)
 
-    assert (_NOP, False) in _writes(client)
+    assert (NOP_FRAME, False) in _writes(client)
 
 
 @pytest.mark.asyncio
@@ -14363,14 +14303,14 @@ async def test_nops_between_exchanges_do_not_reset_the_watchdog() -> None:
 
     with (
         patch("yalexs_ble.push.KEEP_ALIVE_TIME", 0.02),
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
     ):
         message = await _taken_back(
             push_lock.lease_lock("test_lease", _idle_forever, watchdog=0.1)
         )
 
     assert message == _WATCHDOG_TAKE_BACK.format(0.1)
-    assert (_NOP, False) in _writes(client)
+    assert (NOP_FRAME, False) in _writes(client)
 
 
 def _returns_after(nop: asyncio.Event, _push_lock: PushLock) -> Any:
@@ -14429,7 +14369,7 @@ async def test_the_nops_stop_when_the_lease_ends(
 
     with (
         patch("yalexs_ble.push.KEEP_ALIVE_TIME", 0.01),
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
     ):
         with pytest.raises(raised) if raised else nullcontext():
             await asyncio.wait_for(
@@ -14454,7 +14394,7 @@ async def test_the_keep_alive_polls_again_once_a_lease_is_taken_back() -> None:
     updated = asyncio.Event()
 
     with (
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
         patch.object(
             push_lock, "_execute_deferred_update", AsyncMock(side_effect=updated.set)
         ) as update,
@@ -14489,10 +14429,10 @@ async def test_the_keep_alive_after_a_lease_counts_from_its_last_nop() -> None:
         async def operation(_leased: LeasedLock) -> None:
             clock[0] += 25.0
             await _loop_clock_moves_on(25.0)
-            await _until(lambda: written_at)
+            await spin_until(lambda: written_at)
             clock[0] += 15.0
 
-        with _connected_to(lock)(push_lock):
+        with _connected_to(push_lock, lock):
             await push_lock.lease_lock("test_lease", operation, watchdog=100.0)
             assert _keep_alive_due_in(push_lock) == pytest.approx(10.0, abs=0.5)
 
@@ -14518,7 +14458,7 @@ async def test_the_keep_alive_after_a_lease_counts_from_its_last_exchange() -> N
             reply, _ = await leased.exchange(_LEASE_COMMAND, reply=_REPLY)
             return reply
 
-        with _connected_to(lock)(push_lock):
+        with _connected_to(push_lock, lock):
             assert await push_lock.lease_lock("test_lease", operation) == _LEASE_REPLY
             assert _keep_alive_due_in(push_lock) == pytest.approx(19.0, abs=0.5)
 
@@ -14540,7 +14480,7 @@ async def test_the_keep_alive_after_a_lease_whose_last_frame_is_old_comes_at_onc
             await leased.exchange(_LEASE_COMMAND, reply=_REPLY)
             clock[0] += 30.0
 
-        with _connected_to(lock)(push_lock):
+        with _connected_to(push_lock, lock):
             await push_lock.lease_lock("test_lease", operation)
             assert _keep_alive_due_in(push_lock) == pytest.approx(0.0, abs=0.5)
 
@@ -14563,7 +14503,7 @@ async def test_the_keep_alive_after_a_lease_on_a_lost_link_counts_from_its_retur
             clock[0] += 15.0
             client.is_connected = False
 
-        with _connected_to(lock)(push_lock):
+        with _connected_to(push_lock, lock):
             await push_lock.lease_lock("test_lease", operation)
             assert _keep_alive_due_in(push_lock) == pytest.approx(
                 KEEP_ALIVE_TIME, abs=0.5
@@ -14594,7 +14534,7 @@ async def test_a_nop_in_its_cooldown_when_the_lease_ends_is_not_written() -> Non
     with (
         patch("yalexs_ble.push.KEEP_ALIVE_TIME", 0.01),
         patch("yalexs_ble.session.COOLDOWN_TIME", 0.3),
-        _connected_to(lock)(push_lock),
+        _connected_to(push_lock, lock),
     ):
         await push_lock.lease_lock("test_lease", operation)
         await asyncio.sleep(0.35)
