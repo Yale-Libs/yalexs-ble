@@ -72,7 +72,7 @@ from .const import (
     TamperType,
     YaleXSBLEDiscovery,
 )
-from .lock import Lock
+from .lock import Lock, response_matcher
 from .push import ConfigureReport, PushLock
 from .session import (
     AuthError,
@@ -181,6 +181,7 @@ __all__ = [
     "local_name_is_unique",
     "local_name_to_serial",
     "parse_log_event_packet",
+    "response_matcher",
     "serial_to_local_name",
     "unique_id_from_device_adv",
     "unique_id_from_local_name_address",

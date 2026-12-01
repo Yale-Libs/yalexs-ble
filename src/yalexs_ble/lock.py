@@ -24,6 +24,7 @@ from .const import (
     FIRMWARE_REVISION_CHARACTERISTIC,
     MECHANICAL_OPERATION_ERRORS,
     MODEL_NUMBER_CHARACTERISTIC,
+    RESPONSE_FRAME_LEN,
     SERIAL_NUMBER_CHARACTERISTIC,
     VALUE_TO_DOOR_STATUS,
     VALUE_TO_LOCK_STATUS,
@@ -126,6 +127,69 @@ def convert_voltage_to_percentage(voltage: float) -> int:
     return AA_BATTERY_VOLTAGE_MAP[AA_BATTERY_VOLTAGE_LIST[pos]]
 
 
+def response_matcher(
+    opcode: int,
+    *,
+    magic: Magic | tuple[Magic, ...] = Magic.RESPONSE,
+    offset: int | None = None,
+    length: int = 1,
+    value: int | None = None,
+    min_length: int | None = None,
+) -> Callable[[bytes], bool]:
+    """Return a matcher for a frame with magic at byte 0 and opcode at byte 1.
+
+    offset, length and value name one field, read little-endian, that must also equal
+    value. min_length defaults to the bytes the match reads. Raises ValueError for a
+    call formed wrongly.
+    """
+    magics = magic if isinstance(magic, tuple) else (magic,)
+    if (offset is None) != (value is None):
+        raise ValueError(
+            f"Field needs both offset and value: offset {offset}, value {value}"
+        )
+    if offset is None and length != 1:
+        raise ValueError(f"Field length needs offset and value: length {length}")
+    if not 0 <= opcode <= 0xFF:
+        raise ValueError(
+            f"Opcode is not an unsigned one-byte value (0 to 0xFF): {opcode}"
+        )
+    if not magics:
+        raise ValueError(f"Magic tuple is empty: {magic}")
+    if not all(isinstance(member, Magic) for member in magics):
+        raise ValueError(f"Magic is not a Magic member or a tuple of members: {magic}")
+    if length < 1:
+        raise ValueError(f"Field length is below 1: {length}")
+    end = None if offset is None else offset + length
+    least = 0x02 if end is None else max(0x02, end)
+    if offset is not None and not 0 <= offset <= RESPONSE_FRAME_LEN - length:
+        raise ValueError(
+            f"Field outside the frame's {RESPONSE_FRAME_LEN} bytes: "
+            f"offset {offset}, length {length}"
+        )
+    if value is not None and not 0 <= value < 1 << 8 * length:
+        raise ValueError(
+            f"Field value is not an unsigned {length}-byte value "
+            f"(0 to 0x{(1 << 8 * length) - 1:X}): {value}"
+        )
+    if min_length is None:
+        min_length = least
+    elif not least <= min_length <= RESPONSE_FRAME_LEN:
+        raise ValueError(
+            f"Least frame length out of range ({least} to {RESPONSE_FRAME_LEN}): "
+            f"{min_length}"
+        )
+
+    def matches(data: bytes) -> bool:
+        return (
+            len(data) >= min_length
+            and data[0x00] in magics
+            and data[0x01] == opcode
+            and (offset is None or util._bytes_to_int(data[offset:end]) == value)
+        )
+
+    return matches
+
+
 def _parameter_response_matcher(opcode: int, parameter: int) -> Callable[[bytes], bool]:
     """Match the Magic.RESPONSE reply with a command's opcode at byte 1.
 
@@ -133,16 +197,7 @@ def _parameter_response_matcher(opcode: int, parameter: int) -> Callable[[bytes]
     (Magic.ACKNOWLEDGE), which may precede the response, is not matched: its value
     field holds zero on a read and the written value on a write.
     """
-
-    def matches(data: bytes) -> bool:
-        return (
-            len(data) >= 0x0C
-            and data[0x00] == Magic.RESPONSE
-            and data[0x01] == opcode
-            and data[0x04] == parameter
-        )
-
-    return matches
+    return response_matcher(opcode, offset=0x04, value=parameter, min_length=0x0C)
 
 
 def _poll_response_matcher(
@@ -165,20 +220,9 @@ def _poll_response_matcher(
     zero for that command and reads as a lock operation record, so requiring
     the Magic.RESPONSE frame keeps an acknowledgment from being returned as a record.
     """
-
-    def matches(data: bytes) -> bool:
-        return (
-            # The session gates every payload to a full frame ahead of decrypt,
-            # so this length check is unreachable through it. It is the
-            # matcher's own floor, for a caller with no session behind it, and
-            # it covers the highest byte the match reads, the subtype at 0x04.
-            len(data) > 0x04
-            and data[0x00] == Magic.RESPONSE
-            and data[0x01] == opcode
-            and (subtype is None or data[0x04] == subtype)
-        )
-
-    return matches
+    if subtype is None:
+        return response_matcher(opcode, min_length=0x05)
+    return response_matcher(opcode, offset=0x04, value=subtype)
 
 
 # Opcodes whose frames carry no lock state; their results go to the waiting command.
@@ -243,7 +287,7 @@ def _keycode_reply_matcher(
     The opcode's fields are in _KEYCODE_REPLY_FIELDS. fields replaces the opcode's
     entry.
     """
-    matches_reply = _operation_response_matcher(command[0x01])
+    matches_reply = response_matcher(command[0x01], min_length=RESULT_BYTE + 1)
     if fields is None:
         fields = _KEYCODE_REPLY_FIELDS[command[0x01]]
     value: Callable[[bytes | bytearray], object] = (
@@ -355,16 +399,9 @@ def _ack_matcher(opcode: int, operation_byte: int) -> Callable[[bytes], bool]:
 
     The operation byte tells a securemode acknowledgment from a plain lock's.
     """
-
-    def _matches(data: bytes) -> bool:
-        return (
-            len(data) > 0x04
-            and data[0x00] == Magic.ACKNOWLEDGE
-            and data[0x01] == opcode
-            and data[0x04] == operation_byte
-        )
-
-    return _matches
+    return response_matcher(
+        opcode, magic=Magic.ACKNOWLEDGE, offset=0x04, value=operation_byte
+    )
 
 
 def _operation_response_matcher(opcode: int) -> Callable[[bytes], bool]:
@@ -373,15 +410,7 @@ def _operation_response_matcher(opcode: int) -> Callable[[bytes], bool]:
     The floor admits the result byte. The operation byte is not matched: a
     securemode command has 0x04 there and its op-response has 0x00.
     """
-
-    def _matches(data: bytes) -> bool:
-        return (
-            len(data) > RESULT_BYTE
-            and data[0x00] == Magic.RESPONSE
-            and data[0x01] == opcode
-        )
-
-    return _matches
+    return response_matcher(opcode, min_length=RESULT_BYTE + 1)
 
 
 def _first_reply_matcher(opcode: int) -> Callable[[bytes], bool]:
@@ -389,15 +418,7 @@ def _first_reply_matcher(opcode: int) -> Callable[[bytes], bool]:
 
     Byte 4 is not matched, whatever it holds.
     """
-
-    def _matches(data: bytes) -> bool:
-        return (
-            len(data) > 0x01
-            and data[0x00] in (Magic.ACKNOWLEDGE, Magic.RESPONSE)
-            and data[0x01] == opcode
-        )
-
-    return _matches
+    return response_matcher(opcode, magic=(Magic.ACKNOWLEDGE, Magic.RESPONSE))
 
 
 _GETLOG_MATCHER = _poll_response_matcher(Commands.GETLOG.value)
