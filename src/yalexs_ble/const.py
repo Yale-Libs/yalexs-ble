@@ -73,13 +73,24 @@ class Commands(IntEnum):
     KEYCODE_GET = 0x39
 
 
+class Magic(IntEnum):
+    """Byte 0 of a frame, which says what kind of frame it is."""
+
+    COMMAND = 0xEE
+    ACKNOWLEDGE = 0xAA
+    RESPONSE = 0xBB
+    CHECKSUM_ERROR = 0xCC
+
+
 # The log_type at byte 4 of the GETLOG reply that ends the log, the vendor's
 # GetLogError record.
 LOG_TYPE_GET_LOG_ERROR = 0x80
 
 
 class OperationError(IntEnum):
-    """Operation result reported in byte[15] of an op-response (BB 0A/0B).
+    """Operation result reported in byte[15] of an op-response.
+
+    An op-response is Magic.RESPONSE + 0x0A/0x0B.
 
     0x00 = success; any non-zero value is a failure (0x1E-0x23 are the
     MECH_* motor faults, i.e. a stalled motor / jam). Non-mechanical

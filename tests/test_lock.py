@@ -56,6 +56,7 @@ from yalexs_ble.const import (
     LockInfo,
     LockStateValue,
     LockStatus,
+    Magic,
     OpCode,
     OperationError,
     RtcWrite,
@@ -1850,6 +1851,7 @@ def test_an_error_is_reachable_from_the_package_root(error: type[Exception]) -> 
     ("name", "value"),
     [
         ("ExchangeTimes", ExchangeTimes),
+        ("Magic", Magic),
         ("NotRunningError", NotRunningError),
         ("OperationFailedError", OperationFailedError),
         ("ResultUnknownError", ResultUnknownError),
