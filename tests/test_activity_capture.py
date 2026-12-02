@@ -20,9 +20,9 @@ _GET_LOG_ERROR = "bb2d00de800200009aa176a3a8a176a30200"
 # (0x0E) with an RF credential in slot 7 and no credential error.
 _CREDENTIAL_OPERATION = "bb2d00300e51addd6a01070013421f170200"
 # Built GetLog replies with the time stamp 0x12345678: a log_type neither
-# numbering decodes (0x11), a ProductMessage that August's numbering reads as an
-# InvalidCredentialEntry (0x17), a CodeAddedv2 (0x0A), and a KeypadOpen (0x01)
-# with the code 123456.
+# numbering decodes (0x11), a ProductMessage (0x17), which only Yale's numbering
+# decodes as one, a CodeAddedv2 (0x0A), and a KeypadOpen (0x01) with the code
+# 123456.
 _NO_DECODER = "bb2d00e31178563412000000100000000000"
 _PRODUCT_MESSAGE = "bb2d00981778563412341201020304050000"
 _CODE_ADDED_V2 = "bb2d00d40a78563412010240e20100000000"
@@ -46,94 +46,50 @@ def _sydney_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 @pytest.mark.parametrize(
-    ("frame", "log_type", "lock_time", "lag", "decodes"),
+    ("frame", "log_type", "lock_time", "lag", "decoded"),
     [
         (
             _LOCK_OPERATION,
             "0x00",
             _TIME_2056.format(32),
             "-949657231.750",
-            [
-                (
-                    "yale",
-                    "LockOperation(op_code=ONE_TOUCH,current_lock_state=LOCKED,"
-                    f"key_slot=0,time_stamp={_TIME_2056.format(32)},"
-                    "battery_level=5343,temperature=25,"
-                    "battery_level_percent=74)",
-                )
-            ],
+            "LockOperation(op_code=ONE_TOUCH,current_lock_state=LOCKED,"
+            f"key_slot=0,time_stamp={_TIME_2056.format(32)},"
+            "battery_level=5343,temperature=25,battery_level_percent=74)",
         ),
         (
             _CREDENTIAL_OPERATION,
             "0x0E",
             _TIME_2026,
             "-109120.750",
-            [
-                (
-                    "yale",
-                    f"CredentialOperation(time_stamp={_TIME_2026},credential_type=RF,"
-                    "slot=7,credential_error=-,current_lock_state=UNLOCKED,"
-                    "current_door_state=CLOSED,battery_level=5919,"
-                    "battery_level_percent=66)",
-                )
-            ],
+            f"CredentialOperation(time_stamp={_TIME_2026},credential_type=RF,"
+            "slot=7,credential_error=-,current_lock_state=UNLOCKED,"
+            "current_door_state=CLOSED,battery_level=5919,battery_level_percent=66)",
         ),
         (
             _GET_LOG_ERROR,
             "0x80",
             "-",
             "-",
-            [
-                (
-                    "yale",
-                    "GetLogError(error=2,key_slot=0,log_count=0,dirty_bit=0,"
-                    f"dirty_bit_set_time={_TIME_2056.format(26)},"
-                    f"dirty_bit_cleared_time={_TIME_2056.format(40)})",
-                )
-            ],
+            "GetLogError(error=2,key_slot=0,log_count=0,dirty_bit=0,"
+            f"dirty_bit_set_time={_TIME_2056.format(26)},"
+            f"dirty_bit_cleared_time={_TIME_2056.format(40)})",
         ),
-        (_NO_DECODER, "0x11", "-", "-", [("yale", "LogRecord()")]),
-        (
-            _PRODUCT_MESSAGE,
-            "0x17",
-            _TIME_1979,
-            "1487383704.250",
-            [
-                (
-                    "yale",
-                    f"ProductMessage(time_stamp={_TIME_1979},msg_type=4660,"
-                    "data=1:2:3:4:5)",
-                ),
-                (
-                    "august",
-                    f"InvalidCredentialEntry(time_stamp={_TIME_1979},cred_type=UNKNOWN_1234,"
-                    "battery_level=513)",
-                ),
-            ],
-        ),
+        (_NO_DECODER, "0x11", "-", "-", "LogRecord()"),
+        (_PRODUCT_MESSAGE, "0x17", "-", "-", "LogRecord()"),
         (
             _CODE_ADDED_V2,
             "0x0A",
             _TIME_1979,
             "1487383704.250",
-            [
-                (
-                    "yale",
-                    f"CodeAddedv2(time_stamp={_TIME_1979},slot=513,"
-                    "code=000000000001E240)",
-                ),
-                (
-                    "august",
-                    f"CodeAddedv2(time_stamp={_TIME_1979},slot=513,code=123456)",
-                ),
-            ],
+            f"CodeAddedv2(time_stamp={_TIME_1979},slot=513,code=000000000001E240%28123456%29)",
         ),
         (
             _KEYPAD_OPEN,
             "0x01",
             _TIME_1979,
             "1487383704.250",
-            [("yale", f"KeypadOpen(time_stamp={_TIME_1979},keycode=123456FFFFFFFFFF)")],
+            f"KeypadOpen(time_stamp={_TIME_1979},keycode=123456FFFFFFFFFF)",
         ),
     ],
     ids=[
@@ -141,7 +97,7 @@ def _sydney_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         "CredentialOperation",
         "GetLogError",
         "LogRecord",
-        "ProductMessage",
+        "a log_type the brands number differently",
         "CodeAddedv2",
         "KeypadOpen",
     ],
@@ -151,10 +107,10 @@ def test_the_capture_line_splits_on_spaces_into_its_fields_in_order(
     log_type: str,
     lock_time: str,
     lag: str,
-    decodes: list[tuple[str, str]],
+    decoded: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """One debug line per reply; august appears only where the two decodes differ."""
+    """One debug line per reply, with the reply's decode as its record."""
     with (
         caplog.at_level(logging.DEBUG, logger="yalexs_ble.activity_capture"),
         patch(
@@ -186,5 +142,5 @@ def test_the_capture_line_splits_on_spaces_into_its_fields_in_order(
         ("door", "CLOSED"),
         ("backlog", "True"),
         ("raw", frame),
-        *decodes,
+        ("record", decoded),
     ]

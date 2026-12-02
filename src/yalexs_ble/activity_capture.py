@@ -1,4 +1,4 @@
-"""Log each GetLog reply a drain reads, with its decodes.
+"""Log each GetLog reply a drain reads, with its decode.
 
 Each lock's lines are debug lines on the child logger of this module's logger
 named for the lock's Bluetooth address, in lower case without colons, for example
@@ -15,8 +15,8 @@ from datetime import UTC, datetime
 from enum import Enum
 from urllib.parse import quote
 
-from .activity_log import LogRecord, parse_log_event_packet
-from .const import Brand, DoorStatus, LockStatus
+from .activity_log import LogRecord, _parse_log_event_packet
+from .const import DoorStatus, LockStatus
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -30,7 +30,7 @@ def log_record(
     lock: LockStatus,
     door: DoorStatus,
 ) -> None:
-    """Log reply's timing, lock and door status, flag, and both decodes as one line.
+    """Log reply's timing, lock and door status, flag, and its decode as one line.
 
     since_change is the seconds since the last settled lock change, or None.
     """
@@ -38,10 +38,8 @@ def log_record(
     if not logger.isEnabledFor(logging.DEBUG):
         return
     captured = time.time()
-    yale = parse_log_event_packet(reply, Brand.YALE)
-    time_stamp: int | None = getattr(yale, "time_stamp", None)
-    yale_text = _decoded_field(yale)
-    august_text = _decoded_field(parse_log_event_packet(reply, Brand.AUGUST))
+    record = _parse_log_event_packet(reply)
+    time_stamp: int | None = getattr(record, "time_stamp", None)
     fields = [
         ("captured", _time(captured)),
         ("log_type", f"0x{reply[0x04]:02X}"),
@@ -52,10 +50,8 @@ def log_record(
         ("door", door.name),
         ("backlog", str(backlog)),
         ("raw", reply.hex()),
-        ("yale", yale_text),
+        ("record", _decoded_field(record)),
     ]
-    if august_text != yale_text:
-        fields.append(("august", august_text))
     logger.debug(
         "%s: activity record %s",
         name,
@@ -85,8 +81,6 @@ def _value(name: str, value: object) -> str:
         # Percent-encoding leaves no space, comma, equals sign, or parenthesis
         # in the value.
         return quote(value, safe="")
-    if isinstance(value, tuple):
-        return ":".join(_value(name, item) for item in value)
     return str(value)
 
 

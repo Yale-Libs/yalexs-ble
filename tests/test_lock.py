@@ -76,6 +76,7 @@ from yalexs_ble.lock import (
     _poll_response_matcher,
     convert_voltage_to_percentage,
 )
+from yalexs_ble.push import ConfigureReport
 from yalexs_ble.secure_session import SecureSession
 from yalexs_ble.session import (
     COOLDOWN_TIME,
@@ -1451,7 +1452,6 @@ def test_op_code_holds_the_vendor_table() -> None:
     }
     # A plain Enum, so DOOR_STATE_CHANGED (0) is truthy like every other member.
     assert all(OpCode)
-    assert "OpCode" in yalexs_ble.__all__
 
 
 @pytest.mark.asyncio
@@ -1830,6 +1830,7 @@ def test_an_error_is_reachable_from_the_package_root(error: type[Exception]) -> 
 @pytest.mark.parametrize(
     ("name", "value"),
     [
+        ("ConfigureReport", ConfigureReport),
         ("ExchangeTimes", ExchangeTimes),
         ("LogRead", LogRead),
         ("NotRunningError", NotRunningError),
@@ -1843,9 +1844,49 @@ def test_an_error_is_reachable_from_the_package_root(error: type[Exception]) -> 
 def test_a_public_name_is_reachable_from_the_package_root(
     name: str, value: object
 ) -> None:
-    """The name is exported from the package root."""
+    """The name is reachable from the package root as the same object."""
     assert getattr(yalexs_ble, name) is value
-    assert name in yalexs_ble.__all__
+
+
+def test_the_package_exports_exactly_its_public_names() -> None:
+    """The names are listed here, so a name added or removed fails the test."""
+    expected = {
+        "GET_LOG_ERROR_DIRTY_BIT",
+        "LOG_TYPE_GET_LOG_ERROR",
+        "MANUAL_INTERVENTION_STATUSES",
+        "AuthError",
+        "ConfigureReport",
+        "ConnectionInfo",
+        "DisconnectedError",
+        "DoorStatus",
+        "ExchangeTimes",
+        "KeycodeError",
+        "Lock",
+        "LockInfo",
+        "LockState",
+        "LockStatus",
+        "LogRead",
+        "NotRunningError",
+        "OperationError",
+        "OperationFailedError",
+        "OperationIncompleteError",
+        "PushLock",
+        "ResultUnknownError",
+        "RtcWrite",
+        "StatusReply",
+        "StatusType",
+        "UnityParameterError",
+        "ValidatedLockConfig",
+        "YaleXSBLEDiscovery",
+        "YaleXSBLEError",
+        "close_stale_connections_by_address",
+        "local_name_is_unique",
+        "local_name_to_serial",
+        "serial_to_local_name",
+        "unique_id_from_device_adv",
+        "unique_id_from_local_name_address",
+    }
+    assert sorted(yalexs_ble.__all__) == sorted(expected)
 
 
 @pytest.mark.asyncio

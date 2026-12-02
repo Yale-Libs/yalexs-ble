@@ -5,6 +5,7 @@ import logging
 import math
 import re
 import struct
+import sys
 import time
 from collections.abc import (
     Awaitable,
@@ -15,7 +16,13 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
+from contextlib import (
+    AbstractContextManager,
+    ExitStack,
+    contextmanager,
+    nullcontext,
+    suppress,
+)
 from dataclasses import FrozenInstanceError, replace
 from types import SimpleNamespace
 from typing import Any, cast
@@ -61,7 +68,7 @@ from yalexs_ble.activity_drain import (
     UNREAD_COUNT_LIMIT,
     LogRecordCallback,
 )
-from yalexs_ble.activity_log import parse_log_event_packet
+from yalexs_ble.activity_log import _parse_log_event_packet
 from yalexs_ble.const import (
     ASSA_ABLOY_MFR_ID,
     NEVER_TIME,
@@ -4062,6 +4069,25 @@ def _drain_on_a_clock(
     return push_lock, written, received
 
 
+@contextmanager
+def _no_decoder_called() -> Iterator[None]:
+    """Assert that no yalexs_ble module calls _parse_log_event_packet."""
+    with ExitStack() as stack:
+        decoders = [
+            stack.enter_context(
+                patch.object(
+                    module, "_parse_log_event_packet", wraps=_parse_log_event_packet
+                )
+            )
+            for name, module in tuple(sys.modules.items())
+            if name.partition(".")[0] == "yalexs_ble"
+            and hasattr(module, "_parse_log_event_packet")
+        ]
+        yield
+    assert decoders
+    assert not any(decoder.called for decoder in decoders)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("backlog_remaining", "replies", "expected", "commands"),
@@ -6043,15 +6069,11 @@ async def test_without_debug_for_the_capture_logger_no_line_and_no_decode_run(
     received = _register_recorder(push_lock)
     _drain_on_a_real_session(push_lock, [_count_reply(0), _RECORDS[0], _GET_LOG_ERROR])
 
-    with patch(
-        "yalexs_ble.activity_capture.parse_log_event_packet",
-        wraps=parse_log_event_packet,
-    ) as parse:
+    with _no_decoder_called():
         await _drain_on_a_door_change(push_lock)
 
     assert received == [(_RECORDS[0], False), (_GET_LOG_ERROR, False)]
     assert _capture_records(caplog) == []
-    parse.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -7120,7 +7142,6 @@ def test_manual_intervention_statuses_is_public_and_complete() -> None:
         LockStatus.UNKNOWN_06,
         LockStatus.JAMMED,
     } == yalexs_ble.MANUAL_INTERVENTION_STATUSES
-    assert "MANUAL_INTERVENTION_STATUSES" in yalexs_ble.__all__
 
 
 @pytest.mark.asyncio
@@ -13283,13 +13304,6 @@ async def test_configure_and_the_constructor_set_the_same_always_connected_field
     from_configure.configure({"always_connected": True})
 
     assert from_keyword._always_connected == from_configure._always_connected is True
-
-
-@pytest.mark.asyncio
-async def test_configure_report_is_reachable_from_the_package_root() -> None:
-    """ConfigureReport is exported from the package root."""
-    assert yalexs_ble.ConfigureReport is ConfigureReport
-    assert "ConfigureReport" in yalexs_ble.__all__
 
 
 @pytest.mark.asyncio
