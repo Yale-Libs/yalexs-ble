@@ -13,7 +13,6 @@ import logging
 import time
 from datetime import UTC, datetime
 from enum import Enum
-from urllib.parse import quote
 
 from .activity_log import LogRecord, _parse_log_event_packet
 from .const import DoorStatus, LockStatus
@@ -77,10 +76,6 @@ def _value(name: str, value: object) -> str:
         return value.name
     if isinstance(value, int) and (name == "time_stamp" or name.endswith("_time")):
         return _time(value)
-    if isinstance(value, str):
-        # Percent-encoding leaves no space, comma, equals sign, or parenthesis
-        # in the value.
-        return quote(value, safe="")
     return str(value)
 
 

@@ -4,6 +4,7 @@ import pytest
 
 import yalexs_ble
 from yalexs_ble.activity_log import (
+    AccessoryEvent,
     AllCodesDeleted,
     BCMTest,
     CodeAdded,
@@ -393,7 +394,7 @@ def test_code_added_v2_holds_its_code_in_hex_then_in_decimal() -> None:
         _case(
             CodeDeleted, _built(0x05, {5: TIME, 9: "07"}), time_stamp=TIME_STAMP, slot=7
         ),
-        _case(AllCodesDeleted, _built(0x06, {5: TIME}), time_stamp=TIME_STAMP),
+        _case(AllCodesDeleted, _built(0x06, {5: TIME, 9: "01"}), time_stamp=TIME_STAMP),
         _case(
             CodeOperation,
             CODE_OPERATION_SLOT_1,
@@ -411,7 +412,12 @@ def test_code_added_v2_holds_its_code_in_hex_then_in_decimal() -> None:
             time_stamp=TIME_STAMP,
             keycode="1234FFFFFFFFFFFF",
         ),
-        _case(FactoryReset, _built(0x09, {5: TIME, 9: "01"}), time_stamp=TIME_STAMP),
+        _case(
+            FactoryReset,
+            _built(0x09, {5: TIME, 9: "01"}),
+            time_stamp=TIME_STAMP,
+            reset_source=1,
+        ),
         _case(
             CodeDeletedv2,
             _built(0x0B, {5: TIME, 9: "eeff"}),
@@ -451,10 +457,17 @@ def test_code_added_v2_holds_its_code_in_hex_then_in_decimal() -> None:
             adv_counter=0x01020304,
         ),
         _case(
+            AccessoryEvent,
+            _built(0x11, {5: TIME, 9: "07", 10: "aabbccddeeff"}),
+            time_stamp=TIME_STAMP,
+            accessory_event_type=7,
+        ),
+        _case(
             HomekeyOperation,
             _built(0x12, {5: TIME, 9: "15", 10: "02", 11: "3c", 12: "04030201"}),
             time_stamp=TIME_STAMP,
             current_lock_state=LockStatus.LOCKED,
+            door_lock_state_high_nibble=1,
             battery_level_decivolt=60,
             key_id=0x01020304,
             error=2,
@@ -529,12 +542,12 @@ def test_each_other_record_reads_its_layout(case: tuple[bytes, LogRecord]) -> No
         (0x0E, CredentialOperation),
         (0x0F, Tamper),
         (0x10, BCMTest),
+        (0x11, AccessoryEvent),
         (0x12, HomekeyOperation),
         (0x13, DPSInfo),
         (0x20, DoorStateChanged),
         (0x40, DialogReboot),
         (0x80, GetLogError),
-        (0x11, LogRecord),
         (0x14, LogRecord),
         (0x15, LogRecord),
         (0x16, LogRecord),

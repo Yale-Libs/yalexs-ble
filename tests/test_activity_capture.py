@@ -19,11 +19,10 @@ _GET_LOG_ERROR = "bb2d00de800200009aa176a3a8a176a30200"
 # A GetLog reply captured from a Yale Unity on 2026-10-25: a CredentialOperation
 # (0x0E) with an RF credential in slot 7 and no credential error.
 _CREDENTIAL_OPERATION = "bb2d00300e51addd6a01070013421f170200"
-# Built GetLog replies with the time stamp 0x12345678: a log_type neither
-# numbering decodes (0x11), a ProductMessage (0x17), which only Yale's numbering
-# decodes as one, a CodeAddedv2 (0x0A), and a KeypadOpen (0x01) with the code
-# 123456.
-_NO_DECODER = "bb2d00e31178563412000000100000000000"
+# Built GetLog replies with the time stamp 0x12345678: an AccessoryEvent (0x11) of
+# type 5, a log_type 0x17, a CodeAddedv2 (0x0A), and a KeypadOpen (0x01) with the
+# code 123456.
+_ACCESSORY_EVENT = "bb2d00de1178563412050000100000000000"
 _PRODUCT_MESSAGE = "bb2d00981778563412341201020304050000"
 _CODE_ADDED_V2 = "bb2d00d40a78563412010240e20100000000"
 _KEYPAD_OPEN = "bb2d006b0178563412123456ffffffff0000"
@@ -75,14 +74,20 @@ def _sydney_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
             f"dirty_bit_set_time={_TIME_2056.format(26)},"
             f"dirty_bit_cleared_time={_TIME_2056.format(40)})",
         ),
-        (_NO_DECODER, "0x11", "-", "-", "LogRecord()"),
+        (
+            _ACCESSORY_EVENT,
+            "0x11",
+            _TIME_1979,
+            "1487383704.250",
+            f"AccessoryEvent(time_stamp={_TIME_1979},accessory_event_type=5)",
+        ),
         (_PRODUCT_MESSAGE, "0x17", "-", "-", "LogRecord()"),
         (
             _CODE_ADDED_V2,
             "0x0A",
             _TIME_1979,
             "1487383704.250",
-            f"CodeAddedv2(time_stamp={_TIME_1979},slot=513,code=000000000001E240%28123456%29)",
+            f"CodeAddedv2(time_stamp={_TIME_1979},slot=513,code=000000000001E240(123456))",
         ),
         (
             _KEYPAD_OPEN,
@@ -96,7 +101,7 @@ def _sydney_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         "LockOperation",
         "CredentialOperation",
         "GetLogError",
-        "LogRecord",
+        "AccessoryEvent",
         "a log_type the brands number differently",
         "CodeAddedv2",
         "KeypadOpen",
