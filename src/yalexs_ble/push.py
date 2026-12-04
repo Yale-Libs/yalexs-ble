@@ -247,6 +247,13 @@ async def _get_log(lock: Lock) -> bytes:
     return await lock.get_log()
 
 
+def _drainable_count(count: int) -> int:
+    """Return count, or raise ResponseError for a count the drain does not read."""
+    if count < 0 or count >= UNREAD_COUNT_LIMIT:
+        raise ResponseError(f"Unread count {count} is not a depth")
+    return count
+
+
 # Option name to the attribute configure() sets and the type its value has
 # besides None, which restores the attribute's default.
 _OPTIONS: dict[str, tuple[str, type]] = {
@@ -1540,6 +1547,10 @@ class PushLock:
             "set_timezone_info", lambda lock: lock.set_timezone_info(payload)
         )
 
+    async def clear_log(self) -> None:
+        """Discard every unread record in the lock's activity log."""
+        await self._run_on_lock("clear_log", lambda lock: lock.clear_log())
+
     async def get_unity_parameter(self, parameter: int) -> int:
         """Read one Unity parameter from the lock and return the value it reports.
 
@@ -2125,14 +2136,21 @@ class PushLock:
             # Under the lock: a change staged while another task held it is
             # covered, and a backlog armed while this drain waited is counted.
             self._activity_drain_pending = False
-            if self._backlog_remaining is None:
-                count = await lock.unread_event_count()
-                if count < 0 or count >= UNREAD_COUNT_LIMIT:
-                    # A future PR sends ClearLog here for a count refused as too large,
-                    # with the same failure handling.
-                    raise ResponseError(f"Unread count {count} is not a depth")
-                return count
-            return await lock.get_log()
+            if self._backlog_remaining is not None:
+                return await lock.get_log()
+            first = await lock.unread_event_count()
+            if first < UNREAD_COUNT_LIMIT:
+                return _drainable_count(first)
+            await lock.clear_log()
+            count = _drainable_count(await lock.unread_event_count())
+            _LOGGER.warning(
+                "%s: Activity log unread count %d is too large to read, so those"
+                " records are not read; the lock answered ClearLog and reports %d",
+                self.name,
+                first,
+                count,
+            )
+            return count
 
         ended = False
         try:

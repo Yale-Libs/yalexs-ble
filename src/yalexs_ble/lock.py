@@ -188,6 +188,7 @@ NO_STATE_OPCODES = frozenset(
         Commands.KEYCODE_COMMIT.value,
         Commands.KEYCODE_GET.value,
         Commands.GETLOG.value,
+        Commands.CLEARLOG.value,
         Commands.READSETTING.value,
         Commands.WRITESETTING.value,
         Commands.SETRTC.value,
@@ -1161,6 +1162,16 @@ class Lock:
             self.session.build_command(Commands.GETLOG.value),
             "get_log",
             _GETLOG_MATCHER,
+        )
+
+    @raise_if_not_connected
+    async def clear_log(self) -> None:
+        """Discard every unread record in the lock's activity log."""
+        assert self.session is not None  # nosec
+        await self.session.execute(
+            self.session.build_command(Commands.CLEARLOG),
+            "clear_log",
+            _first_reply_matcher(Commands.CLEARLOG.value),
         )
 
     async def disconnect(self) -> None:

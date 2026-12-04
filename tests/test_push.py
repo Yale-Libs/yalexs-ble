@@ -3217,6 +3217,7 @@ async def test_push_lock_keycode_error_propagates_without_retry() -> None:
         ("sync_rtc", (), "sync_rtc"),
         ("set_rtc", (0,), "set_rtc"),
         ("set_timezone_info", (ZONE_PAYLOAD,), "set_timezone_info"),
+        ("clear_log", (), "clear_log"),
     ],
 )
 async def test_push_lock_commands_require_running(
@@ -3691,6 +3692,7 @@ def _latch_reauth(address: str) -> None:
         ("set_keycode", (1, "135790"), "set_keycode"),
         ("get_unity_parameter", (0x01,), "get_unity_parameter 0x01"),
         ("set_unity_parameter", (0x0D, 0xFF), "set_unity_parameter 0x0D"),
+        ("clear_log", (), "clear_log"),
     ],
 )
 async def test_push_lock_command_timeout_keeps_the_connection(
@@ -3738,6 +3740,37 @@ async def test_push_lock_command_timeout_keeps_the_connection(
             f"Test Lock: lock did not answer {name}",
         )
     ]
+
+
+# A ClearLog acknowledgment captured on 2026-11-19 from a Yale lock.
+CLEAR_LOG_ACK = bytes.fromhex("aa06004e0000000000000000000000000200")
+
+
+@pytest.mark.asyncio
+async def test_push_lock_clear_log_publishes_no_state(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The ClearLog answer publishes nothing and keeps lock_state."""
+    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:39")
+    lock, session, client = _lock_on_a_real_session(push_lock)
+    before = replace(_known_state(LockStatus.LOCKED), auth=AuthState(successful=True))
+    push_lock._lock_state = before
+    published: list[LockState] = []
+    push_lock.register_callback(lambda state, info, conn: published.append(state))
+    client.write_gatt_char = AsyncMock(
+        side_effect=_write_delivering(session, [bytearray(CLEAR_LOG_ACK)])
+    )
+
+    with (
+        caplog.at_level(logging.INFO, logger="yalexs_ble.lock"),
+        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+    ):
+        await push_lock.clear_log()
+
+    client.write_gatt_char.assert_awaited_once()
+    assert published == []
+    assert push_lock.lock_state == before
+    assert "Unknown state" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -4108,6 +4141,7 @@ def _commands(written: list[bytes]) -> list[tuple[int, int]]:
 
 _COUNT_READ = (Commands.GETSTATUS.value, StatusType.LOCK_EVENTS_UNREAD.value)
 _GET_LOG = (Commands.GETLOG.value, 0x00)
+_CLEAR_LOG = (Commands.CLEARLOG.value, 0x00)
 _LOCK_STATUS_POLL = (Commands.GETSTATUS.value, StatusType.LOCK_ONLY.value)
 
 
@@ -4567,29 +4601,139 @@ async def test_the_largest_readable_count_is_read() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("count", "error", "cause"),
+    ("count", "count_after_the_clear", "records"),
     [
-        (UNREAD_COUNT_LIMIT, None, f"Unread count {UNREAD_COUNT_LIMIT} is not a depth"),
-        (1500, None, "Unread count 1500 is not a depth"),
-        (-1, None, "Unread count -1 is not a depth"),
-        (0, TimeoutError(), "TimeoutError"),
+        pytest.param(UNREAD_COUNT_LIMIT, 0, [], id="empty-after-the-clear"),
+        pytest.param(
+            UNREAD_COUNT_LIMIT, 0, [_RECORDS[0]], id="one-record-after-the-clear"
+        ),
+        pytest.param(1500, 0, [], id="above-the-limit"),
+        pytest.param(0x7FFFFFFF, 0, [], id="largest-signed-count"),
+        pytest.param(
+            UNREAD_COUNT_LIMIT,
+            2,
+            _RECORDS[:2],
+            id="two-records-counted-after-the-clear",
+        ),
     ],
-    ids=["limit", "above", "negative", "unanswered"],
 )
-async def test_a_count_that_is_not_a_depth_or_unanswered_ends_the_drain_as_a_failure(
+async def test_a_count_too_large_to_read_clears_the_log_and_the_drain_reads_on(
     count: int,
-    error: Exception | None,
+    count_after_the_clear: int,
+    records: list[bytes],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A count too large to read sends ClearLog, is polled again, and warns once."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:d5", always_connected=False)
+    _, written = _drain_on_a_real_session(
+        push_lock,
+        [
+            _count_reply(count),
+            CLEAR_LOG_ACK,
+            _count_reply(count_after_the_clear),
+            *records,
+            _GET_LOG_ERROR,
+        ],
+    )
+    received: list[list[tuple[bytes, bool]]] = [[], []]
+
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"):
+        for kept in received:
+            push_lock.register_log_record_callback(_recorder(kept))
+        await _drained(push_lock)
+
+    assert _commands(written) == [
+        _COUNT_READ,
+        _CLEAR_LOG,
+        _COUNT_READ,
+        *[_GET_LOG] * (len(records) + 1),
+    ]
+    delivered = [
+        *((record, True) for record in records[:count_after_the_clear]),
+        *((record, False) for record in records[count_after_the_clear:]),
+        (_GET_LOG_ERROR, False),
+    ]
+    assert received == [delivered, delivered]
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+        f"Test Lock: Activity log unread count {count} is too large to read, so those"
+        " records are not read; the lock answered ClearLog and reports"
+        f" {count_after_the_clear}"
+    ]
+    assert "Reading lock activity" not in caplog.text
+    assert push_lock._activity_drain_pending is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("count", "reread", "clear_log_failure", "reads_per_drain", "clears", "cause"),
+    [
+        pytest.param(
+            -1, None, None, 1, 0, "Unread count -1 is not a depth", id="below-zero"
+        ),
+        pytest.param(
+            -559038737,
+            None,
+            None,
+            1,
+            0,
+            "Unread count -559038737 is not a depth",
+            id="top-bit-set",
+        ),
+        pytest.param(
+            UNREAD_COUNT_LIMIT,
+            None,
+            TimeoutError(),
+            1,
+            ACTIVITY_DRAIN_FAILURE_THRESHOLD,
+            "TimeoutError",
+            id="too-large-clear-log-unanswered",
+        ),
+        pytest.param(
+            UNREAD_COUNT_LIMIT,
+            UNREAD_COUNT_LIMIT,
+            None,
+            2,
+            ACTIVITY_DRAIN_FAILURE_THRESHOLD,
+            f"Unread count {UNREAD_COUNT_LIMIT} is not a depth",
+            id="too-large-after-the-clear",
+        ),
+        pytest.param(
+            UNREAD_COUNT_LIMIT,
+            -1,
+            None,
+            2,
+            ACTIVITY_DRAIN_FAILURE_THRESHOLD,
+            "Unread count -1 is not a depth",
+            id="below-zero-after-the-clear",
+        ),
+    ],
+)
+async def test_a_refused_count_or_an_unanswered_clear_log_fails_the_drain(
+    count: int,
+    reread: int | None,
+    clear_log_failure: Exception | None,
+    reads_per_drain: int,
+    clears: int,
     cause: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A refused or unanswered count sends no GetLog, stays owed and fails the drain."""
+    """No GetLog is sent, the drain stays pending, and the third failure backs off."""
     push_lock, mock_lock, received = _activity_push_lock([], count=count)
-    if error is not None:
-        mock_lock.unread_event_count = AsyncMock(side_effect=error)
+    if reread is not None:
+        mock_lock.unread_event_count = AsyncMock(
+            side_effect=[count, reread] * ACTIVITY_DRAIN_FAILURE_THRESHOLD
+        )
+    mock_lock.clear_log = AsyncMock(side_effect=clear_log_failure)
     with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"):
-        for _ in range(ACTIVITY_DRAIN_FAILURE_THRESHOLD):
+        # The cycle after the third failure is held off by the backoff.
+        for _ in range(ACTIVITY_DRAIN_FAILURE_THRESHOLD + 1):
             await _update_and_drain(push_lock, mock_lock)
 
+    assert (
+        mock_lock.unread_event_count.await_count
+        == reads_per_drain * ACTIVITY_DRAIN_FAILURE_THRESHOLD
+    )
+    assert mock_lock.clear_log.await_count == clears
     mock_lock.get_log.assert_not_awaited()
     assert received == []
     assert push_lock._activity_drain_pending is True
@@ -4597,7 +4741,20 @@ async def test_a_count_that_is_not_a_depth_or_unanswered_ends_the_drain_as_a_fai
     assert [r.levelno for r in lines] == [logging.DEBUG] * (
         ACTIVITY_DRAIN_FAILURE_THRESHOLD - 1
     ) + [logging.WARNING]
+    warning = lines[-1]
+    assert warning.exc_info is not None
+    failure = warning.exc_info[1]
+    if clear_log_failure:
+        assert failure is clear_log_failure
+    else:
+        assert isinstance(failure, ResponseError)
+        refused = count if reread is None else reread
+        assert str(failure) == f"Unread count {refused} is not a depth"
     assert all(f"({cause})" in r.getMessage() for r in lines)
+    assert (
+        f"not trying again for {ACTIVITY_DRAIN_FAILURE_BACKOFF} seconds"
+        in warning.getMessage()
+    )
     assert not [r for r in caplog.records if "unread count" in r.getMessage()]
 
 

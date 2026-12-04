@@ -955,6 +955,16 @@ def _connected_lock(
     return lock, session
 
 
+def _answered_by(session: Session, *frames: bytes) -> AsyncMock:
+    """Deliver frames on the notify path when the command is written."""
+
+    async def deliver(*_args: object, **_kwargs: object) -> None:
+        for frame in frames:
+            session._notify(0, bytearray(frame))
+
+    return AsyncMock(side_effect=deliver)
+
+
 def test_poll_response_matcher_takes_only_the_requested_subtype() -> None:
     """0xBB plus the polled opcode plus the byte[4] status type."""
     matches = _poll_response_matcher(Commands.GETSTATUS.value, StatusType.BATTERY.value)
@@ -1081,11 +1091,7 @@ async def test_unread_event_count_returns_the_signed_four_byte_count(
 ) -> None:
     """The LOCK_EVENTS_UNREAD poll returns [8:12] signed, as read, from one request."""
     lock, session = _connected_lock()
-
-    async def deliver(*_args: object, **_kwargs: object) -> None:
-        session._notify(0, bytearray(frame))
-
-    write = AsyncMock(side_effect=deliver)
+    write = _answered_by(session, frame)
     session.client.write_gatt_char = write
 
     assert await lock.unread_event_count() == unread
@@ -1364,7 +1370,7 @@ def test_keycode_get_matcher_requires_the_echoed_slot() -> None:
         # settings frames and Unity acknowledgments.
         *(
             bytes([flag]) + _result(opcode, 0x06, 200)[1:]
-            for opcode in (0x27, 0x28, 0x2B, 0x2C, 0x39, 0x2D)
+            for opcode in (0x27, 0x28, 0x2B, 0x2C, 0x39, 0x2D, 0x06)
             for flag in (0xBB, 0xAA)
         ),
         SETTINGS_READ_ACK,
@@ -1478,6 +1484,69 @@ async def test_get_log_requires_a_connection() -> None:
     """Reading a record from a disconnected lock raises."""
     with pytest.raises(DisconnectedError):
         await _make_lock().get_log()
+
+
+# A ClearLog acknowledgment captured on 2026-11-19 from a Yale lock.
+CLEAR_LOG_ACK = bytes.fromhex("aa06004e0000000000000000000000000200")
+# A constructed ClearLog 0xBB reply.
+CLEAR_LOG_RESPONSE = with_checksum("bb0600000000000000000000000000000000")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param(CLEAR_LOG_ACK, id="aa-frame"),
+        pytest.param(CLEAR_LOG_RESPONSE, id="bb-frame"),
+    ],
+)
+async def test_clear_log_writes_one_clear_log_frame_and_returns_on_its_reply(
+    reply: bytes,
+) -> None:
+    """The ClearLog frame holds 0x06 at byte 1 and zero from byte 4 to 15."""
+    lock, session = _connected_lock()
+    session.client.write_gatt_char = _answered_by(session, reply)
+
+    await lock.clear_log()
+
+    (written,) = (
+        call.args[1] for call in session.client.write_gatt_char.await_args_list
+    )
+    # A constructed ClearLog frame.
+    assert written == with_checksum("ee0600000000000000000000000000000200")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frames",
+    [
+        pytest.param([], id="no-frame"),
+        pytest.param(
+            [
+                # Constructed status push reporting UNLOCKED.
+                with_checksum("bb0200000200000003000000000000000000"),
+                LOCK_ACK,
+            ],
+            id="frames-of-other-opcodes",
+        ),
+    ],
+)
+async def test_clear_log_unanswered_raises_timeout_error_and_keeps_the_connection(
+    frames: list[bytes],
+) -> None:
+    """Without a ClearLog reply, the frame is written once and the link is kept."""
+    lock, session = _connected_lock()
+    session.client.write_gatt_char = _answered_by(session, *frames)
+
+    with (
+        patch("yalexs_ble.util.asyncio_timeout", lambda _: asyncio.timeout(0.01)),
+        pytest.raises(TimeoutError),
+    ):
+        await lock.clear_log()
+
+    session.client.write_gatt_char.assert_awaited_once()
+    session.client.disconnect.assert_not_awaited()
+    assert lock.is_connected
 
 
 def test_ack_matcher_matches_only_the_written_operation() -> None:
@@ -2140,16 +2209,6 @@ def _unity_frame(opcode: int, parameter: int, value: int) -> bytes:
     frame[0x04:0x07] = bytes((parameter, value, 0))
     frame[0x03] = _simple_checksum(frame)
     return bytes(frame)
-
-
-def _answered_by(session: Session, *frames: bytes) -> AsyncMock:
-    """Deliver frames on the notify path when the command is written."""
-
-    async def deliver(*_args: object, **_kwargs: object) -> None:
-        for frame in frames:
-            session._notify(0, bytearray(frame))
-
-    return AsyncMock(side_effect=deliver)
 
 
 # The offset that makes sync_rtc write CLOCK_WRITE_TIME half a second after HOST_START,
