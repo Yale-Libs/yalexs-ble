@@ -60,17 +60,24 @@ class Commands(IntEnum):
     READSETTING = 0x04
     UNLOCK = 0x0A
     LOCK = 0x0B
+    SETRTC = 0x10
     KEYCODE_SET = 0x27
     KEYCODE_CLEAR = 0x28
     KEYCODE_ACCESS = 0x2B
     KEYCODE_COMMIT = 0x2C
     GETLOG = 0x2D
+    TIMEZONE_INFO = 0x30
+    SETUNITY = 0x34
+    GETUNITY = 0x35
     KEYCODE_GET = 0x39
 
 
-# The log_type at byte 4 of the GETLOG reply that ends the log, the vendor's
-# GetLogError record.
+# The log_type at byte 4 of a GetLogError, the GETLOG reply that says the log is
+# empty unless its dirty bit is set.
 LOG_TYPE_GET_LOG_ERROR = 0x80
+# Bit 3 of byte 5 of a GetLogError, its dirty bit. The lock sets it while it
+# writes a record, so the log is not empty.
+GET_LOG_ERROR_DIRTY_BIT = 0x08
 
 
 class OperationError(IntEnum):
@@ -150,10 +157,8 @@ class StatusType(IntEnum):
     BATTERY = 0x0F
     # The activity log's unread count: records no client has read yet.
     LOCK_EVENTS_UNREAD = 0x09
-
-
-class SettingType(IntEnum):
-    AUTOLOCK = 0x28
+    # The lock's clock, in seconds since 1970 UTC.
+    RTC = 0x0A
 
 
 class LockStatus(Enum):
@@ -197,25 +202,34 @@ class DoorStatus(Enum):
 VALUE_TO_DOOR_STATUS = {status.value: status for status in DoorStatus}
 
 
-class AutoLockMode(IntEnum):
-    # The values are arbitrary; the mode never crosses the wire. It is derived
-    # from the stored value's shape on read (see Lock._parse_auto_lock_state)
-    # and implied by that shape on write (see Lock.set_auto_lock).
-    INSTANT = 0
-    TIMER = 1
-    OFF = 2
-
-
 @dataclass
 class BatteryState:
     voltage: float
     percentage: int
 
 
-@dataclass
-class AutoLockState:
-    mode: AutoLockMode
-    duration: int
+@dataclass(frozen=True, slots=True)
+class ExchangeTimes:
+    """When one exchange with the lock took place, in host seconds since 1970 UTC."""
+
+    request_written: float
+    reply_received: float
+
+
+@dataclass(frozen=True, slots=True)
+class StatusReply:
+    """The value of a status poll, with the times of the poll's exchange."""
+
+    value: int
+    times: ExchangeTimes
+
+
+@dataclass(frozen=True, slots=True)
+class RtcWrite:
+    """The second written to the lock's clock, with the times of the write."""
+
+    second: int
+    times: ExchangeTimes
 
 
 @dataclass
@@ -224,16 +238,12 @@ class LockState:
     door: DoorStatus
     battery: BatteryState | None
     auth: AuthState | None
-    auto_lock: AutoLockState | None
-    # Hold the previous auto lock state so that it can be restored if auto lock
-    # is enabled
-    auto_lock_prev: AutoLockState | None
     # Status of the secure lock: LOCKED when the lock is in securemode, so
     # SECUREMODE itself never appears here.
     secure: LockStatus = LockStatus.UNKNOWN
 
 
-LockStateValue = LockStatus | DoorStatus | BatteryState | AutoLockState
+LockStateValue = LockStatus | DoorStatus | BatteryState
 
 
 _EnumT = TypeVar("_EnumT", bound=Enum)
