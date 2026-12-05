@@ -14822,7 +14822,6 @@ async def test_the_count_poll_sends_nothing_unless_activity_count_is_true(
     # The second cycle follows a completed running cycle, so it is one that may poll.
     for _ in range(2):
         await _run_update(push_lock, mock_lock)
-    _cancel_timers(push_lock)
 
     mock_lock.unread_event_count.assert_not_awaited()
     assert push_lock.unread_event_count is None
@@ -14900,7 +14899,6 @@ async def test_the_first_running_cycle_sends_no_count_poll_and_the_second_does()
     await _run_update(push_lock, mock_lock)
     mock_lock.unread_event_count.assert_not_awaited()
     await _run_update(push_lock, mock_lock)
-    _cancel_timers(push_lock)
 
     mock_lock.unread_event_count.assert_awaited_once()
     assert push_lock.unread_event_count == 242
@@ -14928,7 +14926,6 @@ async def test_a_retried_first_cycle_still_sends_no_count_poll() -> None:
     assert len(attempts) == 2
     mock_lock.unread_event_count.assert_not_awaited()
     await _run_update(push_lock, mock_lock)
-    _cancel_timers(push_lock)
 
     mock_lock.unread_event_count.assert_awaited_once()
 
@@ -14947,7 +14944,6 @@ async def test_validate_before_start_polls_no_count_and_completes_no_cycle() -> 
         await push_lock._update()
         mock_lock.unread_event_count.assert_not_awaited()
         await push_lock._update()
-    _cancel_timers(push_lock)
 
     mock_lock.unread_event_count.assert_awaited_once()
 
@@ -14965,7 +14961,6 @@ async def test_a_cancelled_watcher_sends_no_count_poll() -> None:
         mock_lock.unread_event_count.assert_not_awaited()
         push_lock._running = True
         await push_lock._update()
-    _cancel_timers(push_lock)
 
     mock_lock.unread_event_count.assert_awaited_once()
 
@@ -14978,7 +14973,6 @@ async def test_the_count_poll_runs_after_the_status_poll() -> None:
     mock_lock = _count_poll_lock(push_lock)
 
     await _run_update(push_lock, mock_lock)
-    _cancel_timers(push_lock)
 
     names = [call[0] for call in mock_lock.mock_calls if call[0]]
     assert names.index("lock_status") < names.index("unread_event_count")
@@ -15008,7 +15002,6 @@ async def test_three_timed_out_count_polls_stand_the_poll_down_for_a_day(
         )
         clock[0] += ACTIVITY_LOG_POLL_FAILURE_BACKOFF - ACTIVITY_LOG_POLL_INTERVAL
         await _run_update(push_lock, mock_lock)
-    _cancel_timers(push_lock)
 
     assert mock_lock.unread_event_count.await_count == 4
     mock_lock.disconnect.assert_not_awaited()
@@ -15149,7 +15142,6 @@ async def test_a_raised_count_poll_failure_ends_the_link_and_is_not_asked_again(
 
     with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"):
         await _run_update(push_lock, mock_lock)
-    _cancel_timers(push_lock)
 
     assert events == ["callback", "count request", "disconnect", "callback"]
     assert _count_poll_lines(caplog, logging.DEBUG) == [line]
@@ -15259,7 +15251,6 @@ async def test_the_count_poll_deadline_and_failures_survive_a_reconnect(
         )
         clock[0] += ACTIVITY_LOG_POLL_FAILURE_BACKOFF - ACTIVITY_LOG_POLL_INTERVAL
         await push_lock._poll_activity_log_depth(mock_lock)
-    _cancel_timers(push_lock)
 
     assert _count_poll_lines(caplog, logging.WARNING) == [
         _stand_down_line("timed out", 3),
@@ -15309,7 +15300,6 @@ async def test_a_count_only_cycle_records_the_round_trip_as_a_success() -> None:
     mock_lock = _count_poll_lock(push_lock)
 
     await _run_update(push_lock, mock_lock)
-    _cancel_timers(push_lock)
 
     mock_lock.unread_event_count.assert_awaited_once()
     mock_lock.lock_status.assert_not_awaited()
@@ -15335,7 +15325,6 @@ async def test_an_answered_count_only_cycle_stamps_the_answer() -> None:
     mock_lock.unread_event_count = AsyncMock(side_effect=slow_answer)
 
     await _run_update(push_lock, mock_lock)
-    _cancel_timers(push_lock)
 
     mock_lock.unread_event_count.assert_awaited_once()
     mock_lock.lock_status.assert_not_awaited()
@@ -15350,7 +15339,6 @@ async def test_a_timed_out_count_only_cycle_leaves_the_keep_alive_stamp_alone() 
     mock_lock = _count_poll_lock(push_lock, TimeoutError())
 
     await _run_update(push_lock, mock_lock)
-    _cancel_timers(push_lock)
 
     mock_lock.unread_event_count.assert_awaited_once()
     mock_lock.lock_status.assert_not_awaited()
@@ -15376,7 +15364,6 @@ async def test_an_always_connected_cycle_stamps_before_an_unanswered_count_poll(
     mock_lock.unread_event_count = AsyncMock(side_effect=silent_wait)
 
     await _run_update(push_lock, mock_lock)
-    _cancel_timers(push_lock)
 
     mock_lock.lock_status.assert_awaited_once()
     mock_lock.unread_event_count.assert_awaited_once()
@@ -15414,7 +15401,6 @@ async def test_a_cycle_that_does_not_poll_the_count_stamps_as_before(case: str) 
     mock_lock.client.set_connection_params = AsyncMock(side_effect=slow_params)
 
     await _run_update(push_lock, mock_lock)
-    _cancel_timers(push_lock)
 
     mock_lock.unread_event_count.assert_not_awaited()
     mock_lock.client.set_connection_params.assert_awaited_once()
@@ -15441,7 +15427,6 @@ async def test_only_an_answered_count_poll_schedules_the_keep_alive_again(
 
     with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"):
         await _run_update(push_lock, mock_lock)
-    _cancel_timers(push_lock)
 
     mock_lock.unread_event_count.assert_awaited_once()
     assert caplog.text.count("Test Lock: Scheduling next keep alive in") == schedules
