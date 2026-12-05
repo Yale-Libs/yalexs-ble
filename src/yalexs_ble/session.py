@@ -89,10 +89,6 @@ class ResultUnknownError(YaleXSBLEError):
     """The PushLock stopped during a command that may have reached the lock."""
 
 
-class LeaseEndedError(YaleXSBLEError):
-    """Raised by an exchange of a lease that has ended; that exchange wrote nothing."""
-
-
 class DisconnectedError(YaleXSBLEError):
     """Disconnected during response."""
 
