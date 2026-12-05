@@ -63,7 +63,13 @@ from yalexs_ble.const import (
     StatusReply,
     StatusType,
 )
-from yalexs_ble.lock import KEYCODE_ACCESS_ALWAYS, RTC_SEND_LEAD, Lock
+from yalexs_ble.lock import (
+    KEYCODE_ACCESS_ALWAYS,
+    KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN,
+    KEYCODE_CREDENTIAL_PIN,
+    RTC_SEND_LEAD,
+    Lock,
+)
 from yalexs_ble.push import (
     _AUTH_FAILURE_HISTORY,
     _LOCK_OPERATION,
@@ -2985,17 +2991,41 @@ async def test_push_lock_keycode_round_trip() -> None:
     lock.set_keycode.assert_awaited_once_with(
         200,
         "135790",
+        credential_type=KEYCODE_CREDENTIAL_PIN,
         access_type=KEYCODE_ACCESS_ALWAYS,
         start_time=0,
         end_time=0,
     )
-    lock.clear_keycode.assert_awaited_once_with(200, "135790")
+    lock.clear_keycode.assert_awaited_once_with(
+        200, "135790", credential_type=KEYCODE_CREDENTIAL_PIN
+    )
     assert lock.set_keycode_schedule.await_args_list == [
         call(200, 0xFF),
         call(201, 0x00),
     ]
     assert push_lock._last_operation_complete_time != NEVER_TIME
     assert push_lock._disconnect_timer is not None
+
+
+@pytest.mark.asyncio
+async def test_push_lock_keycode_passes_the_inside_door_pin_type_on() -> None:
+    push_lock, lock = _keycode_push_lock()
+    with patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)):
+        await push_lock.set_keycode(
+            3, "112233", credential_type=KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN
+        )
+        await push_lock.clear_keycode(
+            3, "112233", credential_type=KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN
+        )
+    lock.set_keycode.assert_awaited_once_with(
+        3,
+        "112233",
+        credential_type=0x05,
+        access_type=KEYCODE_ACCESS_ALWAYS,
+        start_time=0,
+        end_time=0,
+    )
+    lock.clear_keycode.assert_awaited_once_with(3, "112233", credential_type=0x05)
 
 
 @pytest.mark.asyncio
@@ -3061,7 +3091,7 @@ async def test_push_lock_keycode_stopped_in_flight_is_not_sent_again(
 ) -> None:
     push_lock, lock = _keycode_push_lock()
 
-    async def _stopped_in_flight(_slot: int, _pin: str | None) -> None:
+    async def _stopped_in_flight(_slot: int, _pin: str | None, **_kwargs: int) -> None:
         push_lock._running = False
         raise DisconnectedError("stopping")
 
@@ -3079,7 +3109,9 @@ async def test_push_lock_keycode_stopped_in_flight_is_not_sent_again(
 
     assert isinstance(raised.value, YaleXSBLEError)
     ensure_connected.assert_awaited_once()
-    lock.clear_keycode.assert_awaited_once_with(1, None)
+    lock.clear_keycode.assert_awaited_once_with(
+        1, None, credential_type=KEYCODE_CREDENTIAL_PIN
+    )
     assert _failure_lines(caplog) == [
         (
             logging.DEBUG,
@@ -3393,7 +3425,7 @@ async def test_push_lock_keycode_stopped_after_the_last_write_is_unknown(
     writes = 0
 
     async def _stopped_in_flight_on_the_last_attempt(
-        _slot: int, _pin: str | None
+        _slot: int, _pin: str | None, **_kwargs: int
     ) -> None:
         nonlocal writes
         writes += 1
@@ -3777,8 +3809,17 @@ async def test_push_lock_keycode_refuses_a_bad_pin_without_connecting(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("set_keycode", (1, "135790")),
+        ("clear_keycode", (1,)),
+        ("clear_keycode", (1, "135790")),
+        ("set_keycode_schedule", (1,)),
+    ],
+)
 async def test_push_lock_keycode_refuses_a_bad_credential_type_without_connecting(
-    caplog: pytest.LogCaptureFixture,
+    name: str, args: tuple[object, ...], caplog: pytest.LogCaptureFixture
 ) -> None:
     push_lock, lock = _keycode_push_lock()
 
@@ -3789,10 +3830,10 @@ async def test_push_lock_keycode_refuses_a_bad_credential_type_without_connectin
         ) as ensure_connected,
         pytest.raises(ValueError, match="Credential type"),
     ):
-        await push_lock.set_keycode_schedule(1, credential_type=0x100)
+        await getattr(push_lock, name)(*args, credential_type=0x100)
 
     ensure_connected.assert_not_awaited()
-    lock.set_keycode_schedule.assert_not_awaited()
+    getattr(lock, name).assert_not_awaited()
     assert not caplog.records
 
 
@@ -3970,6 +4011,7 @@ async def test_push_lock_set_keycode_with_schedule() -> None:
     lock.set_keycode.assert_awaited_once_with(
         3,
         "135790",
+        credential_type=KEYCODE_CREDENTIAL_PIN,
         access_type=0x81,
         start_time=1_760_000_000,
         end_time=1_760_021_600,

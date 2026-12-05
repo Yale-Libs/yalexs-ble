@@ -199,6 +199,7 @@ NO_STATE_OPCODES = frozenset(
 )
 KEYCODE_ACCESS_ALWAYS = 0x80
 KEYCODE_CREDENTIAL_PIN = 0x00
+KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN = 0x05
 # The value of LockCred.ALL, the credential type set_keycode_schedule sends by default.
 KEYCODE_CREDENTIAL_ALL = 0xFF
 KEYCODE_MAX_SLOT = 0xFFFF
@@ -899,6 +900,7 @@ class Lock:
     ) -> None:
         """Clear a keypad slot; the key is pin, or seven 0xFF when pin is None."""
         validate_keycode_slot(slot)
+        validate_credential_type(credential_type)
         if pin is None:
             key = b"\xff" * util.KEYCODE_PIN_BYTES
         else:
@@ -934,6 +936,7 @@ class Lock:
         """
         validate_keycode_slot(slot)
         encoded = util.encode_keycode_pin(pin)
+        validate_credential_type(credential_type)
         validate_keycode_access(access_type, start_time, end_time)
         assert self.session is not None  # nosec
 

@@ -1451,8 +1451,13 @@ async def test_set_keycode_schedule_completes_on_the_matching_reply() -> None:
 @pytest.mark.parametrize("credential_type", [-1, 0x100])
 async def test_credential_type_validation(credential_type: int) -> None:
     lock, session = _keycode_lock([])
-    with pytest.raises(ValueError, match="Credential type"):
-        await lock.set_keycode_schedule(1, credential_type)
+    for call in (
+        lock.set_keycode(1, "1234", credential_type=credential_type),
+        lock.clear_keycode(1, credential_type=credential_type),
+        lock.set_keycode_schedule(1, credential_type),
+    ):
+        with pytest.raises(ValueError, match="Credential type"):
+            await call
     assert session.sent == []
 
 

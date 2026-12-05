@@ -45,6 +45,7 @@ from .const import (
 from .lock import (
     KEYCODE_ACCESS_ALWAYS,
     KEYCODE_CREDENTIAL_ALL,
+    KEYCODE_CREDENTIAL_PIN,
     Lock,
     validate_credential_type,
     validate_keycode_access,
@@ -1326,6 +1327,7 @@ class PushLock:
         slot: int,
         pin: str,
         *,
+        credential_type: int = KEYCODE_CREDENTIAL_PIN,
         access_type: int = KEYCODE_ACCESS_ALWAYS,
         start_time: int = 0,
         end_time: int = 0,
@@ -1345,25 +1347,35 @@ class PushLock:
         """
         validate_keycode_slot(slot)
         encode_keycode_pin(pin)
+        validate_credential_type(credential_type)
         validate_keycode_access(access_type, start_time, end_time)
         await self._run_on_lock(
             "set_keycode",
             lambda lock: lock.set_keycode(
                 slot,
                 pin,
+                credential_type=credential_type,
                 access_type=access_type,
                 start_time=start_time,
                 end_time=end_time,
             ),
         )
 
-    async def clear_keycode(self, slot: int, pin: str | None = None) -> None:
+    async def clear_keycode(
+        self,
+        slot: int,
+        pin: str | None = None,
+        *,
+        credential_type: int = KEYCODE_CREDENTIAL_PIN,
+    ) -> None:
         """Clear a keypad slot; the key is pin, or seven 0xFF when pin is None."""
         validate_keycode_slot(slot)
         if pin is not None:
             encode_keycode_pin(pin)
+        validate_credential_type(credential_type)
         await self._run_on_lock(
-            "clear_keycode", lambda lock: lock.clear_keycode(slot, pin)
+            "clear_keycode",
+            lambda lock: lock.clear_keycode(slot, pin, credential_type=credential_type),
         )
 
     async def set_keycode_schedule(
