@@ -3826,6 +3826,36 @@ async def test_push_lock_keycode_refuses_a_bad_slot_without_connecting(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("slot", [True, 5.0, "1"])
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("get_keycode", ()),
+        ("set_keycode", ("135790",)),
+        ("clear_keycode", ()),
+        ("set_keycode_schedule", ()),
+    ],
+)
+async def test_push_lock_keycode_refuses_a_non_int_slot_without_connecting(
+    name: str, args: tuple[str, ...], slot: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    push_lock, lock = _keycode_push_lock()
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+        patch.object(
+            push_lock, "_ensure_connected", AsyncMock(return_value=lock)
+        ) as ensure_connected,
+        pytest.raises(TypeError, match="Keycode slot must be an int"),
+    ):
+        await getattr(push_lock, name)(slot, *args)
+
+    ensure_connected.assert_not_awaited()
+    getattr(lock, name).assert_not_awaited()
+    assert not caplog.records
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("pin", ["", "12a4", "1" * 15])
 @pytest.mark.parametrize("name", ["set_keycode", "clear_keycode"])
 async def test_push_lock_keycode_refuses_a_bad_pin_without_connecting(
@@ -3870,6 +3900,38 @@ async def test_push_lock_keycode_refuses_a_bad_credential_type_without_connectin
         pytest.raises(ValueError, match="Credential type"),
     ):
         await getattr(push_lock, name)(*args, credential_type=0x100)
+
+    ensure_connected.assert_not_awaited()
+    getattr(lock, name).assert_not_awaited()
+    assert not caplog.records
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential_type", [True, 5.0])
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("set_keycode", (1, "135790")),
+        ("clear_keycode", (1,)),
+        ("set_keycode_schedule", (1,)),
+    ],
+)
+async def test_push_lock_keycode_refuses_a_non_int_credential_type_without_connecting(
+    name: str,
+    args: tuple[object, ...],
+    credential_type: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    push_lock, lock = _keycode_push_lock()
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+        patch.object(
+            push_lock, "_ensure_connected", AsyncMock(return_value=lock)
+        ) as ensure_connected,
+        pytest.raises(TypeError, match="Credential type must be an int"),
+    ):
+        await getattr(push_lock, name)(*args, credential_type=credential_type)
 
     ensure_connected.assert_not_awaited()
     getattr(lock, name).assert_not_awaited()

@@ -201,7 +201,7 @@ NO_STATE_OPCODES = frozenset(
 KEYCODE_ACCESS_ALWAYS = 0x80
 KEYCODE_CREDENTIAL_PIN = 0x00
 KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN = 0x05
-# The value of LockCred.ALL, the credential type set_keycode_schedule sends by default.
+# Every credential type, and the type set_keycode_schedule sends by default.
 KEYCODE_CREDENTIAL_ALL = 0xFF
 KEYCODE_MAX_SLOT = 0xFFFF
 UINT8_MAX = 0xFF
@@ -263,7 +263,12 @@ def _keycode_reply_matcher(
 
 
 def validate_keycode_slot(slot: int) -> None:
-    """Raise ValueError for a slot that does not fit in two bytes (0 to 0xFFFF)."""
+    """Raise ValueError for a slot that does not fit in two bytes (0 to 0xFFFF).
+
+    A bool or a value that is not an int raises TypeError.
+    """
+    if isinstance(slot, bool) or not isinstance(slot, int):
+        raise TypeError(f"Keycode slot must be an int, got {type(slot).__name__}")
     if not 0 <= slot <= KEYCODE_MAX_SLOT:
         raise ValueError(
             f"Keycode slot out of range (0 to 0x{KEYCODE_MAX_SLOT:X}): {slot}"
@@ -271,7 +276,14 @@ def validate_keycode_slot(slot: int) -> None:
 
 
 def validate_credential_type(credential_type: int) -> None:
-    """Raise ValueError for a credential type that does not fit one unsigned byte."""
+    """Raise ValueError for a credential type that does not fit one unsigned byte.
+
+    A bool or a value that is not an int raises TypeError.
+    """
+    if isinstance(credential_type, bool) or not isinstance(credential_type, int):
+        raise TypeError(
+            f"Credential type must be an int, got {type(credential_type).__name__}"
+        )
     if not 0 <= credential_type <= 0xFF:
         raise ValueError(
             "Credential type is not an unsigned one-byte value (0 to 0xFF): "

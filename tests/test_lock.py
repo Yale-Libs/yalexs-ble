@@ -1431,6 +1431,21 @@ async def test_keycode_slot_validation(slot: int) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("slot", [True, 5.0, "1"])
+async def test_keycode_slot_must_be_an_int(slot: Any) -> None:
+    lock, session = _keycode_lock([])
+    for call in (
+        lock.get_keycode(slot),
+        lock.clear_keycode(slot),
+        lock.set_keycode(slot, "1234"),
+        lock.set_keycode_schedule(slot),
+    ):
+        with pytest.raises(TypeError, match="Keycode slot must be an int"):
+            await call
+    assert session.sent == []
+
+
+@pytest.mark.asyncio
 async def test_keycode_slot_0_reaches_the_lock() -> None:
     lock, session = _keycode_lock([GET_0_EMPTY, 0, 0, 0, 0, 0])
     assert await lock.get_keycode(0) is None
@@ -1521,6 +1536,20 @@ async def test_credential_type_validation(credential_type: int) -> None:
         lock.set_keycode_schedule(1, credential_type),
     ):
         with pytest.raises(ValueError, match="Credential type"):
+            await call
+    assert session.sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential_type", [True, 5.0])
+async def test_credential_type_must_be_an_int(credential_type: Any) -> None:
+    lock, session = _keycode_lock([])
+    for call in (
+        lock.set_keycode(1, "1234", credential_type=credential_type),
+        lock.clear_keycode(1, credential_type=credential_type),
+        lock.set_keycode_schedule(1, credential_type),
+    ):
+        with pytest.raises(TypeError, match="Credential type must be an int"):
             await call
     assert session.sent == []
 
