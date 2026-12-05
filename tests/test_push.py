@@ -3000,8 +3000,8 @@ async def test_push_lock_keycode_round_trip() -> None:
         200, "135790", credential_type=KEYCODE_CREDENTIAL_PIN
     )
     assert lock.set_keycode_schedule.await_args_list == [
-        call(200, 0xFF),
-        call(201, 0x00),
+        call(200, 0xFF, access_type=KEYCODE_ACCESS_ALWAYS, start_time=0, end_time=0),
+        call(201, 0x00, access_type=KEYCODE_ACCESS_ALWAYS, start_time=0, end_time=0),
     ]
     assert push_lock._last_operation_complete_time != NEVER_TIME
     assert push_lock._disconnect_timer is not None
@@ -4033,6 +4033,59 @@ async def test_push_lock_set_keycode_refuses_bad_schedule_without_connecting(
         await push_lock.set_keycode(1, "135790", access_type=0x100)
     ensure_connected.assert_not_awaited()
     lock.set_keycode.assert_not_awaited()
+    assert not caplog.records
+
+
+@pytest.mark.asyncio
+async def test_push_lock_set_keycode_schedule_passes_the_schedule_on() -> None:
+    push_lock, lock = _keycode_push_lock()
+    with patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)):
+        await push_lock.set_keycode_schedule(
+            3,
+            0x05,
+            access_type=0x81,
+            start_time=1_760_000_000,
+            end_time=1_760_021_600,
+        )
+    lock.set_keycode_schedule.assert_awaited_once_with(
+        3,
+        0x05,
+        access_type=0x81,
+        start_time=1_760_000_000,
+        end_time=1_760_021_600,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "exc_type", "match"),
+    [
+        ({"access_type": -1}, ValueError, "access_type out of range"),
+        ({"access_type": 0x100}, ValueError, "access_type out of range"),
+        ({"access_type": True}, TypeError, "access_type must be an int"),
+        ({"start_time": -1}, ValueError, "start_time out of range"),
+        ({"end_time": 0x1_0000_0000}, ValueError, "end_time out of range"),
+        ({"start_time": False}, TypeError, "start_time must be an int"),
+        ({"end_time": "100"}, TypeError, "end_time must be an int"),
+    ],
+)
+async def test_push_lock_set_keycode_schedule_refuses_bad_schedule_without_connecting(
+    kwargs: dict[str, Any],
+    exc_type: type[Exception],
+    match: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    push_lock, lock = _keycode_push_lock()
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+        patch.object(
+            push_lock, "_ensure_connected", AsyncMock(return_value=lock)
+        ) as ensure_connected,
+        pytest.raises(exc_type, match=match),
+    ):
+        await push_lock.set_keycode_schedule(1, **kwargs)
+    ensure_connected.assert_not_awaited()
+    lock.set_keycode_schedule.assert_not_awaited()
     assert not caplog.records
 
 

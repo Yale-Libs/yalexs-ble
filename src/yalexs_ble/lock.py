@@ -959,17 +959,26 @@ class Lock:
 
     @raise_if_not_connected
     async def set_keycode_schedule(
-        self, slot: int, credential_type: int = KEYCODE_CREDENTIAL_ALL
+        self,
+        slot: int,
+        credential_type: int = KEYCODE_CREDENTIAL_ALL,
+        *,
+        access_type: int = KEYCODE_ACCESS_ALWAYS,
+        start_time: int = 0,
+        end_time: int = 0,
     ) -> None:
-        """Send an always-valid KeyCode_Access naming the credential type and the slot.
+        """Send a KeyCode_Access with the schedule, the credential type and the slot.
 
         The reply holds no result byte, so the call does not raise a KeycodeError.
         """
         validate_keycode_slot(slot)
         validate_credential_type(credential_type)
+        validate_keycode_access(access_type, start_time, end_time)
         assert self.session is not None  # nosec
         cmd = self.session.build_command(Commands.KEYCODE_ACCESS)
-        cmd[0x0C] = KEYCODE_ACCESS_ALWAYS
+        cmd[0x04:0x08] = util._int_to_bytes(start_time, 4)
+        cmd[0x08:0x0C] = util._int_to_bytes(end_time, 4)
+        cmd[0x0C] = access_type
         cmd[0x0D] = credential_type
         cmd[0x0E:0x10] = util._int_to_bytes(slot, 2)
         await self._send_keycode(cmd, _KEYCODE_SCHEDULE_REPLY_FIELDS)

@@ -1379,14 +1379,27 @@ class PushLock:
         )
 
     async def set_keycode_schedule(
-        self, slot: int, credential_type: int = KEYCODE_CREDENTIAL_ALL
+        self,
+        slot: int,
+        credential_type: int = KEYCODE_CREDENTIAL_ALL,
+        *,
+        access_type: int = KEYCODE_ACCESS_ALWAYS,
+        start_time: int = 0,
+        end_time: int = 0,
     ) -> None:
         """Send the per-user schedule frame for a slot."""
         validate_keycode_slot(slot)
         validate_credential_type(credential_type)
+        validate_keycode_access(access_type, start_time, end_time)
         await self._run_on_lock(
             "set_keycode_schedule",
-            lambda lock: lock.set_keycode_schedule(slot, credential_type),
+            lambda lock: lock.set_keycode_schedule(
+                slot,
+                credential_type,
+                access_type=access_type,
+                start_time=start_time,
+                end_time=end_time,
+            ),
         )
 
     async def get_status(self, status_type: int) -> StatusReply:

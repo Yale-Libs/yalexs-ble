@@ -1351,8 +1351,12 @@ async def test_keycode_access_validation(
     match: str,
 ) -> None:
     lock, session = _keycode_lock([])
-    with pytest.raises(exc_type, match=match):
-        await lock.set_keycode(1, "1234", **kwargs)
+    for call in (
+        lock.set_keycode(1, "1234", **kwargs),
+        lock.set_keycode_schedule(1, **kwargs),
+    ):
+        with pytest.raises(exc_type, match=match):
+            await call
     assert session.sent == []
 
 
@@ -1416,22 +1420,54 @@ async def test_keycode_slot_0_reaches_the_lock() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("slot", "kwargs", "expected"),
+    ("slot", "kwargs", "schedule", "expected"),
     [
-        pytest.param(12, {}, (0xFF, 0x0C, 0x00), id="all-types"),
-        pytest.param(0x01C8, {}, (0xFF, 0xC8, 0x01), id="two-byte-slot"),
-        pytest.param(12, {"credential_type": 0x00}, (0x00, 0x0C, 0x00), id="pin"),
+        pytest.param(12, {}, (0x80, 0, 0), (0xFF, 0x0C, 0x00), id="all-types"),
+        pytest.param(0x01C8, {}, (0x80, 0, 0), (0xFF, 0xC8, 0x01), id="two-byte-slot"),
+        pytest.param(
+            12, {"credential_type": 0x00}, (0x80, 0, 0), (0x00, 0x0C, 0x00), id="pin"
+        ),
+        pytest.param(
+            12,
+            {
+                "access_type": 0x81,
+                "start_time": 1_760_000_000,
+                "end_time": 1_760_021_600,
+            },
+            (0x81, 1_760_000_000, 1_760_021_600),
+            (0xFF, 0x0C, 0x00),
+            id="temporary",
+        ),
+        pytest.param(
+            12,
+            {"access_type": 0x3E, "start_time": 28_800, "end_time": 61_200},
+            (0x3E, 28_800, 61_200),
+            (0xFF, 0x0C, 0x00),
+            id="recurring",
+        ),
+        pytest.param(
+            12,
+            {"access_type": 0xFF, "start_time": 0, "end_time": 0xFFFFFFFF},
+            (0xFF, 0, 0xFFFFFFFF),
+            (0xFF, 0x0C, 0x00),
+            id="field-tops",
+        ),
     ],
 )
 async def test_set_keycode_schedule_command_layout(
-    slot: int, kwargs: dict[str, int], expected: tuple[int, int, int]
+    slot: int,
+    kwargs: dict[str, int],
+    schedule: tuple[int, int, int],
+    expected: tuple[int, int, int],
 ) -> None:
     lock, session = _keycode_lock([None])
     await lock.set_keycode_schedule(slot, **kwargs)
     (cmd,) = session.sent
+    access_type, start_time, end_time = schedule
     assert cmd[0x01] == Commands.KEYCODE_ACCESS.value
-    assert cmd[0x04:0x0C] == bytes(8)
-    assert cmd[0x0C] == 0x80
+    assert int.from_bytes(cmd[0x04:0x08], "little") == start_time
+    assert int.from_bytes(cmd[0x08:0x0C], "little") == end_time
+    assert cmd[0x0C] == access_type
     assert (cmd[0x0D], cmd[0x0E], cmd[0x0F]) == expected
     assert cmd[0x10] == 0x02
 
@@ -1439,7 +1475,9 @@ async def test_set_keycode_schedule_command_layout(
 @pytest.mark.asyncio
 async def test_set_keycode_schedule_completes_on_the_matching_reply() -> None:
     lock, session = _keycode_lock([None])
-    await lock.set_keycode_schedule(0x0102)
+    await lock.set_keycode_schedule(
+        0x0102, access_type=0x81, start_time=1_760_000_000, end_time=1_760_021_600
+    )
     (matches,) = session.matchers
     reply = _reply(session.sent[0])
     for offset in (0x04, 0x0C, 0x0E, 0x0F):
