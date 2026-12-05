@@ -41,7 +41,7 @@ ACK_TIMEOUT = 8.0
 # Whole-operation budget, command write to op-response.
 OPERATION_RESPONSE_TIMEOUT = 12.0
 
-# Nop, the command that draws no reply.
+# Nop, the command the lock does not answer.
 _NOP = 0x22
 
 
@@ -413,9 +413,9 @@ class Session:
             return
         if not answers:
             # A valid frame, but not the answer this command is waiting for
-            # (for example the acknowledgment (Magic.ACKNOWLEDGE) that precedes
-            # a settings response). It has already been passed to the state
-            # callback above; keep the future armed for the real answer.
+            # (for example the Magic.ACKNOWLEDGE frame that precedes a settings
+            # response). It has already been passed to the state callback
+            # above; keep the future armed for the real answer.
             _LOGGER.debug(
                 "%s: Response is not the awaited frame, waiting for next one",
                 self.name,
