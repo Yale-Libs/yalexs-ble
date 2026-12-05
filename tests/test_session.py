@@ -2499,7 +2499,7 @@ async def test_a_settled_status_push_completes_neither_operation_stage() -> None
 
 @pytest.mark.asyncio
 async def test_a_matcher_that_raises_on_a_cancelled_wait_does_not_raise() -> None:
-    """Row 23. The frame reaches the state callback when a matcher raises on a wait that
+    """The frame reaches the state callback when a matcher raises on a wait that
     already ended."""
     received: list[bytes] = []
     session = _make_session(received)

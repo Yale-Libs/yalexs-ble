@@ -53,7 +53,7 @@ class LeasedLock:
         self._ended = False
         # The task that runs operation, once _run has started it.
         self._operation: asyncio.Future[Any] | None = None
-        # Whether the lease cancelled that task, so the cleanup line reports its error.
+        # Whether the lease cancelled that task; a done callback then logs its error.
         self._operation_cancelled = False
         # The task an open exchange runs in.
         self._exchange_task: asyncio.Task[Any] | None = None
@@ -128,8 +128,12 @@ class LeasedLock:
             outcome_kept = not self._taken_back.done()
         finally:
             self._end()
-            if not outcome_kept:
-                self._log_operation_error()
+            if (
+                not outcome_kept
+                and (held := self._operation) is not None
+                and not self._operation_cancelled
+            ):
+                self._log_operation_error(held)
         if outcome_kept:
             return task.result()
         raise_if_stopped(self._name)
@@ -189,29 +193,15 @@ class LeasedLock:
         # Not awaited, so the holder's cleanup cannot hold _operation_lock.
         if (task := self._operation) is not None and task.cancel():
             self._operation_cancelled = True
-            task.add_done_callback(self._log_lease_cleanup_error)
+            task.add_done_callback(self._log_operation_error)
 
-    def _log_lease_cleanup_error(self, task: asyncio.Future[Any]) -> None:
-        """Log at debug the error a cancelled lease's operation ended with."""
+    def _log_operation_error(self, task: asyncio.Future[Any]) -> None:
+        """Log at debug the error operation's task ended with, if it ended with one."""
         if not task.cancelled() and (err := task.exception()) is not None:
             _LOGGER.debug(
-                "%s: The cancelled operation of the lease %s raised %s: %s",
-                self._lock_name(),
-                self._name,
-                type(err).__name__,
-                err,
-            )
-
-    def _log_operation_error(self) -> None:
-        """Log at debug an error operation ended with if the lease did not cancel it."""
-        if (
-            (task := self._operation) is not None
-            and not self._operation_cancelled
-            and not task.cancelled()
-            and (err := task.exception()) is not None
-        ):
-            _LOGGER.debug(
-                "%s: The operation of the lease %s raised %s: %s",
+                "%s: The cancelled operation of the lease %s raised %s: %s"
+                if self._operation_cancelled
+                else "%s: The operation of the lease %s raised %s: %s",
                 self._lock_name(),
                 self._name,
                 type(err).__name__,

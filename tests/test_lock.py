@@ -1679,7 +1679,7 @@ def test_operation_response_matcher_matches_only_its_opcode() -> None:
 
 
 def test_response_matcher_takes_only_a_response_frame_with_its_opcode() -> None:
-    """Row 37. With magic not given, the matcher takes 0xBB and the opcode only."""
+    """With magic not given, the matcher takes 0xBB and the opcode only."""
     matches = response_matcher(0x0A)
 
     assert matches(with_checksum("bb0a00000000000000000000000000000200"))
@@ -1692,7 +1692,7 @@ def test_response_matcher_takes_only_a_response_frame_with_its_opcode() -> None:
 def test_response_matcher_takes_a_frame_of_at_least_its_least_length(
     min_length: int,
 ) -> None:
-    """Row 37. A frame one byte shorter than min_length is not taken."""
+    """A frame one byte shorter than min_length is not taken."""
     matches = response_matcher(0x0A, min_length=min_length)
     frame = with_checksum("bb0a00000000000000000000000000000200")
 
@@ -1726,7 +1726,7 @@ def test_response_matcher_takes_a_frame_of_at_least_its_least_length(
 def test_response_matcher_takes_a_frame_whose_field_equals_the_value(
     field: dict[str, Any], taken: list[str], refused: list[str]
 ) -> None:
-    """Row 38. The field must also be in the frame and equal the value."""
+    """The field must also be in the frame and equal the value."""
     matches = response_matcher(0x02, offset=0x04, **field)
 
     assert all(matches(bytes.fromhex(frame)) for frame in taken)
@@ -1743,7 +1743,7 @@ def test_response_matcher_takes_a_frame_whose_field_equals_the_value(
 def test_response_matcher_takes_the_magic_it_is_given(
     magic: Magic | tuple[Magic, ...], taken: set[Magic]
 ) -> None:
-    """Row 39. The matcher takes 0xAA, or 0xAA or 0xBB, at byte 0."""
+    """The matcher takes 0xAA, or 0xAA or 0xBB, at byte 0."""
     matches = response_matcher(0x10, magic=magic)
 
     assert {member for member in Magic if matches(bytes([member, 0x10]))} == taken
@@ -1879,7 +1879,7 @@ def test_response_matcher_takes_the_magic_it_is_given(
 def test_response_matcher_refuses_a_call_formed_wrongly(
     refused: dict[str, Any], accepted: dict[str, Any], message: str
 ) -> None:
-    """Row 48. Each case raises ValueError, and its boundary value builds a matcher."""
+    """Each case raises ValueError, and its boundary value builds a matcher."""
     with pytest.raises(ValueError) as excinfo:
         response_matcher(**{"opcode": 0x02, **refused})
 
@@ -1889,7 +1889,7 @@ def test_response_matcher_refuses_a_call_formed_wrongly(
 
 
 def test_response_matcher_with_a_field_at_byte_0_takes_a_frame_from_2_bytes() -> None:
-    """Row 48. With no min_length, a field at byte 0 leaves the least length at 2."""
+    """With no min_length, a field at byte 0 leaves the least length at 2."""
     matches = response_matcher(0x02, offset=0, value=0xBB)
 
     assert matches(bytes([0xBB, 0x02]))
@@ -1941,7 +1941,7 @@ def test_response_matcher_with_a_field_at_byte_0_takes_a_frame_from_2_bytes() ->
 def test_each_builder_takes_a_frame_from_its_least_length(
     matches: Callable[[bytes], bool], frame: bytes, least: int
 ) -> None:
-    """Row 40. Each builder takes a frame of its least length, not one byte shorter."""
+    """Each builder takes a frame of its least length, not one byte shorter."""
     assert matches(frame[:least])
     assert not matches(frame[: least - 1])
 

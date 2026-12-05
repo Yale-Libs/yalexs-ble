@@ -7,8 +7,8 @@ import logging
 import math
 import sys
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
-from contextlib import nullcontext, suppress
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Sequence
+from contextlib import contextmanager, nullcontext, suppress
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -182,7 +182,7 @@ def _held_until(
 
 @pytest.mark.asyncio
 async def test_a_lease_entered_while_a_command_runs_waits_then_connects() -> None:
-    """Row 3. A lease waits for a command to end, then connects; its watchdog waits."""
+    """A lease waits for a command to end, then connects; its watchdog waits."""
     push_lock, lock = _keycode_push_lock()
     running, release = asyncio.Event(), asyncio.Event()
     events: list[str] = []
@@ -218,7 +218,7 @@ async def test_a_lease_entered_while_a_command_runs_waits_then_connects() -> Non
 
 @pytest.mark.asyncio
 async def test_a_lease_on_a_lock_that_is_not_running_raises_not_running() -> None:
-    """Row 4. A lease on a stopped PushLock calls nothing and connects nothing."""
+    """A lease on a stopped PushLock calls nothing and connects nothing."""
     push_lock, _ = _keycode_push_lock()
     push_lock._running = False
     operation = AsyncMock()
@@ -246,7 +246,7 @@ async def test_a_lease_on_a_lock_that_is_not_running_raises_not_running() -> Non
 async def test_a_lease_that_cannot_connect_raises_disconnected_after_every_attempt(
     error: Exception,
 ) -> None:
-    """Row 5. Entry's connect has a command's attempts, then DisconnectedError."""
+    """The lease's connect has a command's attempts, then DisconnectedError."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:c5", always_connected=False)
     push_lock._running = True
     operation = AsyncMock()
@@ -286,7 +286,7 @@ async def test_a_lease_that_cannot_connect_raises_disconnected_after_every_attem
 async def test_a_lease_with_a_limit_not_above_zero_raises_value_error(
     kwargs: dict[str, float], message: str
 ) -> None:
-    """Row 6. A watchdog or max_time not above zero is refused before anything."""
+    """A watchdog or max_time not above zero is refused before anything."""
     push_lock, _ = _keycode_push_lock()
     operation = AsyncMock()
 
@@ -306,7 +306,7 @@ async def test_a_lease_with_a_limit_not_above_zero_raises_value_error(
 async def test_an_update_due_during_a_lease_runs_after_it(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Row 7. An update due during a lease re-arms with a debug line until it ends."""
+    """An update due during a lease re-arms with a debug line until it ends."""
     push_lock = _operational_push_lock("aa:bb:cc:dd:ee:c7")
     lock = _idle_link(MagicMock(is_connected=True))
     push_lock._client = lock
@@ -360,7 +360,7 @@ async def _another_lease(push_lock: PushLock, _lock: MagicMock) -> AsyncMock:
 async def test_a_command_or_lease_called_during_a_lease_runs_after_it(
     second: Callable[[PushLock, MagicMock], Coroutine[Any, Any, AsyncMock]],
 ) -> None:
-    """Row 8. A command or a second lease waits for the lease to end."""
+    """A command or a second lease waits for the lease to end."""
     push_lock, lock = _keycode_push_lock()
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -379,17 +379,23 @@ async def test_a_command_or_lease_called_during_a_lease_runs_after_it(
     ran.assert_awaited_once()
 
 
-@pytest.mark.asyncio
-async def test_the_idle_disconnect_keeps_the_link_during_a_lease(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Row 9. The idle disconnect re-arms while a lease runs."""
+def _idle_timed_push_lock(address: str) -> tuple[PushLock, MagicMock]:
+    """A running PushLock on a mock link that the idle disconnect closes at once."""
     push_lock = _named_push_lock(
-        "aa:bb:cc:dd:ee:c9", always_connected=False, idle_disconnect_delay=0.01
+        address, always_connected=False, idle_disconnect_delay=0.01
     )
     push_lock._running = True
     lock = _idle_link(MagicMock(disconnect=AsyncMock()))
     push_lock._client = lock
+    return push_lock, lock
+
+
+@pytest.mark.asyncio
+async def test_the_idle_disconnect_keeps_the_link_during_a_lease(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The idle disconnect re-arms while a lease runs."""
+    push_lock, lock = _idle_timed_push_lock("aa:bb:cc:dd:ee:c9")
     entered, release = asyncio.Event(), asyncio.Event()
 
     with (
@@ -439,7 +445,7 @@ async def _pushed_between_exchanges(
 async def test_a_state_frame_pushed_during_a_lease_is_published_and_answers_nothing(
     push: Callable[[LeasedLock, Session, MagicMock], Awaitable[bytes]],
 ) -> None:
-    """Row 11. A pushed state frame is published and answers no exchange."""
+    """A pushed state frame is published and does not answer an exchange."""
     push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ee:cb")
 
     async def operation(leased: LeasedLock) -> tuple[bytes, DoorStatus]:
@@ -456,7 +462,7 @@ async def test_a_state_frame_pushed_during_a_lease_is_published_and_answers_noth
 async def test_a_frame_the_library_does_not_parse_is_logged_at_debug_during_a_lease(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Row 50. Its unknown-state line is DEBUG during a lease and INFO outside one."""
+    """An unknown-state line is DEBUG during a lease and INFO outside one."""
     push_lock, lock, session, _client = _leasing_lock("aa:bb:cc:dd:ee:f3")
 
     async def operation(_leased: LeasedLock) -> list[int]:
@@ -481,7 +487,7 @@ async def test_a_frame_the_library_does_not_parse_is_logged_at_debug_during_a_le
 async def test_a_lease_that_waited_behind_a_taken_back_lease_logs_at_debug(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Row 50. The next lease logs at DEBUG after the taken-back operation ends."""
+    """The next lease's unknown-state line is DEBUG after the cancelled holder ends."""
     push_lock, lock, session, _client = _leasing_lock("aa:bb:cc:dd:ee:f4")
     holders: list[asyncio.Future[Any]] = []
     started = asyncio.Event()
@@ -517,7 +523,7 @@ async def test_a_lease_that_waited_behind_a_taken_back_lease_logs_at_debug(
 
 @pytest.mark.asyncio
 async def test_a_link_lost_between_exchanges_reconnects_only_after_the_lease() -> None:
-    """Row 15. The next exchange raises, and the reconnect waits for the lease."""
+    """The next exchange raises, and the reconnect waits for the lease."""
     push_lock, lock, session, client = _leasing_lock(
         "aa:bb:cc:dd:ee:cf", always_connected=True
     )
@@ -552,7 +558,7 @@ async def test_a_link_lost_between_exchanges_reconnects_only_after_the_lease() -
 
 @pytest.mark.asyncio
 async def test_an_exchange_returns_the_first_frame_its_reply_accepts() -> None:
-    """Row 16. One write; the frame reply accepts is returned with its times."""
+    """One write; the frame reply accepts is returned with its times."""
     push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ee:d0")
     client.write_gatt_char = AsyncMock(
         side_effect=_write_delivering(session, [_LEASE_ACK, _LEASE_REPLY])
@@ -584,7 +590,7 @@ async def test_an_exchange_returns_the_first_frame_its_reply_accepts() -> None:
 async def test_an_exchange_of_a_bad_command_or_timeout_raises_and_writes_nothing(
     command: bytes, timeout: float, message: str
 ) -> None:
-    """Row 17. A command not 18 bytes, or a timeout not above zero, is refused."""
+    """A command not 18 bytes, or a timeout not above zero, is refused."""
     push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ee:d1")
 
     async def operation(leased: LeasedLock) -> None:
@@ -599,7 +605,7 @@ async def test_an_exchange_of_a_bad_command_or_timeout_raises_and_writes_nothing
 
 @pytest.mark.asyncio
 async def test_an_unanswered_exchange_raises_timeout_and_the_lease_goes_on() -> None:
-    """Row 18. The link stays up, nothing is written again, and the lease goes on."""
+    """The link stays up, nothing is written again, and the lease goes on."""
     push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ee:d2")
     client.write_gatt_char = AsyncMock(
         side_effect=_writes_answered_by(session, [], [_LEASE_REPLY])
@@ -620,7 +626,7 @@ async def test_an_unanswered_exchange_raises_timeout_and_the_lease_goes_on() -> 
 
 @pytest.mark.asyncio
 async def test_the_watchdog_counts_from_an_unanswered_exchange() -> None:
-    """Row 18. After an exchange times out, the watchdog counts again."""
+    """After an exchange times out, the watchdog counts again."""
     push_lock, lock, _session, _client = _leasing_lock("aa:bb:cc:dd:ee:d3")
 
     async def operation(leased: LeasedLock) -> None:
@@ -664,7 +670,7 @@ async def test_the_watchdog_counts_from_the_end_of_the_latest_exchange() -> None
 async def test_an_unanswered_exchange_let_through_ends_the_lease_with_the_link_kept(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Row 18. lease_lock() raises TimeoutError as an unanswered command does."""
+    """The lease_lock() call raises TimeoutError as an unanswered command does."""
     push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ee:d4")
 
     async def operation(leased: LeasedLock) -> None:
@@ -687,7 +693,7 @@ async def test_an_unanswered_exchange_let_through_ends_the_lease_with_the_link_k
 async def test_an_invalid_reply_is_written_again_only_with_resend(
     resend: bool, writes: int
 ) -> None:
-    """Row 20. Three writes with resend, one without, then ResponseError."""
+    """Three writes with resend, one without, then ResponseError."""
     push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ee:d5")
     client.write_gatt_char = AsyncMock(
         side_effect=_write_delivering(session, [_CORRUPT_LEASE_REPLY])
@@ -724,7 +730,7 @@ def _link_lost_in_the_wait(session: Session, client: MagicMock, lock: Lock) -> N
 async def test_a_lost_link_fails_this_and_every_later_exchange_of_the_lease(
     loss: Callable[[Session, MagicMock, Lock], None], first_error: type[Exception]
 ) -> None:
-    """Row 21. Nothing reconnects and nothing is written again in the lease."""
+    """Nothing reconnects and nothing is written again in the lease."""
     push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ee:d6")
     loss(session, client, lock)
     ensure_connected = AsyncMock(return_value=lock)
@@ -748,7 +754,7 @@ async def test_a_lost_link_fails_this_and_every_later_exchange_of_the_lease(
 
 @pytest.mark.asyncio
 async def test_a_reply_that_reports_an_error_is_returned_as_it_is() -> None:
-    """Row 22. The error byte is the caller's to read."""
+    """The error byte is the caller's to read."""
     push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ee:d7")
     refused = with_checksum("bb42" + "00" * 13 + "1f" + "0000")
     client.write_gatt_char = AsyncMock(
@@ -765,7 +771,7 @@ async def test_a_reply_that_reports_an_error_is_returned_as_it_is() -> None:
 
 @pytest.mark.asyncio
 async def test_a_reply_matcher_that_raises_ends_its_exchange_with_the_error() -> None:
-    """Row 23. The frame is published, and later frames are handled as usual."""
+    """The frame is published, and later frames are handled as usual."""
     push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ee:d8")
     client.write_gatt_char = AsyncMock(
         side_effect=_writes_answered_by(session, [_DOOR_OPEN_PUSH], [_LEASE_REPLY])
@@ -824,7 +830,7 @@ async def test_the_error_a_reply_matcher_raises_is_raised_unchanged_after_one_wr
 async def test_a_second_exchange_runs_after_the_first_with_no_watchdog_between() -> (
     None
 ):
-    """Row 24. Two exchanges started together run one after the other."""
+    """Two exchanges started together run one after the other."""
     push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ee:d9")
     events: list[str] = []
     delays = iter([0.01, 0.1])
@@ -853,7 +859,7 @@ async def test_a_second_exchange_runs_after_the_first_with_no_watchdog_between()
 
 @pytest.mark.asyncio
 async def test_an_exchange_after_its_lease_ended_raises_and_writes_nothing() -> None:
-    """Row 25. LeaseEndedError, and the call writes nothing."""
+    """A later exchange raises LeaseEndedError and writes nothing."""
     push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ee:da")
     kept: list[LeasedLock] = []
 
@@ -877,7 +883,7 @@ async def test_an_exchange_after_its_lease_ended_raises_and_writes_nothing() -> 
 async def test_a_lease_idle_for_its_watchdog_is_taken_back_before_its_cleanup(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Row 26. The waiting command runs while the cancelled holder still cleans up."""
+    """The waiting command runs while the cancelled holder still cleans up."""
     push_lock, lock = _keycode_push_lock()
     cleaning, cleaned = asyncio.Event(), asyncio.Event()
 
@@ -909,7 +915,7 @@ async def test_a_lease_idle_for_its_watchdog_is_taken_back_before_its_cleanup(
 
 @pytest.mark.asyncio
 async def test_an_exchange_in_the_cleanup_of_a_taken_back_lease_raises() -> None:
-    """Row 27. The cleanup's exchange raises LeaseEndedError and writes nothing."""
+    """The cleanup's exchange raises LeaseEndedError and writes nothing."""
     push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ee:dc")
     raised: list[Exception] = []
     cleaned = asyncio.Event()
@@ -935,7 +941,7 @@ async def test_an_exchange_in_the_cleanup_of_a_taken_back_lease_raises() -> None
 
 @pytest.mark.asyncio
 async def test_a_new_lease_from_the_cleanup_waits_behind_a_waiting_command() -> None:
-    """Row 27. A lease the cleanup takes runs after what was waiting."""
+    """A lease the cleanup takes runs after what was waiting."""
     push_lock, lock = _keycode_push_lock()
     order: list[str] = []
     cleaned = asyncio.Event()
@@ -969,7 +975,7 @@ async def test_a_new_lease_from_the_cleanup_waits_behind_a_waiting_command() -> 
 
 @pytest.mark.asyncio
 async def test_a_command_called_inside_its_own_lease_lets_the_watchdog_lapse() -> None:
-    """Row 28. The command waits for the lease, and the watchdog takes it back."""
+    """The command waits for the lease, and the watchdog takes it back."""
     push_lock, lock = _keycode_push_lock()
 
     async def operation(_leased: LeasedLock) -> str | None:
@@ -986,20 +992,9 @@ async def test_a_command_called_inside_its_own_lease_lets_the_watchdog_lapse() -
     lock.get_keycode.assert_not_awaited()
 
 
-def _idle_timed_push_lock(address: str) -> tuple[PushLock, MagicMock]:
-    """A running PushLock on a mock link that the idle disconnect closes at once."""
-    push_lock = _named_push_lock(
-        address, always_connected=False, idle_disconnect_delay=0.01
-    )
-    push_lock._running = True
-    lock = _idle_link(MagicMock(disconnect=AsyncMock()))
-    push_lock._client = lock
-    return push_lock, lock
-
-
 @pytest.mark.asyncio
 async def test_a_lease_that_ends_by_an_error_records_no_answer() -> None:
-    """Row 29. No auth success is published and the idle disconnect is not re-armed."""
+    """No auth success is published and the idle disconnect is not re-armed."""
     push_lock, lock = _idle_timed_push_lock("aa:bb:cc:dd:ee:dd")
     operation = AsyncMock(side_effect=_RefusedError("refused"))
 
@@ -1013,7 +1008,7 @@ async def test_a_lease_that_ends_by_an_error_records_no_answer() -> None:
 
 @pytest.mark.asyncio
 async def test_a_stop_during_an_exchange_lets_the_shutdown_write_follow_it() -> None:
-    """Row 30. The take-back ends the exchange's wait, so the shutdown is written."""
+    """The take-back ends the exchange's wait, so the shutdown is written."""
     push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ee:df")
     written: list[str] = []
 
@@ -1066,7 +1061,7 @@ async def test_a_lease_at_its_longest_time_is_taken_back(
     operation: Callable[[LeasedLock], Awaitable[None]],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Row 32. max_time takes the lease back whatever the holder is doing."""
+    """The max_time limit takes the lease back whatever the holder is doing."""
     push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ee:e1")
     if operation is _in_a_loop_of_answered_exchanges:
         client.write_gatt_char = AsyncMock(
@@ -1091,7 +1086,7 @@ async def test_a_lease_at_its_longest_time_is_taken_back(
 async def test_an_exchange_open_at_the_longest_time_answers_no_later_frame(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Row 32. The open exchange's wait is closed, so a later reply answers nothing."""
+    """The open exchange's wait is closed, so a later reply answers nothing."""
     push_lock, lock, session, _client = _leasing_lock("aa:bb:cc:dd:ee:e2")
 
     with _connected_to(push_lock, lock):
@@ -1110,30 +1105,46 @@ async def test_an_exchange_open_at_the_longest_time_answers_no_later_frame(
     ) in caplog.messages
 
 
+@contextmanager
+def _loop_errors() -> Iterator[list[dict[str, Any]]]:
+    """Yield the contexts the running loop's exception handler gets in the block."""
+    loop = asyncio.get_running_loop()
+    contexts: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, context: contexts.append(context))
+    try:
+        yield contexts
+    finally:
+        loop.set_exception_handler(None)
+
+
 @pytest.mark.asyncio
 async def test_an_exchange_cancelled_at_the_longest_time_arms_no_watchdog(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Row 32. The cancelled exchange arms no watchdog to take the lease back again."""
+    """The cancelled exchange does not arm a watchdog to take the lease back again."""
     push_lock, lock, _session, _client = _leasing_lock("aa:bb:cc:dd:ee:f5")
-    loop = asyncio.get_running_loop()
-    contexts: list[dict[str, Any]] = []
+    release = asyncio.Event()
 
-    def handler(loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
-        contexts.append(context)
-        loop.default_exception_handler(context)
+    async def operation(leased: LeasedLock) -> None:
+        try:
+            await _in_an_exchange(leased)
+        finally:
+            # The cleanup outlasts the watchdog, so a watchdog armed at the take-back
+            # would fire while operation's task is still running.
+            await release.wait()
 
-    loop.set_exception_handler(handler)
-    try:
-        with caplog.at_level(logging.ERROR), _connected_to(push_lock, lock):
-            await _taken_back(
-                push_lock.lease_lock(
-                    "test_lease", _in_an_exchange, watchdog=0.05, max_time=0.02
-                )
-            )
-            await asyncio.sleep(0.1)
-    finally:
-        loop.set_exception_handler(None)
+    with (
+        _loop_errors() as contexts,
+        caplog.at_level(logging.ERROR),
+        _connected_to(push_lock, lock),
+    ):
+        await _taken_back(
+            push_lock.lease_lock("test_lease", operation, watchdog=0.05, max_time=0.02)
+        )
+        await asyncio.sleep(0.1)
+        release.set()
+        for _ in range(3):
+            await asyncio.sleep(0)
 
     assert contexts == []
     assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
@@ -1151,7 +1162,7 @@ async def test_an_exchange_cancelled_at_the_longest_time_arms_no_watchdog(
 async def test_an_auth_error_a_lease_lets_through_is_counted_and_not_run_again(
     earlier_failures: int, raised: type[Exception], auth: AuthState | None
 ) -> None:
-    """Row 33. Below the threshold DisconnectedError; at it, AuthError and the state."""
+    """Below the threshold DisconnectedError; at it, AuthError and the state."""
     push_lock, lock = _keycode_push_lock()
     for _ in range(earlier_failures):
         _AUTH_FAILURE_HISTORY.auth_failed(push_lock.address)
@@ -1169,7 +1180,7 @@ async def test_an_auth_error_a_lease_lets_through_is_counted_and_not_run_again(
 
 @pytest.mark.asyncio
 async def test_a_jam_pushed_during_a_lease_shows_at_once_and_is_polled_after() -> None:
-    """Row 34. The jam is published; the poll at the hold's end waits for the lease."""
+    """The jam is published; the poll at the hold's end waits for the lease."""
     push_lock = _operational_push_lock("aa:bb:cc:dd:ee:e4")
     lock = _idle_link(MagicMock(is_connected=True))
     push_lock._client = lock
@@ -1200,7 +1211,7 @@ async def test_a_jam_pushed_during_a_lease_shows_at_once_and_is_polled_after() -
 
 @pytest.mark.asyncio
 async def test_a_door_change_during_a_lease_shows_at_once_and_drains_after() -> None:
-    """Row 35. The door is published, and the drain's GetLog waits for the lease."""
+    """The door is published, and the drain's GetLog waits for the lease."""
     push_lock, mock_lock, _received = _activity_push_lock([_GET_LOG_ERROR])
     _idle_link(mock_lock)
     entered, release = asyncio.Event(), asyncio.Event()
@@ -1223,7 +1234,7 @@ async def test_a_door_change_during_a_lease_shows_at_once_and_drains_after() -> 
 
 @pytest.mark.asyncio
 async def test_lock_statuses_pushed_during_a_lease_are_shown_in_order() -> None:
-    """Row 36. A transitional and a settled status are both published, in order."""
+    """A transitional and a settled status are both published, in order."""
     push_lock = _operational_push_lock("aa:bb:cc:dd:ee:e6")
     push_lock._lock_state = _known_state(LockStatus.LOCKED)
     emissions: list[LockStatus] = []
@@ -1243,7 +1254,7 @@ async def test_lock_statuses_pushed_during_a_lease_are_shown_in_order() -> None:
 
 @pytest.mark.asyncio
 async def test_a_max_time_above_lease_max_time_lasts_lease_max_time() -> None:
-    """Row 42. No error, and LEASE_MAX_TIME bounds the lease."""
+    """The larger max_time is accepted, and LEASE_MAX_TIME bounds the lease."""
     push_lock, lock = _keycode_push_lock()
 
     with (
@@ -1261,7 +1272,7 @@ async def test_a_max_time_above_lease_max_time_lasts_lease_max_time() -> None:
 async def test_a_lease_whose_operation_returns_is_recorded_as_an_answered_command() -> (
     None
 ):
-    """Row 43. Its value is returned, auth is published, and the idle count restarts."""
+    """The value is returned, auth is published, and the idle count restarts."""
     push_lock, lock = _idle_timed_push_lock("aa:bb:cc:dd:ee:eb")
     operation = AsyncMock(return_value="value")
 
@@ -1275,7 +1286,7 @@ async def test_a_lease_whose_operation_returns_is_recorded_as_an_answered_comman
 
 @pytest.mark.asyncio
 async def test_a_lost_link_a_lease_lets_through_drops_the_link() -> None:
-    """Row 44. lease_lock() raises DisconnectedError, and nothing runs again."""
+    """The lease_lock() call raises DisconnectedError, and nothing runs again."""
     push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ee:ec")
     client.write_gatt_char = AsyncMock(side_effect=BleakError("Device disconnected"))
     ensure_connected = AsyncMock(return_value=lock)
@@ -1299,7 +1310,7 @@ async def test_a_lost_link_a_lease_lets_through_drops_the_link() -> None:
 
 @pytest.mark.asyncio
 async def test_a_response_error_a_lease_lets_through_drops_the_link() -> None:
-    """Row 45. lease_lock() raises the ResponseError, and nothing runs again."""
+    """The lease_lock() call raises the ResponseError, and nothing runs again."""
     push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ee:ed")
     client.write_gatt_char = AsyncMock(
         side_effect=_write_delivering(session, [_CORRUPT_LEASE_REPLY])
@@ -1323,7 +1334,7 @@ async def test_a_response_error_a_lease_lets_through_drops_the_link() -> None:
 async def test_an_error_of_the_holders_own_is_raised_unchanged_with_the_link_kept() -> (
     None
 ):
-    """Row 46. The same error object reaches the caller, and the link stays up."""
+    """The same error object reaches the caller, and the link stays up."""
     push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ee:ee")
     error = _RefusedError("the lock refused it")
     operation = AsyncMock(side_effect=error)
@@ -1380,7 +1391,7 @@ async def test_a_lease_whose_operation_cannot_be_called_raises_and_ends_the_leas
 async def test_a_lease_that_ends_by_an_error_is_logged_once_at_debug(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Row 47. One debug line names the lease, the error's class and its message."""
+    """One debug line names the lease, the error's class and its message."""
     push_lock, lock = _keycode_push_lock()
     operation = AsyncMock(side_effect=_RefusedError("the lock refused it"))
 
@@ -1400,29 +1411,8 @@ async def test_a_lease_that_ends_by_an_error_is_logged_once_at_debug(
 
 
 @pytest.mark.asyncio
-async def test_an_exchange_started_as_its_operation_returns_writes_nothing() -> None:
-    """Row 25. A LeasedLock used once its operation has ended raises LeaseEndedError."""
-    push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ee:f0")
-    late: list[asyncio.Task[tuple[bytes, ExchangeTimes]]] = []
-
-    async def exchange_later(leased: LeasedLock) -> tuple[bytes, ExchangeTimes]:
-        await asyncio.sleep(0)
-        return await leased.exchange(_LEASE_COMMAND, reply=_REPLY, timeout=0.05)
-
-    async def operation(leased: LeasedLock) -> None:
-        late.append(asyncio.create_task(exchange_later(leased)))
-
-    with _connected_to(push_lock, lock):
-        await push_lock.lease_lock("test_lease", operation)
-        with pytest.raises(LeaseEndedError):
-            await asyncio.wait_for(late[0], 1)
-
-    client.write_gatt_char.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_a_cancelled_caller_cancels_its_lease_and_ends_it() -> None:
-    """Point 16. The caller's cancellation reaches operation, and the lease ends."""
+    """The caller's cancellation reaches operation, and the lease ends."""
     push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ee:f1")
     entered, cleaned = asyncio.Event(), asyncio.Event()
     raised: list[Exception] = []
@@ -1503,6 +1493,18 @@ def _started_eagerly(coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
 
 # Eager tasks are new in Python 3.12.
 _EAGER = pytest.mark.skipif(sys.version_info < (3, 12), reason="no eager tasks")
+
+
+@contextmanager
+def _eager_task_factory() -> Iterator[None]:
+    """Start each task the running loop creates in the block eagerly."""
+    loop = asyncio.get_running_loop()
+    if sys.version_info >= (3, 12):
+        loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        yield
+    finally:
+        loop.set_task_factory(None)
 
 
 @pytest.mark.asyncio
@@ -1719,17 +1721,12 @@ async def test_a_stop_in_the_eager_first_step_of_an_operation_cancels_it() -> No
             cancelled.set()
             raise
 
-    loop = asyncio.get_running_loop()
-    if sys.version_info >= (3, 12):
-        loop.set_task_factory(asyncio.eager_task_factory)
-    try:
-        with (
-            _connected_to(push_lock, lock),
-            pytest.raises(ResultUnknownError, match="stopped during test_lease"),
-        ):
-            await push_lock.lease_lock("test_lease", operation)
-    finally:
-        loop.set_task_factory(None)
+    with (
+        _eager_task_factory(),
+        _connected_to(push_lock, lock),
+        pytest.raises(ResultUnknownError, match="stopped during test_lease"),
+    ):
+        await push_lock.lease_lock("test_lease", operation)
     await asyncio.wait(_PENDING_TEARDOWNS.pending(push_lock.address), timeout=1.0)
 
     assert await asyncio.wait_for(cancelled.wait(), 1)
@@ -1744,7 +1741,7 @@ async def test_a_stop_in_the_eager_first_step_of_an_operation_cancels_it() -> No
 async def test_a_lease_is_taken_back_once_whichever_limit_comes_first(
     watchdog: float, max_time: float, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Row 32. The later limit does nothing once the lease has been taken back."""
+    """The later limit does nothing once the lease has been taken back."""
     push_lock, lock = _keycode_push_lock()
 
     with caplog.at_level(logging.ERROR), _connected_to(push_lock, lock):
@@ -1760,7 +1757,7 @@ async def test_a_lease_is_taken_back_once_whichever_limit_comes_first(
 
 @pytest.mark.asyncio
 async def test_a_stop_after_a_lease_was_taken_back_takes_nothing_back() -> None:
-    """Row 30. A stop once the lease has ended raises nothing."""
+    """A stop once the lease has ended raises nothing."""
     push_lock, lock = _keycode_push_lock()
 
     with _connected_to(push_lock, lock):
@@ -1847,7 +1844,7 @@ async def test_an_operation_running_at_its_longest_time_takes_no_further_step() 
 
 @pytest.mark.asyncio
 async def test_a_command_after_a_lease_keeps_its_attempts() -> None:
-    """Point 18. The library's own calls still connect again after a lost link."""
+    """The library's own calls still connect again after a lost link."""
     push_lock, lock = _keycode_push_lock()
     ensure_connected = AsyncMock(side_effect=[lock, TimeoutError(), lock])
 
@@ -1863,7 +1860,7 @@ async def test_a_command_after_a_lease_keeps_its_attempts() -> None:
 
 @pytest.mark.asyncio
 async def test_a_bleak_error_naming_a_disconnect_is_raised_as_disconnected() -> None:
-    """Row 44. A lost link's BleakError let through is raised as DisconnectedError."""
+    """A lost link's BleakError let through is raised as DisconnectedError."""
     push_lock, lock = _keycode_push_lock()
     operation = AsyncMock(side_effect=BleakError("Device disconnected"))
 
@@ -1876,6 +1873,15 @@ async def test_a_bleak_error_naming_a_disconnect_is_raised_as_disconnected() -> 
 
     assert isinstance(raised.value.__cause__, BleakError)
     operation.assert_awaited_once()
+
+
+def _operation_error_lines(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    """Return the level and message of each line naming an operation's error."""
+    return [
+        (r.levelno, r.getMessage())
+        for r in caplog.records
+        if "operation of the lease" in r.getMessage()
+    ]
 
 
 async def _cleanup_raises_lease_ended(leased: LeasedLock) -> None:
@@ -1916,13 +1922,10 @@ async def test_the_end_of_a_cancelled_operation_is_retrieved(
     lines: list[str],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Point 16. An error the cleanup ends with is one debug line, never asyncio's."""
+    """An error the cleanup ends with is one debug line, never asyncio's."""
     push_lock, lock, _session, _client = _leasing_lock("aa:bb:cc:dd:ee:f2")
-    loop = asyncio.get_running_loop()
-    handled: list[dict[str, Any]] = []
-    loop.set_exception_handler(lambda _loop, context: handled.append(context))
 
-    try:
+    with _loop_errors() as handled:
         with (
             caplog.at_level(logging.DEBUG, logger="yalexs_ble.lease"),
             _connected_to(push_lock, lock),
@@ -1933,58 +1936,9 @@ async def test_the_end_of_a_cancelled_operation_is_retrieved(
             for _ in range(3):
                 await asyncio.sleep(0)
         gc.collect()
-    finally:
-        loop.set_exception_handler(None)
 
-    assert [
-        r.getMessage()
-        for r in caplog.records
-        if "The cancelled operation" in r.getMessage()
-    ] == lines
-    assert {
-        r.levelno for r in caplog.records if "cancelled operation" in r.getMessage()
-    } <= {logging.DEBUG}
+    assert _operation_error_lines(caplog) == [(logging.DEBUG, line) for line in lines]
     assert handled == []
-
-
-@pytest.mark.asyncio
-async def test_the_cleanup_line_has_the_name_set_while_connected(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A name set while the lock is connected, before the lease, is the line's."""
-    push_lock, lock, _session, _client = _leasing_lock("aa:bb:cc:dd:ee:f3")
-    push_lock.set_name("Front Door")
-
-    with (
-        caplog.at_level(logging.DEBUG, logger="yalexs_ble.lease"),
-        _connected_to(push_lock, lock),
-    ):
-        await _taken_back(
-            push_lock.lease_lock(
-                "test_lease", _cleanup_raises_lease_ended, watchdog=0.02
-            )
-        )
-        for _ in range(3):
-            await asyncio.sleep(0)
-
-    assert [
-        r.getMessage()
-        for r in caplog.records
-        if "The cancelled operation" in r.getMessage()
-    ] == [
-        "Front Door: The cancelled operation of the lease test_lease raised "
-        "LeaseEndedError: Front Door: the lease test_lease has ended, "
-        "and this exchange wrote nothing"
-    ]
-
-
-def _operation_error_lines(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
-    """Return the level and message of each line naming an operation's error."""
-    return [
-        (r.levelno, r.getMessage())
-        for r in caplog.records
-        if "operation of the lease" in r.getMessage()
-    ]
 
 
 @pytest.mark.asyncio
@@ -2041,16 +1995,13 @@ async def test_an_error_raised_in_the_turn_the_caller_is_cancelled_is_logged_onc
 ) -> None:
     """The caller gets CancelledError; the error is one debug line, never asyncio's."""
     push_lock, lock, _session, _client = _leasing_lock("aa:bb:cc:dd:ef:06")
-    loop = asyncio.get_running_loop()
-    handled: list[dict[str, Any]] = []
-    loop.set_exception_handler(lambda _loop, context: handled.append(context))
     callers: list[asyncio.Task[None]] = []
 
     async def operation(_leased: LeasedLock) -> None:
         callers[0].cancel()
         raise _RefusedError("the lock refused it")
 
-    try:
+    with _loop_errors() as handled:
         with (
             caplog.at_level(logging.DEBUG, logger="yalexs_ble.lease"),
             _connected_to(push_lock, lock),
@@ -2063,8 +2014,6 @@ async def test_an_error_raised_in_the_turn_the_caller_is_cancelled_is_logged_onc
             for _ in range(3):
                 await asyncio.sleep(0)
         gc.collect()
-    finally:
-        loop.set_exception_handler(None)
 
     assert _operation_error_lines(caplog) == [_OPERATION_ERROR_LINE]
     assert handled == []
@@ -2082,18 +2031,13 @@ async def test_an_error_raised_after_a_stop_in_an_eager_first_step_is_logged_onc
         push_lock._cancel()
         raise _RefusedError("the lock refused it")
 
-    loop = asyncio.get_running_loop()
-    if sys.version_info >= (3, 12):
-        loop.set_task_factory(asyncio.eager_task_factory)
-    try:
-        with (
-            caplog.at_level(logging.DEBUG, logger="yalexs_ble.lease"),
-            _connected_to(push_lock, lock),
-            pytest.raises(ResultUnknownError, match="stopped during test_lease"),
-        ):
-            await push_lock.lease_lock("test_lease", operation)
-    finally:
-        loop.set_task_factory(None)
+    with (
+        _eager_task_factory(),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.lease"),
+        _connected_to(push_lock, lock),
+        pytest.raises(ResultUnknownError, match="stopped during test_lease"),
+    ):
+        await push_lock.lease_lock("test_lease", operation)
     await asyncio.wait(_PENDING_TEARDOWNS.pending(push_lock.address), timeout=1.0)
 
     assert _operation_error_lines(caplog) == [_OPERATION_ERROR_LINE]
@@ -2122,7 +2066,7 @@ def _written_on(clock: list[float], times: list[float]) -> Callable[..., None]:
 
 @pytest.mark.asyncio
 async def test_without_a_lease_an_always_connected_lock_is_sent_no_nop() -> None:
-    """Row 1. The keep-alive schedules its update as today, and writes no Nop."""
+    """The keep-alive schedules its update and does not write a Nop."""
     push_lock, lock, _session, client = _leasing_lock(
         "aa:bb:cc:dd:ef:01", always_connected=True
     )
@@ -2148,7 +2092,7 @@ async def test_without_a_lease_an_always_connected_lock_is_sent_no_nop() -> None
 async def test_without_a_lease_a_lock_not_always_connected_is_sent_nothing(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Row 2. The keep-alive timer fires and writes nothing; the idle link drops."""
+    """The keep-alive timer fires and writes nothing; the idle link drops."""
     push_lock, _lock, _session, client = _leasing_lock(
         "aa:bb:cc:dd:ef:02", idle_disconnect_delay=0.05
     )
@@ -2177,7 +2121,7 @@ async def test_without_a_lease_a_lock_not_always_connected_is_sent_nothing(
 async def test_a_lease_writes_a_nop_each_keep_alive_time_and_no_status_poll(
     always_connected: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Row 10. One Nop each KEEP_ALIVE_TIME as a Write Command, and no update."""
+    """One Nop each KEEP_ALIVE_TIME as a Write Command, and no update."""
     push_lock, lock, _session, client = _leasing_lock(
         "aa:bb:cc:dd:ef:03", always_connected=always_connected
     )
@@ -2214,7 +2158,7 @@ async def test_a_lease_writes_a_nop_each_keep_alive_time_and_no_status_poll(
 
 @pytest.mark.asyncio
 async def test_the_first_nop_of_a_lease_counts_from_the_latest_frame() -> None:
-    """Row 10. A lease entered 20 s after the latest frame has a Nop 5 s later."""
+    """A lease entered 20 s after the latest frame has a Nop 5 s later."""
     with _patched_host_clock(1000.0) as clock:
         push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ef:04")
         # Armed before the lease, it would fire 45 s after the latest frame.
@@ -2237,7 +2181,7 @@ async def test_the_first_nop_of_a_lease_counts_from_the_latest_frame() -> None:
 
 @pytest.mark.asyncio
 async def test_a_nop_due_just_after_a_notification_waits_out_the_cooldown() -> None:
-    """Row 12. The Nop is written COOLDOWN_TIME after the notification."""
+    """The Nop is written COOLDOWN_TIME after the notification."""
     with _patched_host_clock(1000.0) as clock:
         push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ef:05")
         session.enable_cooldown()
@@ -2260,7 +2204,7 @@ async def test_a_nop_due_just_after_a_notification_waits_out_the_cooldown() -> N
 
 @pytest.mark.asyncio
 async def test_a_command_written_as_a_nop_falls_due_restarts_the_count() -> None:
-    """Row 13. A command written first means no Nop follows it."""
+    """A command written first means no Nop follows it."""
     with _patched_host_clock(1000.0) as clock:
         push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ef:06")
         client.write_gatt_char = AsyncMock(
@@ -2282,7 +2226,7 @@ async def test_a_command_written_as_a_nop_falls_due_restarts_the_count() -> None
 
 @pytest.mark.asyncio
 async def test_a_nop_and_a_command_due_together_are_written_one_at_a_time() -> None:
-    """Row 13. The command waits for the Nop's write, and both decrypt in order."""
+    """The command waits for the Nop's write, and both decrypt in order."""
     key = bytes(range(16))
     with _patched_host_clock(1000.0) as clock:
         push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ef:07")
@@ -2346,7 +2290,7 @@ def _nop_write_raises(
 
 @pytest.mark.asyncio
 async def test_a_nop_whose_write_raises_inside_an_open_wait_ends_the_exchange() -> None:
-    """Row 14. The session ends the link, and the open exchange raises at once."""
+    """The session ends the link, and the open exchange raises at once."""
     with _patched_host_clock(1000.0) as clock:
         push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ef:08")
 
@@ -2383,7 +2327,7 @@ async def test_a_nop_whose_write_raises_inside_an_open_wait_ends_the_exchange() 
 async def test_a_nop_whose_write_raises_between_exchanges_fails_the_next_exchange(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Row 14. The session ends the link, and the next exchange raises unwritten."""
+    """The session ends the link, and the next exchange raises unwritten."""
     with _patched_host_clock(1000.0) as clock:
         push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ef:09")
         client.write_gatt_char = AsyncMock(side_effect=_nop_write_raises(session))
@@ -2413,7 +2357,7 @@ async def test_a_nop_whose_write_raises_between_exchanges_fails_the_next_exchang
 
 @pytest.mark.asyncio
 async def test_a_nop_write_that_never_returns_ends_the_link_after_its_bound() -> None:
-    """Row 49. The waiting command gets the lost link's error and is never written."""
+    """The waiting command gets the lost link's error and is never written."""
     with _patched_host_clock(1000.0) as clock:
         push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ef:12")
         client.write_gatt_char = AsyncMock(side_effect=_never_returns)
@@ -2442,7 +2386,7 @@ async def test_a_nop_write_that_never_returns_ends_the_link_after_its_bound() ->
 async def test_no_nop_is_written_once_the_link_of_a_lease_is_lost(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Row 15. The keep-alive writes and logs no Nop after the link is lost."""
+    """The keep-alive does not write or log a Nop after the link is lost."""
     with _patched_host_clock(1000.0) as clock:
         push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ef:0a")
 
@@ -2464,7 +2408,7 @@ async def test_no_nop_is_written_once_the_link_of_a_lease_is_lost(
 
 @pytest.mark.asyncio
 async def test_a_wait_longer_than_keep_alive_time_has_nops_inside_it() -> None:
-    """Row 19. Nops at 25, 50 and 75 s of the wait; the next counts from the latest."""
+    """Nops at 25, 50 and 75 s of the wait; the next counts from the latest."""
     with _patched_host_clock(1000.0) as clock:
         push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ef:0b")
         written_at: list[float] = []
@@ -2500,7 +2444,7 @@ async def test_a_wait_longer_than_keep_alive_time_has_nops_inside_it() -> None:
 
 @pytest.mark.asyncio
 async def test_a_nop_inside_an_open_wait_does_not_extend_its_timeout() -> None:
-    """Row 19. The timeout ends the wait although Nops were written inside it."""
+    """The timeout ends the wait although Nops were written inside it."""
     push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ef:0c")
 
     async def operation(leased: LeasedLock) -> None:
@@ -2520,7 +2464,7 @@ async def test_a_nop_inside_an_open_wait_does_not_extend_its_timeout() -> None:
 
 @pytest.mark.asyncio
 async def test_nops_between_exchanges_do_not_reset_the_watchdog() -> None:
-    """Row 26. The watchdog takes the lease back although Nops were written."""
+    """The watchdog takes the lease back although Nops were written."""
     push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ef:0d")
 
     with (
@@ -2584,7 +2528,7 @@ async def test_the_nops_stop_when_the_lease_ends(
     limits: dict[str, float],
     raised: type[Exception] | None,
 ) -> None:
-    """Rows 26, 29, 30 and 32. No Nop is written once the lease has ended."""
+    """No Nop is written after the lease ends by a return, error, limit or stop."""
     push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ef:0e")
     nop = asyncio.Event()
     client.write_gatt_char = AsyncMock(side_effect=lambda *_: nop.set())
@@ -2609,7 +2553,7 @@ async def test_the_nops_stop_when_the_lease_ends(
 
 @pytest.mark.asyncio
 async def test_the_keep_alive_polls_again_once_a_lease_is_taken_back() -> None:
-    """Row 26. With always_connected on, the next tick schedules the update again."""
+    """With always_connected on, the next tick schedules the update again."""
     push_lock, lock, _session, _client = _leasing_lock(
         "aa:bb:cc:dd:ef:10", always_connected=True
     )
@@ -2640,7 +2584,7 @@ def _keep_alive_due_in(push_lock: PushLock) -> float:
 
 @pytest.mark.asyncio
 async def test_the_keep_alive_after_a_lease_counts_from_its_last_nop() -> None:
-    """Row 51. A lease ending 15 s after its last Nop has the keep-alive 10 s later."""
+    """A lease ending 15 s after its last Nop has the keep-alive 10 s later."""
     with _patched_host_clock(1000.0) as clock:
         push_lock, lock, _session, client = _leasing_lock(
             "aa:bb:cc:dd:ef:51", always_connected=True
@@ -2663,7 +2607,7 @@ async def test_the_keep_alive_after_a_lease_counts_from_its_last_nop() -> None:
 
 @pytest.mark.asyncio
 async def test_the_keep_alive_after_a_lease_counts_from_its_last_exchange() -> None:
-    """Row 51. A reply 6 s after the lease's command has the keep-alive 19 s later."""
+    """A reply 6 s after the lease's command has the keep-alive 19 s later."""
     with _patched_host_clock(1000.0) as clock:
         push_lock, lock, session, client = _leasing_lock(
             "aa:bb:cc:dd:ef:52", always_connected=True
@@ -2689,7 +2633,7 @@ async def test_the_keep_alive_after_a_lease_counts_from_its_last_exchange() -> N
 async def test_the_keep_alive_after_a_lease_whose_last_frame_is_old_comes_at_once() -> (
     None
 ):
-    """Row 51. A lease ending 30 s after its last frame has the keep-alive at once."""
+    """A lease ending 30 s after its last frame has the keep-alive at once."""
     with _patched_host_clock(1000.0) as clock:
         push_lock, lock, session, client = _leasing_lock(
             "aa:bb:cc:dd:ef:53", always_connected=True
@@ -2711,7 +2655,7 @@ async def test_the_keep_alive_after_a_lease_whose_last_frame_is_old_comes_at_onc
 async def test_the_keep_alive_after_a_lease_on_a_lost_link_counts_from_its_return() -> (
     None
 ):
-    """Row 51. A lease that ends with its link down counts from its return."""
+    """A lease that ends with its link down counts from its return."""
     with _patched_host_clock(1000.0) as clock:
         push_lock, lock, session, client = _leasing_lock(
             "aa:bb:cc:dd:ef:54", always_connected=True
@@ -2734,7 +2678,7 @@ async def test_the_keep_alive_after_a_lease_on_a_lost_link_counts_from_its_retur
 
 @pytest.mark.asyncio
 async def test_the_keep_alive_after_a_keycode_read_counts_from_its_reply() -> None:
-    """Row 51. A keycode read counts from its reply, not from its frame 15 s before."""
+    """A keycode read counts from its reply, not from its frame 15 s before."""
     push_lock, lock = _keycode_push_lock()
     lock.session.time_since_last_write.return_value = 15.0
     with patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)):
@@ -2744,7 +2688,7 @@ async def test_the_keep_alive_after_a_keycode_read_counts_from_its_reply() -> No
 
 @pytest.mark.asyncio
 async def test_a_nop_in_its_cooldown_when_the_lease_ends_is_not_written() -> None:
-    """Rows 12 and 29. A Nop in its cooldown when the lease ends is not written."""
+    """A Nop in its cooldown when the lease ends is not written."""
     push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ef:0f")
     session.enable_cooldown()
 

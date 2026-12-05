@@ -42,7 +42,7 @@ ACK_TIMEOUT = 8.0
 # Whole-operation budget, command write to op-response.
 OPERATION_RESPONSE_TIMEOUT = 12.0
 
-# Nop, the command that draws no reply.
+# Nop, the command the lock does not answer.
 _NOP = 0x22
 
 
@@ -255,21 +255,6 @@ class Session:
         if response[0x00] not in (Magic.RESPONSE, Magic.ACKNOWLEDGE):
             raise ResponseError(f"Incorrect flag in response: {response[0x00]}")
 
-    async def _write(
-        self,
-        command: bytearray,
-        command_name: str,
-        response_matcher: Callable[[bytes], bool] | None = None,
-        prepare: Callable[[bytearray], Awaitable[None]] | None = None,
-        timeout: float = RESPONSE_TIMEOUT,
-        resend: bool = True,
-    ) -> tuple[bytes, ExchangeTimes]:
-        """Write under the lock."""
-        async with self._lock:
-            return await self._locked_write(
-                command, command_name, response_matcher, prepare, timeout, resend
-            )
-
     def _disarm_wait(self) -> asyncio.Future[bytes] | None:
         """Disarm the solicited wait and return its future, if one was armed.
 
@@ -411,9 +396,9 @@ class Session:
             return
         if not answers:
             # A valid frame, but not the answer this command is waiting for
-            # (for example the acknowledgment (Magic.ACKNOWLEDGE) that precedes
-            # a settings response). It has already been passed to the state
-            # callback above; keep the future armed for the real answer.
+            # (for example the Magic.ACKNOWLEDGE frame that precedes a settings
+            # response). It has already been passed to the state callback
+            # above; keep the future armed for the real answer.
             _LOGGER.debug(
                 "%s: Response is not the awaited frame, waiting for next one",
                 self.name,
@@ -456,7 +441,7 @@ class Session:
                 await self._write_frame(command, "Nop", response=False)
 
     async def _write_command(self, command: bytearray, command_name: str) -> None:
-        """Encrypt the command and write it; a write that fails ends the link."""
+        """Write the command as an ATT Write Request while holding _frame_writes."""
         async with self._frame_writes:
             await self._write_frame(command, command_name, response=True)
 
@@ -827,8 +812,8 @@ class Session:
         request_written is of the last write before the reply.
         """
         try:
-            async with self._command_scope(command, prepare=prepare):
-                return await self._write(
+            async with self._command_scope(command, prepare=prepare), self._lock:
+                return await self._locked_write(
                     command, command_name, response_matcher, prepare, timeout, resend
                 )
         except BleakError as err:
