@@ -935,14 +935,6 @@ class Lock:
 
         Sends KeyCode_Set, KeyCode_Access, and KeyCode_Commit; the slot is not
         cleared first. ``credential_type`` goes into all three frames.
-
-        Schedule fields (written to ``KEYCODE_ACCESS``):
-
-        | Schedule | ``access_type`` | ``start_time`` / ``end_time`` |
-        |---|---|---|
-        | Always | ``0x80`` | ``0`` / ``0`` |
-        | Temporary | ``0x81`` | UTC epoch seconds |
-        | Recurring | ``0x01``-``0x7F`` (Sun=0..Sat=6) | Seconds of day (0-86399) |
         """
         validate_keycode_slot(slot)
         encoded = util.encode_keycode_pin(pin)
