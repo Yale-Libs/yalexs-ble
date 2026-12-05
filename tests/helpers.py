@@ -697,6 +697,20 @@ KEYCODE_BAD_ARGUMENTS = [
         id="set-keycode-a-credential-type-past-one-byte",
     ),
     pytest.param(
+        "set_keycode",
+        {"slot": 1, "pin": "135790", "credential_type": 1.0},
+        TypeError,
+        "Credential type has type float, not int",
+        id="set-keycode-a-float-credential-type",
+    ),
+    pytest.param(
+        "set_keycode",
+        {"slot": 1, "pin": "135790", "credential_type": True},
+        TypeError,
+        "Credential type has type bool, not int",
+        id="set-keycode-a-bool-credential-type",
+    ),
+    pytest.param(
         "clear_keycode",
         {"slot": 1, "credential_type": -1},
         ValueError,
@@ -709,5 +723,19 @@ KEYCODE_BAD_ARGUMENTS = [
         ValueError,
         r"Credential type is not an unsigned one-byte value \(0 to 0xFF\): 256$",
         id="clear-keycode-a-credential-type-past-one-byte",
+    ),
+    pytest.param(
+        "clear_keycode",
+        {"slot": 1, "credential_type": 1.0},
+        TypeError,
+        "Credential type has type float, not int",
+        id="clear-keycode-a-float-credential-type",
+    ),
+    pytest.param(
+        "clear_keycode",
+        {"slot": 1, "credential_type": True},
+        TypeError,
+        "Credential type has type bool, not int",
+        id="clear-keycode-a-bool-credential-type",
     ),
 ]

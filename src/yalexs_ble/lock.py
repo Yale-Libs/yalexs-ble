@@ -208,7 +208,7 @@ NO_STATE_OPCODES = frozenset(
 KEYCODE_ACCESS_ALWAYS = 0x80
 KEYCODE_CREDENTIAL_PIN = 0x00
 KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN = 0x05
-# The value of LockCred.ALL, the credential type set_keycode_schedule sends by default.
+# Every credential type, and the type set_keycode_schedule sends by default.
 KEYCODE_CREDENTIAL_ALL = 0xFF
 UINT8_MAX = 0xFF
 UINT32_MAX = 0xFFFFFFFF
