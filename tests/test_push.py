@@ -4165,6 +4165,7 @@ async def test_push_lock_set_keycode_schedule_passes_the_schedule_on() -> None:
         ({"access_type": 0x100}, ValueError, "access_type out of range"),
         ({"access_type": True}, TypeError, "access_type must be an int"),
         ({"start_time": -1}, ValueError, "start_time out of range"),
+        ({"start_time": 0x1_0000_0000}, ValueError, "start_time out of range"),
         ({"end_time": 0x1_0000_0000}, ValueError, "end_time out of range"),
         ({"start_time": False}, TypeError, "start_time must be an int"),
         ({"end_time": "100"}, TypeError, "end_time must be an int"),
