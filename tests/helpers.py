@@ -682,4 +682,32 @@ KEYCODE_BAD_ARGUMENTS = [
         "Credential type has type bool, not int",
         id="a-bool-credential-type",
     ),
+    pytest.param(
+        "set_keycode",
+        {"slot": 1, "pin": "135790", "credential_type": -1},
+        ValueError,
+        r"Credential type is not an unsigned one-byte value \(0 to 0xFF\): -1$",
+        id="set-keycode-a-credential-type-below-zero",
+    ),
+    pytest.param(
+        "set_keycode",
+        {"slot": 1, "pin": "135790", "credential_type": 0x100},
+        ValueError,
+        r"Credential type is not an unsigned one-byte value \(0 to 0xFF\): 256$",
+        id="set-keycode-a-credential-type-past-one-byte",
+    ),
+    pytest.param(
+        "clear_keycode",
+        {"slot": 1, "credential_type": -1},
+        ValueError,
+        r"Credential type is not an unsigned one-byte value \(0 to 0xFF\): -1$",
+        id="clear-keycode-a-credential-type-below-zero",
+    ),
+    pytest.param(
+        "clear_keycode",
+        {"slot": 1, "credential_type": 0x100},
+        ValueError,
+        r"Credential type is not an unsigned one-byte value \(0 to 0xFF\): 256$",
+        id="clear-keycode-a-credential-type-past-one-byte",
+    ),
 ]
