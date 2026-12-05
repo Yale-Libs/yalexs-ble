@@ -2518,6 +2518,24 @@ async def test_a_matcher_that_raises_on_a_cancelled_wait_does_not_raise() -> Non
 
 
 @pytest.mark.asyncio
+async def test_the_session_holds_no_matcher_error_after_the_exchange_it_ended() -> None:
+    """A matcher's error ends an exchange, and the session does not keep a reference to
+    it."""
+    session = _make_session([])
+    session.client.write_gatt_char = AsyncMock(
+        side_effect=_write_delivering(session, [bytearray(READ_ANSWER)])
+    )
+
+    def matcher(_frame: bytes) -> bool:
+        raise ValueError("the matcher failed")
+
+    with pytest.raises(ValueError):
+        await session.execute(bytearray(18), "command", matcher)
+
+    assert session._matcher_error is None
+
+
+@pytest.mark.asyncio
 async def test_a_nop_written_during_a_reply_wait_reaches_the_lock_in_order() -> None:
     """A Nop is written while a command's reply wait holds the write lock.
 

@@ -173,6 +173,9 @@ class Session:
         # When set, only a matching frame resolves the pending future; other
         # valid frames still reach the state callback and the wait continues.
         self._notify_matcher: Callable[[bytes], bool] | None = None
+        # The error a caller's matcher raised in the open exchange, kept apart from the
+        # session's own.
+        self._matcher_error: Exception | None = None
         # Acknowledgment wait of a staged operation; armed with the response
         # future before the write.
         self._ack_future: asyncio.Future[bytes] | None = None
@@ -406,6 +409,7 @@ class Session:
             )
         except Exception as err:
             # A caller's matcher may raise: its error ends the wait, not the callback.
+            self._matcher_error = err
             if (future := self._disarm_wait()) is not None and not future.done():
                 future.set_exception(err)
             return
@@ -545,8 +549,8 @@ class Session:
                     result = await future
                     reply_received = time()
                 break
-            except ResponseError:
-                if attempt == writes - 1:
+            except ResponseError as err:
+                if attempt == writes - 1 or err is self._matcher_error:
                     raise
                 _LOGGER.debug("%s: Invalid response, retrying", self.name)
             finally:
@@ -832,10 +836,12 @@ class Session:
                     command, command_name, response_matcher, prepare, timeout, resend
                 )
         except BleakError as err:
-            self._raise_for_bleak_error(err)
+            if err is not self._matcher_error:
+                self._raise_for_bleak_error(err)
             raise
         finally:
             self._first_request = False
+            self._matcher_error = None
 
     async def execute_operation(
         self,

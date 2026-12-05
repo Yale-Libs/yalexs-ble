@@ -520,9 +520,20 @@ _UNLATCH_OPERATION = _LockOperation(
 class LeasedLock:
     """The lock as the holder of a lease has it, until the lease ends."""
 
-    def __init__(self, name: str, lock: Lock, watchdog: float, max_time: float) -> None:
-        """Start the lease named name, with its watchdog and its longest time."""
+    def __init__(
+        self,
+        name: str,
+        lock_name: Callable[[], str],
+        lock: Lock,
+        watchdog: float,
+        max_time: float,
+    ) -> None:
+        """Start the lease named name, with its watchdog and its longest time.
+
+        lock_name returns the name the lease's errors and debug lines give the lock.
+        """
         self._name = name
+        self._lock_name = lock_name
         self._lock = lock
         lock._leased = True
         self._watchdog = watchdog
@@ -531,6 +542,12 @@ class LeasedLock:
         # Holds why the lease was taken back, once it was.
         self._taken_back: asyncio.Future[str] = self._loop.create_future()
         self._ended = False
+        # The task that runs operation, once _run_lease has given it.
+        self._operation: asyncio.Future[Any] | None = None
+        # Whether the lease cancelled that task, so the cleanup line reports its error.
+        self._operation_cancelled = False
+        # The task an open exchange runs in.
+        self._exchange_task: asyncio.Task[Any] | None = None
         # When the watchdog takes the lease back; None while an exchange is open.
         self._watchdog_end: float | None = None
         self._restart_watchdog()
@@ -553,22 +570,23 @@ class LeasedLock:
         """
         if len(command) != RESPONSE_FRAME_LEN:
             raise ValueError(
-                f"{self._lock.name}: a command is {RESPONSE_FRAME_LEN} bytes, "
+                f"{self._lock_name()}: a command is {RESPONSE_FRAME_LEN} bytes, "
                 f"got {len(command)}"
             )
         if not timeout > 0:
             raise ValueError(
-                f"{self._lock.name}: timeout must be above zero, got {timeout}"
+                f"{self._lock_name()}: timeout must be above zero, got {timeout}"
             )
         async with self._exchanges:
-            if self._ended:
+            if self._ended or self._operation_done():
                 raise LeaseEndedError(
-                    f"{self._lock.name}: the lease {self._name} has ended, "
+                    f"{self._lock_name()}: the lease {self._name} has ended, "
                     "and this exchange wrote nothing"
                 )
             self._watchdog_end = None
             session = self._lock.session
             assert session is not None  # nosec
+            self._exchange_task = asyncio.current_task()
             try:
                 return await session.execute_timed(
                     bytearray(command),
@@ -578,6 +596,7 @@ class LeasedLock:
                     resend=resend,
                 )
             finally:
+                self._exchange_task = None
                 if not self._ended:
                     self._restart_watchdog()
 
@@ -592,18 +611,74 @@ class LeasedLock:
             self._take_back(f"after {self._watchdog} seconds with no exchange")
 
     def _take_back(self, reason: str) -> None:
-        """End the lease and wake the library's wait for its operation."""
+        """End the lease and wake the library's wait, unless operation has ended."""
+        if self._operation_done():
+            return
         self._end()
         self._taken_back.set_result(reason)
 
+    def _hold(self, task: asyncio.Future[Any]) -> None:
+        """Keep operation's task.
+
+        A lease that has already ended cancels the task.
+        """
+        self._operation = task
+        # Under an eager task factory, operation's first step ran before this call.
+        if self._ended:
+            self._cancel_operation()
+
+    def _operation_done(self) -> bool:
+        """Return whether operation's task is done; False until the lease has it."""
+        return self._operation is not None and self._operation.done()
+
     def _end(self) -> None:
-        """End the lease: later exchanges raise, and neither timer takes it back."""
+        """End the lease and cancel its tasks.
+
+        Later exchanges raise, and neither timer takes the lease back.
+        """
         if self._ended:
             return
         self._ended = True
         self._lock._leased = False
         self._watchdog_end = None
         self._max_time_timer.cancel()
+        self._cancel_operation()
+        if (task := self._exchange_task) is not None and task is not self._operation:
+            task.cancel()
+
+    def _cancel_operation(self) -> None:
+        """Cancel operation's task, and log at debug an error its cleanup ends with."""
+        # Not awaited, so the holder's cleanup cannot hold _operation_lock.
+        if (task := self._operation) is not None and task.cancel():
+            self._operation_cancelled = True
+            task.add_done_callback(self._log_lease_cleanup_error)
+
+    def _log_lease_cleanup_error(self, task: asyncio.Future[Any]) -> None:
+        """Log at debug the error a cancelled lease's operation ended with."""
+        if not task.cancelled() and (err := task.exception()) is not None:
+            _LOGGER.debug(
+                "%s: The cancelled operation of the lease %s raised %s: %s",
+                self._lock_name(),
+                self._name,
+                type(err).__name__,
+                err,
+            )
+
+    def _log_operation_error(self) -> None:
+        """Log at debug an error operation ended with if the lease did not cancel it."""
+        if (
+            (task := self._operation) is not None
+            and not self._operation_cancelled
+            and not task.cancelled()
+            and (err := task.exception()) is not None
+        ):
+            _LOGGER.debug(
+                "%s: The operation of the lease %s raised %s: %s",
+                self._lock_name(),
+                self._name,
+                type(err).__name__,
+                err,
+            )
 
 
 class PushLock:
@@ -1738,41 +1813,30 @@ class PushLock:
         max_time: float,
     ) -> _T:
         """Run operation in a task until it ends or the lease is taken back."""
-        task: asyncio.Future[_T] | None = None
-        self._leased_lock = leased = LeasedLock(name, lock, watchdog, max_time)
+        self._leased_lock = leased = LeasedLock(
+            name, lambda: self.name, lock, watchdog, max_time
+        )
+        outcome_kept = False
         try:
             # The timer armed before the lease may fire after the first Nop is due.
             self._keep_alive()
             task = asyncio.ensure_future(operation(leased))
-            task.add_done_callback(lambda _: leased._end())
+            leased._hold(task)
             await asyncio.wait(
                 (task, leased._taken_back), return_when=asyncio.FIRST_COMPLETED
             )
+            outcome_kept = not leased._taken_back.done()
         finally:
             leased._end()
-            # Not awaited, so the holder's cleanup cannot hold _operation_lock.
-            if task is not None and task.cancel():
-                task.add_done_callback(
-                    functools.partial(self._log_lease_cleanup_error, name)
-                )
-        if not leased._taken_back.done():
+            if not outcome_kept:
+                leased._log_operation_error()
+        if outcome_kept:
             return task.result()
         self._raise_if_stopped(name)
         raise TimeoutError(
             f"{self.name}: the lease {name} was taken back "
             f"{leased._taken_back.result()}"
         )
-
-    def _log_lease_cleanup_error(self, name: str, task: asyncio.Future[Any]) -> None:
-        """Log at debug the error a cancelled lease's operation ended with."""
-        if not task.cancelled() and (err := task.exception()) is not None:
-            _LOGGER.debug(
-                "%s: The cancelled operation of the lease %s raised %s: %s",
-                self.name,
-                name,
-                type(err).__name__,
-                err,
-            )
 
     def _end_a_retry_once_leased(self, error: Exception | None) -> None:
         """Raise error as the last attempt would once a lease called its operation."""
