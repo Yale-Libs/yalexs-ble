@@ -155,6 +155,8 @@ The library handles each frame from the lock before `reply` sees it, as it handl
 
 The holder makes one exchange at a time: a second `exchange()` started while one is open runs after it.
 
+An exchange in a task that `operation` started ends with the lease. Once `operation` has returned or raised, such an exchange raises `LeaseEndedError`, and one already open is cancelled.
+
 `exchange()` raises:
 
 - `ValueError` for a `command` that is not 18 bytes, or a `timeout` that is not above zero. Nothing is written.
@@ -163,8 +165,8 @@ The holder makes one exchange at a time: a second `exchange()` started while one
 - `ResponseError` when a frame that fails validation (it is not 18 bytes, its checksum is wrong, or byte 0 is neither `Magic.ACKNOWLEDGE` (`0xAA`) nor `Magic.RESPONSE` (`0xBB`)) ends the wait after the third write, or after the one write with `resend=False`.
 - `DisconnectedError` when the link is lost during the exchange, or when the link was lost or a write failed earlier in the lease.
 - The `BleakError` of a write that fails. It is raised as `DisconnectedError` when the library takes it for a lost link, and as `AuthError` when the write is the first command on a connection and the error means a wrong key or slot.
-- The exception that `reply` raises. The frame has already been handled, and later frames are handled as usual.
-- `asyncio.CancelledError` when the library takes the lease back during the exchange. A cancel during the command's write ends the link, as any interrupted write does. The next command then reconnects first.
+- The exception that `reply` raises. `exchange()` raises it unchanged, whatever its type, and the command is not written again. The frame has already been handled, and later frames are handled as usual.
+- `asyncio.CancelledError` when the lease ends while the exchange is open. A cancel during the command's write ends the link, as any interrupted write does. The next command then reconnects first.
 
 ## `response_matcher()`
 
@@ -212,10 +214,10 @@ The library takes the lease back in three cases:
 
 When it takes the lease back, the library releases the lock at once and does not wait for the holder:
 
-- It cancels the task that runs `operation`. An open exchange raises `asyncio.CancelledError` there, and its wait is closed, so a frame that arrives later answers nothing.
+- It cancels the task that runs `operation` and an exchange open in another task. An open exchange raises `asyncio.CancelledError`, and its wait is closed, so a frame that arrives later answers nothing.
 - The `Nop`s stop, and a command or a status poll that waited for the lease runs.
 - `lease_lock()` raises `TimeoutError` at the watchdog or at the longest time. Its message says the lease was taken back and why: `<lock>: the lease <name> was taken back after <watchdog> seconds with no exchange`, or `<lock>: the lease <name> was taken back at its longest time, <seconds> seconds`. At a stop it raises `ResultUnknownError`, `<lock>: stopped during <name>; its result is unknown`.
 
-The holder's cleanup, its `except` and `finally` blocks, runs after the lease has ended. An `exchange()` there raises `LeaseEndedError`, and a cleanup that has to send the lock a command takes a new lease, which waits its turn. An error the cancelled `operation` ends with, other than `asyncio.CancelledError`, is logged once at debug with the lease's name.
+The holder's cleanup, its `except` and `finally` blocks, runs after the lease has ended. An `exchange()` there raises `LeaseEndedError`, and a cleanup that has to send the lock a command takes a new lease, which waits its turn. Any error but `asyncio.CancelledError` that `operation` ends with and `lease_lock()` does not raise is logged once at debug with the lease's name.
 
 Each command a lease wrote before it was taken back has reached the lock, unless its write failed. What the lock holds after those commands is the caller's to work out from the exchanges that were answered.
