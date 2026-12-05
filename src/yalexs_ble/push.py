@@ -43,7 +43,9 @@ from .const import (
     StatusReply,
 )
 from .lock import (
+    KEYCODE_CREDENTIAL_ALL,
     Lock,
+    validate_credential_type,
     validate_keycode_slot,
     validate_parameter_id,
     validate_parameter_value,
@@ -1455,18 +1457,34 @@ class PushLock:
         )
 
     async def set_keycode(self, slot: int, pin: str) -> None:
-        """Program a PIN into a keypad slot.
+        """Program a PIN into a keypad slot with an always-valid schedule.
 
-        The slot is cleared first, so any failure after the Clear can leave it empty.
+        Sends KeyCode_Set, KeyCode_Access, and KeyCode_Commit; the slot is not
+        cleared first, and clear_keycode does that for a caller that wants it.
         """
         validate_keycode_slot(slot)
         encode_keycode_pin(pin)
         await self._run_on_lock("set_keycode", lambda lock: lock.set_keycode(slot, pin))
 
-    async def clear_keycode(self, slot: int) -> None:
-        """Clear a keypad slot."""
+    async def clear_keycode(self, slot: int, pin: str | None = None) -> None:
+        """Clear a keypad slot; the key is pin, or seven 0xFF when pin is None."""
         validate_keycode_slot(slot)
-        await self._run_on_lock("clear_keycode", lambda lock: lock.clear_keycode(slot))
+        if pin is not None:
+            encode_keycode_pin(pin)
+        await self._run_on_lock(
+            "clear_keycode", lambda lock: lock.clear_keycode(slot, pin)
+        )
+
+    async def set_keycode_schedule(
+        self, slot: int, credential_type: int = KEYCODE_CREDENTIAL_ALL
+    ) -> None:
+        """Send the per-user schedule frame for a slot."""
+        validate_keycode_slot(slot)
+        validate_credential_type(credential_type)
+        await self._run_on_lock(
+            "set_keycode_schedule",
+            lambda lock: lock.set_keycode_schedule(slot, credential_type),
+        )
 
     async def get_status(self, status_type: int) -> StatusReply:
         """Send a status poll for one status type and return its value and times."""
@@ -1552,8 +1570,9 @@ class PushLock:
                     raise
                 raise self._stopped_error(name) from err
             if isinstance(outcome, TimeoutError):
+                detail = f": {outcome}" if str(outcome) else ""
                 raise TimeoutError(  # noqa: TRY301
-                    f"{self.name}: lock did not answer {name}"
+                    f"{self.name}: lock did not answer {name}{detail}"
                 ) from outcome
         except Exception as err:
             detail = f": {err}" if str(err) else ""

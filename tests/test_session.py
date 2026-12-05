@@ -14,7 +14,7 @@ from yalexs_ble import util
 from yalexs_ble.const import Commands, OperationError
 from yalexs_ble.lock import (
     _ack_matcher,
-    _keycode_response_matcher,
+    _keycode_reply_matcher,
     _operation_response_matcher,
     _parameter_response_matcher,
 )
@@ -563,7 +563,9 @@ async def test_keycode_wait_skips_ack_and_wrong_slot() -> None:
     """The ack and a result for another slot leave a GET wait armed."""
     received: list[bytes] = []
     session = _make_session(received)
-    matcher = _keycode_response_matcher(Commands.KEYCODE_GET.value, 200)
+    command = Session.build_command(session, Commands.KEYCODE_GET.value)
+    command[0x04:0x06] = (200).to_bytes(2, "little")
+    matcher = _keycode_reply_matcher(command)
     ack = _with_checksum("aa390000c800000000000000000000000000")
     other_slot = _with_checksum("bb390000c900000000000000000000000000")
     answer = bytes.fromhex("bb39004ec800135790ffffffff0000000000")
@@ -583,23 +585,75 @@ async def test_keycode_wait_skips_ack_and_wrong_slot() -> None:
     assert received == [ack, other_slot, answer]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command_hex", "other_hex", "answer_hex"),
+    [
+        # Constructed KeyCode_Set for 135790, and replies with 246801 and with 135790.
+        pytest.param(
+            "ee270000135790ffffffff00000000000200",
+            "bb270000246801ffffffff00000000000000",
+            "bb270000135790ffffffff00000000070000",
+            id="Set-pin",
+        ),
+        # Constructed KeyCode_Access "always", replies with access type 0x01 and 0x80.
+        pytest.param(
+            "ee2b00000000000000000000800000000200",
+            "bb2b00000000000000000000010000000000",
+            "bb2b00000000000000000000800000070000",
+            id="Access-schedule",
+        ),
+        # Constructed KeyCode_Commit for slot 8, and replies for slot 7 and slot 8.
+        pytest.param(
+            "ee2c0000135790ffffffff08000000000200",
+            "bb2c0000135790ffffffff07000000000000",
+            "bb2c00000000000000000008000000000000",
+            id="Commit-slot",
+        ),
+    ],
+)
+async def test_a_keycode_reply_with_other_fields_leaves_the_wait_armed(
+    command_hex: str, other_hex: str, answer_hex: str
+) -> None:
+    received: list[bytes] = []
+    session = _make_session(received)
+    command = bytearray.fromhex(command_hex)
+    other = _with_checksum(other_hex)
+    answer = _with_checksum(answer_hex)
+
+    async def deliver(*_args: object, **_kwargs: object) -> None:
+        session._notify(0, bytearray(other))
+        assert session._notify_future is not None
+        session._notify(0, bytearray(answer))
+
+    with patch.object(
+        session.client, "write_gatt_char", AsyncMock(side_effect=deliver)
+    ):
+        result = await session.execute(
+            command, "keycode", _keycode_reply_matcher(command)
+        )
+
+    assert result == answer
+    assert received == [other, answer]
+
+
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
         pytest.param(
             OperationError.KEYCODE_EXISTING_KEY,
-            "commit_keycode failed: KEYCODE_EXISTING_KEY (0x06)",
+            "KEYCODE_COMMIT failed: KEYCODE_EXISTING_KEY (0x06)",
             id="known",
         ),
-        pytest.param(0x5A, "commit_keycode failed: unknown error (0x5A)", id="raw"),
+        pytest.param(0x5A, "KEYCODE_COMMIT failed: unknown error (0x5A)", id="raw"),
     ],
 )
 def test_keycode_error_message_names_the_error(
     error: OperationError | int, expected: str
 ) -> None:
-    err = KeycodeError("commit_keycode", error)
+    err = KeycodeError(Commands.KEYCODE_COMMIT, error)
     assert str(err) == expected
-    assert err.command == "commit_keycode"
+    assert err.command is Commands.KEYCODE_COMMIT
     assert err.error == error
 
 

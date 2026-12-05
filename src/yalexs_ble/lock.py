@@ -6,6 +6,7 @@ import logging
 import math
 import os
 from collections.abc import Awaitable, Callable, Iterable
+from itertools import takewhile
 from time import time
 from typing import Any, TypeVar, cast
 
@@ -198,29 +199,78 @@ NO_STATE_OPCODES = frozenset(
 )
 KEYCODE_ACCESS_ALWAYS = 0x80
 KEYCODE_CREDENTIAL_PIN = 0x00
+# The value of LockCred.ALL, the credential type set_keycode_schedule sends by default.
+KEYCODE_CREDENTIAL_ALL = 0xFF
 KEYCODE_MAX_SLOT = 0xFFFF
 # Result code of a 0xBB op-response or keycode result.
 RESULT_BYTE = 0x0F
 
 
-def _keycode_response_matcher(
-    opcode: int, slot: int | None = None
+# The fields of a keycode reply that must equal the command's, by opcode (the Set's key
+# on its PIN digits); for the Set, Access and Commit, each is a field one of the
+# vendor's apps compares.
+_KEYCODE_REPLY_FIELDS: dict[int, tuple[slice, ...]] = {
+    Commands.KEYCODE_SET.value: (slice(0x04, 0x0B),),
+    Commands.KEYCODE_ACCESS.value: (slice(0x04, 0x0D),),
+    Commands.KEYCODE_COMMIT.value: (slice(0x0B, 0x0E),),
+    Commands.KEYCODE_GET.value: (slice(0x04, 0x06),),
+    Commands.KEYCODE_CLEAR.value: (),
+}
+# The keycode replies that hold a result at byte 15; the Set and Access replies do not.
+_KEYCODE_RESULT_OPCODES = frozenset(
+    {
+        Commands.KEYCODE_CLEAR.value,
+        Commands.KEYCODE_COMMIT.value,
+        Commands.KEYCODE_GET.value,
+    }
+)
+# set_keycode_schedule's reply must also return the slot at bytes 14 and 15; neither
+# of the vendor's apps compares the credential type at byte 13.
+_KEYCODE_SCHEDULE_REPLY_FIELDS = (slice(0x04, 0x0D), slice(0x0E, 0x10))
+
+
+def _keycode_digits(key: bytes | bytearray) -> str:
+    """Return a keycode key's PIN digits, its nibbles before the first one above 9."""
+    return "".join(takewhile(str.isdigit, key.hex()))
+
+
+def _keycode_reply_matcher(
+    command: bytearray, fields: tuple[slice, ...] | None = None
 ) -> Callable[[bytes], bool]:
-    """Match the 0xBB result of a keycode command; a read also needs its slot echoed."""
-    matches_result = _operation_response_matcher(opcode)
-    if slot is None:
-        return matches_result
+    """Match a keycode command's 0xBB reply on the fields in _KEYCODE_REPLY_FIELDS.
+
+    fields replaces the opcode's entry.
+    """
+    matches_reply = _operation_response_matcher(command[0x01])
+    if fields is None:
+        fields = _KEYCODE_REPLY_FIELDS[command[0x01]]
+    value: Callable[[bytes | bytearray], object] = (
+        _keycode_digits if command[0x01] == Commands.KEYCODE_SET.value else bytes
+    )
 
     def matches(data: bytes) -> bool:
-        return matches_result(data) and util._bytes_to_int(data[0x04:0x06]) == slot
+        return matches_reply(data) and all(
+            value(data[field]) == value(command[field]) for field in fields
+        )
 
     return matches
 
 
 def validate_keycode_slot(slot: int) -> None:
-    """Raise ValueError for a keypad slot outside the lock's range."""
-    if not 1 <= slot <= KEYCODE_MAX_SLOT:
-        raise ValueError(f"Keycode slot out of range (1-{KEYCODE_MAX_SLOT}): {slot}")
+    """Raise ValueError for a slot that does not fit in two bytes (0 to 0xFFFF)."""
+    if not 0 <= slot <= KEYCODE_MAX_SLOT:
+        raise ValueError(
+            f"Keycode slot out of range (0 to 0x{KEYCODE_MAX_SLOT:X}): {slot}"
+        )
+
+
+def validate_credential_type(credential_type: int) -> None:
+    """Raise ValueError for a credential type that does not fit one unsigned byte."""
+    if not 0 <= credential_type <= 0xFF:
+        raise ValueError(
+            "Credential type is not an unsigned one-byte value (0 to 0xFF): "
+            f"{credential_type}"
+        )
 
 
 def validate_status_type(status_type: int) -> None:
@@ -756,18 +806,38 @@ class Lock:
         )
 
     async def _send_keycode(
-        self, cmd: bytearray, command_name: str, slot: int | None = None
+        self, command: bytearray, fields: tuple[slice, ...] | None = None
     ) -> bytes:
-        """Send a keycode command and raise KeycodeError on a failed result."""
+        """Send a keycode command and return the reply its matcher takes.
+
+        Raises KeycodeError when a reply that holds a result reports a failure.
+        """
         assert self.session is not None  # nosec
-        response = await self.session.execute(
-            cmd, command_name, _keycode_response_matcher(cmd[0x01], slot)
-        )
-        if (result := response[RESULT_BYTE]) != OperationError.COMM_SUCCESS:
-            raise KeycodeError(
-                command_name, VALUE_TO_OPERATION_ERROR.get(result, result)
-            )
-        return response
+        opcode = Commands(command[0x01])
+        matches = _keycode_reply_matcher(command, fields)
+        has_opcode = _operation_response_matcher(command[0x01])
+        other_fields = False
+
+        def matcher(data: bytes) -> bool:
+            nonlocal other_fields
+            if matches(data):
+                return True
+            if has_opcode(data):
+                other_fields = True
+            return False
+
+        try:
+            reply = await self.session.execute(command, opcode.name, matcher)
+        except TimeoutError as err:
+            if other_fields:
+                raise TimeoutError(f"no matching {opcode.name} reply") from err
+            raise TimeoutError(f"no {opcode.name} reply") from err
+        if (
+            opcode in _KEYCODE_RESULT_OPCODES
+            and (result := reply[RESULT_BYTE]) != OperationError.COMM_SUCCESS
+        ):
+            raise KeycodeError(opcode, VALUE_TO_OPERATION_ERROR.get(result, result))
+        return reply
 
     def _keycode_slot_command(self, opcode: int, pin: bytes, slot: int) -> bytearray:
         """Build the CLEAR or COMMIT frame: PIN, slot and credential type."""
@@ -786,41 +856,60 @@ class Lock:
         assert self.session is not None  # nosec
         cmd = self.session.build_command(Commands.KEYCODE_GET)
         cmd[0x04:0x06] = util._int_to_bytes(slot, 2)
-        response = await self._send_keycode(cmd, "get_keycode", slot)
+        response = await self._send_keycode(cmd)
         return util.decode_keycode_pin(response[0x06:0x0D])
 
     @raise_if_not_connected
-    async def clear_keycode(self, slot: int) -> None:
-        """Clear a keypad slot without needing to know its PIN."""
+    async def clear_keycode(self, slot: int, pin: str | None = None) -> None:
+        """Clear a keypad slot; the key is pin, or seven 0xFF when pin is None."""
         validate_keycode_slot(slot)
-        blank = b"\xff" * util.KEYCODE_PIN_BYTES
-        cmd = self._keycode_slot_command(Commands.KEYCODE_CLEAR, blank, slot)
-        await self._send_keycode(cmd, "clear_keycode")
+        if pin is None:
+            key = b"\xff" * util.KEYCODE_PIN_BYTES
+        else:
+            key = util.encode_keycode_pin(pin)
+        cmd = self._keycode_slot_command(Commands.KEYCODE_CLEAR, key, slot)
+        await self._send_keycode(cmd)
 
     @raise_if_not_connected
     async def set_keycode(self, slot: int, pin: str) -> None:
         """Program a PIN into a keypad slot with an always-valid schedule.
 
-        The slot is cleared first, so a KeycodeError from a later step
-        leaves the slot empty; the error names the step that failed.
+        Sends KeyCode_Set, KeyCode_Access, and KeyCode_Commit; the slot is not
+        cleared first.
         """
         validate_keycode_slot(slot)
         encoded = util.encode_keycode_pin(pin)
         assert self.session is not None  # nosec
-        await self.clear_keycode(slot)
 
         cmd = self.session.build_command(Commands.KEYCODE_SET)
         util._copy(cmd, encoded, destLocation=0x04)
         cmd[0x0C] = KEYCODE_CREDENTIAL_PIN
-        await self._send_keycode(cmd, "set_keycode")
+        await self._send_keycode(cmd)
 
         cmd = self.session.build_command(Commands.KEYCODE_ACCESS)
         cmd[0x0C] = KEYCODE_ACCESS_ALWAYS
         cmd[0x0D] = KEYCODE_CREDENTIAL_PIN
-        await self._send_keycode(cmd, "set_keycode_access")
+        await self._send_keycode(cmd)
 
         cmd = self._keycode_slot_command(Commands.KEYCODE_COMMIT, encoded, slot)
-        await self._send_keycode(cmd, "commit_keycode")
+        await self._send_keycode(cmd)
+
+    @raise_if_not_connected
+    async def set_keycode_schedule(
+        self, slot: int, credential_type: int = KEYCODE_CREDENTIAL_ALL
+    ) -> None:
+        """Send an always-valid KeyCode_Access naming the credential type and the slot.
+
+        The reply holds no result byte, so the call does not raise a KeycodeError.
+        """
+        validate_keycode_slot(slot)
+        validate_credential_type(credential_type)
+        assert self.session is not None  # nosec
+        cmd = self.session.build_command(Commands.KEYCODE_ACCESS)
+        cmd[0x0C] = KEYCODE_ACCESS_ALWAYS
+        cmd[0x0D] = credential_type
+        cmd[0x0E:0x10] = util._int_to_bytes(slot, 2)
+        await self._send_keycode(cmd, _KEYCODE_SCHEDULE_REPLY_FIELDS)
 
     async def securemode(self) -> None:
         """Set securemode unless already set; raises OperationFailedError on failure."""
@@ -1050,7 +1139,7 @@ class Lock:
             _parameter_response_matcher(command[0x01], parameter),
         )
         if error := response[0x06]:
-            raise UnityParameterError(command_name, parameter, error)
+            raise UnityParameterError(Commands(command[0x01]), parameter, error)
         return response[0x05]
 
     @raise_if_not_connected
