@@ -107,10 +107,6 @@ class UnityParameterError(YaleXSBLEError):
         )
 
 
-class LeaseEndedError(YaleXSBLEError):
-    """Raised by an exchange of a lease that has ended; that exchange wrote nothing."""
-
-
 class DisconnectedError(YaleXSBLEError):
     """Disconnected during response."""
 
