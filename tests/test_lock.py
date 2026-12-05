@@ -1357,13 +1357,34 @@ async def test_set_keycode_with_schedule(
 @pytest.mark.parametrize(
     ("kwargs", "exc_type", "match"),
     [
-        ({"access_type": -1}, ValueError, "access_type out of range"),
-        ({"access_type": 0x100}, ValueError, "access_type out of range"),
-        ({"access_type": True}, TypeError, "access_type must be an int"),
-        ({"start_time": -1}, ValueError, "start_time out of range"),
-        ({"end_time": 0x1_0000_0000}, ValueError, "end_time out of range"),
-        ({"start_time": False}, TypeError, "start_time must be an int"),
-        ({"end_time": "100"}, TypeError, "end_time must be an int"),
+        (
+            {"access_type": -1},
+            ValueError,
+            "access_type is not an unsigned one-byte value",
+        ),
+        (
+            {"access_type": 0x100},
+            ValueError,
+            "access_type is not an unsigned one-byte value",
+        ),
+        ({"access_type": True}, TypeError, "access_type has type bool, not int"),
+        (
+            {"start_time": -1},
+            ValueError,
+            "start_time is not an unsigned four-byte value",
+        ),
+        (
+            {"start_time": 0x1_0000_0000},
+            ValueError,
+            "start_time is not an unsigned four-byte value",
+        ),
+        (
+            {"end_time": 0x1_0000_0000},
+            ValueError,
+            "end_time is not an unsigned four-byte value",
+        ),
+        ({"start_time": False}, TypeError, "start_time has type bool, not int"),
+        ({"end_time": "100"}, TypeError, "end_time has type str, not int"),
     ],
 )
 async def test_keycode_access_validation(
@@ -1453,8 +1474,8 @@ async def test_keycode_slot_0_reaches_the_lock() -> None:
         ),
         pytest.param(
             12,
-            {"access_type": 0xFF, "start_time": 0, "end_time": 0xFFFFFFFF},
-            (0xFF, 0, 0xFFFFFFFF),
+            {"access_type": 0xFF, "start_time": 0xFFFFFFFF, "end_time": 0xFFFFFFFF},
+            (0xFF, 0xFFFFFFFF, 0xFFFFFFFF),
             (0xFF, 0x0C, 0x00),
             id="field-tops",
         ),

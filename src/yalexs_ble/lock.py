@@ -210,8 +210,6 @@ KEYCODE_CREDENTIAL_PIN = 0x00
 KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN = 0x05
 # Every credential type, and the type set_keycode_schedule sends by default.
 KEYCODE_CREDENTIAL_ALL = 0xFF
-UINT8_MAX = 0xFF
-UINT32_MAX = 0xFFFFFFFF
 # Result code of a 0xBB op-response or keycode result.
 RESULT_BYTE = 0x0F
 
@@ -278,14 +276,6 @@ def validate_credential_type(credential_type: int) -> None:
     _validate_unsigned(credential_type, 1, "Credential type")
 
 
-def _validate_uint(value: int, max_value: int, name: str) -> None:
-    """Validate that value is a non-bool int within 0..max_value."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
-    if not 0 <= value <= max_value:
-        raise ValueError(f"{name} out of range (0-{max_value}): {value}")
-
-
 def validate_keycode_access(
     access_type: int = KEYCODE_ACCESS_ALWAYS,
     start_time: int = 0,
@@ -295,9 +285,9 @@ def validate_keycode_access(
 
     What a value means is between the consumer and its lock.
     """
-    _validate_uint(access_type, UINT8_MAX, "access_type")
-    _validate_uint(start_time, UINT32_MAX, "start_time")
-    _validate_uint(end_time, UINT32_MAX, "end_time")
+    _validate_unsigned(access_type, 1, "access_type")
+    _validate_unsigned(start_time, 4, "start_time")
+    _validate_unsigned(end_time, 4, "end_time")
 
 
 def _type_error(name: str, value: object, expected: str) -> TypeError:
@@ -882,11 +872,7 @@ class Lock:
         return reply
 
     def _keycode_slot_command(
-        self,
-        opcode: int,
-        pin: bytes,
-        slot: int,
-        credential_type: int = KEYCODE_CREDENTIAL_PIN,
+        self, opcode: int, pin: bytes, slot: int, credential_type: int
     ) -> bytearray:
         """Build the CLEAR or COMMIT frame: PIN, slot and credential type."""
         assert self.session is not None  # nosec
@@ -897,11 +883,14 @@ class Lock:
         cmd[0x0D] = slot >> 8
         return cmd
 
-    def _keycode_access_command(self, credential_type: int) -> bytearray:
-        """Build the KeyCode_Access frame: the always schedule and credential_type."""
+    def _keycode_access_command(
+        self, credential_type: int, access_type: int, start_time: int, end_time: int
+    ) -> bytearray:
         assert self.session is not None  # nosec
         cmd = self.session.build_command(Commands.KEYCODE_ACCESS)
-        cmd[0x0C] = KEYCODE_ACCESS_ALWAYS
+        cmd[0x04:0x08] = util._int_to_bytes(start_time, 4)
+        cmd[0x08:0x0C] = util._int_to_bytes(end_time, 4)
+        cmd[0x0C] = access_type
         cmd[0x0D] = credential_type
         return cmd
 
@@ -969,11 +958,9 @@ class Lock:
         cmd[0x0C] = credential_type
         await self._send_keycode(cmd)
 
-        cmd = self._keycode_access_command(KEYCODE_CREDENTIAL_PIN)
-        cmd[0x04:0x08] = util._int_to_bytes(start_time, 4)
-        cmd[0x08:0x0C] = util._int_to_bytes(end_time, 4)
-        cmd[0x0C] = access_type
-        cmd[0x0D] = credential_type
+        cmd = self._keycode_access_command(
+            credential_type, access_type, start_time, end_time
+        )
         await self._send_keycode(cmd)
 
         cmd = self._keycode_slot_command(
@@ -998,10 +985,9 @@ class Lock:
         validate_keycode_slot(slot)
         validate_credential_type(credential_type)
         validate_keycode_access(access_type, start_time, end_time)
-        cmd = self._keycode_access_command(credential_type)
-        cmd[0x04:0x08] = util._int_to_bytes(start_time, 4)
-        cmd[0x08:0x0C] = util._int_to_bytes(end_time, 4)
-        cmd[0x0C] = access_type
+        cmd = self._keycode_access_command(
+            credential_type, access_type, start_time, end_time
+        )
         cmd[0x0E:0x10] = util._int_to_bytes(slot, 2)
         await self._send_keycode(cmd, _KEYCODE_SCHEDULE_REPLY_FIELDS)
 
