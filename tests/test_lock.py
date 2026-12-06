@@ -1290,6 +1290,32 @@ async def test_clear_keycode_with_a_credential_type() -> None:
 
 
 @pytest.mark.asyncio
+async def test_clear_all_keycodes_command_layout() -> None:
+    lock, session = _keycode_lock([0])
+    await lock.clear_all_keycodes()
+    (cmd,) = session.sent
+    assert cmd[0x00:0x02] == b"\xee\x29"
+    assert cmd[0x04:0x10] == bytes(12)
+    assert cmd[0x10] == 0x02
+
+
+@pytest.mark.asyncio
+async def test_clear_all_keycodes_completes_on_its_reply_whatever_it_holds() -> None:
+    reply = bytes([0xBB, 0x29, 0x00, 0x00, *range(0x01, 0x0C), 0x00, 0x00, 0x00])
+    lock, _ = _keycode_lock([reply])
+    await lock.clear_all_keycodes()
+
+
+@pytest.mark.asyncio
+async def test_clear_all_keycodes_reports_the_lock_error() -> None:
+    lock, _ = _keycode_lock([0x7F])
+    with pytest.raises(KeycodeError) as exc_info:
+        await lock.clear_all_keycodes()
+    assert exc_info.value.command is Commands.KEYCODE_CLEAR_ALL
+    assert exc_info.value.error == 0x7F
+
+
+@pytest.mark.asyncio
 async def test_set_keycode_odd_length_pin_and_high_slot() -> None:
     lock, session = _keycode_lock([0] * len(SET_KEYCODE_STEPS))
     await lock.set_keycode(0x0102, "12345")
@@ -1471,6 +1497,7 @@ async def test_set_keycode_schedule_completes_on_the_matching_reply() -> None:
     [
         ("get_keycode", (1,)),
         ("clear_keycode", (1,)),
+        ("clear_all_keycodes", ()),
         ("set_keycode", (1, "1234")),
         ("set_keycode_schedule", (1,)),
         ("get_parameter", (0xB2,)),
@@ -1519,6 +1546,8 @@ async def _sent_keycode(
         await lock.get_keycode(200)
     elif opcode == Commands.KEYCODE_CLEAR.value:
         await lock.clear_keycode(200, pin)
+    elif opcode == Commands.KEYCODE_CLEAR_ALL.value:
+        await lock.clear_all_keycodes()
     else:
         await lock.set_keycode(200, pin)
     index = [command[0x01] for command in session.sent].index(opcode)
@@ -1547,6 +1576,9 @@ async def _sent_keycode(
         pytest.param(Commands.KEYCODE_GET.value, (0x04, 0x05), (0x06,), id="Get-slot"),
         pytest.param(
             Commands.KEYCODE_CLEAR.value, (), tuple(range(0x04, 0x10)), id="Clear"
+        ),
+        pytest.param(
+            Commands.KEYCODE_CLEAR_ALL.value, (), (0x04, 0x0B, 0x0E), id="ClearAll"
         ),
     ],
 )
@@ -1605,7 +1637,7 @@ async def test_keycode_get_matcher_takes_the_captured_replies_for_its_slot() -> 
         # settings frames and Unity acknowledgments.
         *(
             bytes([flag]) + _result(opcode, 0x06, 200)[1:]
-            for opcode in (0x27, 0x28, 0x2B, 0x2C, 0x39, 0x2D)
+            for opcode in (0x27, 0x28, 0x29, 0x2B, 0x2C, 0x39, 0x2D)
             for flag in (0xBB, 0xAA)
         ),
         SETTINGS_READ_ACK,
