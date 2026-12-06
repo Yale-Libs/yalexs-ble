@@ -59,6 +59,7 @@ from tests.helpers import (
     unity_frame,
     with_checksum,
 )
+from yalexs_ble import activity_capture
 from yalexs_ble.activity_drain import (
     ACTIVITY_DRAIN_FAILURE_BACKOFF,
     ACTIVITY_DRAIN_FAILURE_THRESHOLD,
@@ -5888,7 +5889,11 @@ async def test_a_bug_in_the_drain_is_an_error_not_a_drain_failure(
 ) -> None:
     """A bug in a read or the capture is an ERROR; the drain stays owed."""
     push_lock, mock_lock, received = _activity_push_lock(replies)
-    with bug, caplog.at_level(logging.DEBUG, logger="yalexs_ble.activity_drain"):
+    with (
+        bug,
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.activity_drain"),
+        caplog.at_level(logging.DEBUG, logger=_CAPTURE_LOGGER),
+    ):
         await _update_and_drain(push_lock, mock_lock)
 
     assert [
@@ -5902,11 +5907,13 @@ async def test_a_bug_in_the_drain_is_an_error_not_a_drain_failure(
 
 
 _CAPTURE_LOGGER = "yalexs_ble.activity_capture"
-# Upper case, so the tests pin that log_record lower-cases the address.
+# Upper case, so the tests pin that logger_for lower-cases the address.
 _CAPTURE_ADDRESS = "AA:BB:CC:DD:EE:E0"
 # The capture logger of the lock at _CAPTURE_ADDRESS, written out so a test fails
-# if log_record names it differently.
+# if logger_for names it differently.
 _LOCK_CAPTURE_LOGGER = f"{_CAPTURE_LOGGER}.aabbccddeee0"
+# The capture logger of AA:BB:CC:DD:EE:E1, the address set_ble_device gives.
+_OTHER_CAPTURE_LOGGER = f"{_CAPTURE_LOGGER}.aabbccddeee1"
 
 
 @pytest.fixture
@@ -6062,18 +6069,91 @@ async def test_without_debug_for_the_capture_logger_no_line_and_no_decode_run(
     logger_levels: Callable[[str, int], None],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Without debug for the lock's logger, the capture prints and decodes nothing."""
+    """No debug for the lock's logger: the capture prints, decodes and reads nothing."""
     for name, level in levels.items():
         logger_levels(name, level)
     push_lock = _named_push_lock(_CAPTURE_ADDRESS, always_connected=False)
     received = _register_recorder(push_lock)
     _drain_on_a_real_session(push_lock, [_count_reply(0), _RECORDS[0], _GET_LOG_ERROR])
 
-    with _no_decoder_called():
+    with (
+        _no_decoder_called(),
+        patch.object(
+            push_lock._activity_drain,
+            "_log_capture",
+            wraps=push_lock._activity_drain._log_capture,
+        ) as log_capture,
+    ):
         await _drain_on_a_door_change(push_lock)
 
     assert received == [(_RECORDS[0], False), (_GET_LOG_ERROR, False)]
     assert _capture_records(caplog) == []
+    log_capture.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_two_drains_on_a_lock_build_its_capture_logger_once() -> None:
+    """Each drain looks up the capture logger once, and the lock builds it once."""
+    activity_capture.logger_for.cache_clear()
+    push_lock = _named_push_lock(_CAPTURE_ADDRESS, always_connected=False)
+    push_lock.register_log_record_callback(_recorder([]))
+    _, written = _drain_on_a_real_session(
+        push_lock, [_count_reply(0), _RECORDS[0], _GET_LOG_ERROR, _GET_LOG_ERROR]
+    )
+
+    with (
+        patch.object(
+            activity_capture._LOGGER,
+            "getChild",
+            wraps=activity_capture._LOGGER.getChild,
+        ) as get_child,
+        patch(
+            "yalexs_ble.activity_capture.logger_for",
+            wraps=activity_capture.logger_for,
+        ) as logger_for,
+    ):
+        await _drain_on_a_door_change(push_lock)
+        push_lock._update_any_state([DoorStatus.CLOSED])
+        await _drained(push_lock)
+
+    assert _commands(written) == [_COUNT_READ, _GET_LOG, _GET_LOG, _GET_LOG]
+    assert logger_for.call_count == 2
+    get_child.assert_called_once_with("aabbccddeee0")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "build_lock",
+    [
+        lambda: _named_push_lock(_CAPTURE_ADDRESS, always_connected=False),
+        lambda: PushLock(
+            local_name="M1F2E3D",
+            key="0800200c9a66",
+            key_index=1,
+            always_connected=False,
+        ),
+    ],
+    ids=["built with another address", "built from its local name alone"],
+)
+async def test_the_capture_logs_on_the_logger_of_the_address_set_ble_device_gives(
+    build_lock: Callable[[], PushLock],
+    logger_levels: Callable[[str, int], None],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The capture logs on the logger of the address set_ble_device gives the lock."""
+    push_lock = build_lock()
+    push_lock.set_ble_device(BLEDevice("AA:BB:CC:DD:EE:E1", "Test Lock", None))
+    logger_levels(_OTHER_CAPTURE_LOGGER, logging.DEBUG)
+    push_lock.register_log_record_callback(_recorder([]))
+    _drain_on_a_real_session(push_lock, [_count_reply(0), _RECORDS[0], _GET_LOG_ERROR])
+
+    await _drain_on_a_door_change(push_lock)
+
+    assert {r.name for r in _capture_records(caplog)} == {_OTHER_CAPTURE_LOGGER}
+    assert [line["raw"] for line in _record_lines(caplog)] == [
+        _RECORDS[0].hex(),
+        _GET_LOG_ERROR.hex(),
+    ]
 
 
 @pytest.mark.asyncio

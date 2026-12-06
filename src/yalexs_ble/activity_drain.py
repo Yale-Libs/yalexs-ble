@@ -241,6 +241,7 @@ class ActivityDrain:
         replies = 0
         drain_task = asyncio.current_task()
         assert drain_task is not None  # nosec
+        capture_logger = activity_capture.logger_for(self._address())
         while read is not None:
             (reply, times), started = read
             replies += 1
@@ -259,7 +260,8 @@ class ActivityDrain:
                 if self._backlog_remaining:
                     self._backlog_remaining -= 1
             log_read = LogRead(reply, backlog, times)
-            self._log_capture(log_read)
+            if capture_logger.isEnabledFor(logging.DEBUG):
+                self._log_capture(capture_logger, log_read)
             # The drain holds the operation lock only for each read, so a callback that
             # does not return blocks this drain and every later one but no command or
             # update cycle.
@@ -341,17 +343,16 @@ class ActivityDrain:
         self._failures = 0
         self._earliest_time = time.monotonic() + ACTIVITY_DRAIN_FAILURE_BACKOFF
 
-    def _log_capture(self, read: LogRead) -> None:
-        """Pass read to activity_capture.log_record with the lock's status."""
+    def _log_capture(self, logger: logging.Logger, read: LogRead) -> None:
+        """Log read on logger with the lock's status."""
         since_change = None
         if self._last_settled_lock_change_time != NEVER_TIME:
             since_change = time.monotonic() - self._last_settled_lock_change_time
         lock_status, door_status = self._status()
         activity_capture.log_record(
-            self._address(),
+            logger,
             self._lock_name(),
-            read.reply,
-            read.backlog,
+            read,
             since_change,
             lock_status,
             door_status,
