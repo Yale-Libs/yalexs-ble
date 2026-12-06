@@ -2973,6 +2973,7 @@ def _keycode_push_lock() -> tuple[PushLock, MagicMock]:
     lock.get_keycode = AsyncMock(return_value="135790")
     lock.set_keycode = AsyncMock()
     lock.clear_keycode = AsyncMock()
+    lock.clear_all_keycodes = AsyncMock()
     lock.set_keycode_schedule = AsyncMock()
     return push_lock, lock
 
@@ -2985,6 +2986,7 @@ async def test_push_lock_keycode_round_trip() -> None:
         assert await push_lock.get_keycode(200) == "135790"
         await push_lock.set_keycode(200, "135790")
         await push_lock.clear_keycode(200, "135790")
+        await push_lock.clear_all_keycodes()
         await push_lock.set_keycode_schedule(200)
         await push_lock.set_keycode_schedule(201, credential_type=0x00)
     lock.get_keycode.assert_awaited_once_with(200)
@@ -2999,6 +3001,7 @@ async def test_push_lock_keycode_round_trip() -> None:
     lock.clear_keycode.assert_awaited_once_with(
         200, "135790", credential_type=KEYCODE_CREDENTIAL_PIN
     )
+    lock.clear_all_keycodes.assert_awaited_once_with()
     assert lock.set_keycode_schedule.await_args_list == [
         call(200, 0xFF, access_type=KEYCODE_ACCESS_ALWAYS, start_time=0, end_time=0),
         call(201, 0x00, access_type=KEYCODE_ACCESS_ALWAYS, start_time=0, end_time=0),
@@ -3047,6 +3050,7 @@ async def test_push_lock_keycode_error_propagates_without_retry() -> None:
         ("get_keycode", (1,), "get_keycode"),
         ("set_keycode", (1, "135790"), "set_keycode"),
         ("clear_keycode", (1,), "clear_keycode"),
+        ("clear_all_keycodes", (), "clear_all_keycodes"),
         ("set_keycode_schedule", (1,), "set_keycode_schedule"),
         ("get_status", (StatusType.RTC,), f"get_status 0x{StatusType.RTC:02X}"),
         ("get_parameter", (0xB2,), "get_parameter 0xB2"),
@@ -3123,6 +3127,12 @@ async def test_push_lock_keycode_stopped_in_flight_is_not_sent_again(
 _STOP_PATHS = [
     pytest.param(
         "clear_keycode", lambda p: p.clear_keycode(1), "clear_keycode", id="keycode"
+    ),
+    pytest.param(
+        "clear_all_keycodes",
+        lambda p: p.clear_all_keycodes(),
+        "clear_all_keycodes",
+        id="clear-all-keycodes",
     ),
     pytest.param(
         "force_lock", lambda p: p.lock(), "Lock operation", id="lock-operation"
@@ -3457,12 +3467,15 @@ async def test_push_lock_keycode_stopped_after_the_last_write_is_unknown(
 
 
 @pytest.mark.asyncio
-async def test_push_lock_keycode_disconnects_on_a_running_lock_keep_their_type() -> (
-    None
-):
+@pytest.mark.parametrize(
+    ("name", "args"), [("clear_keycode", (1,)), ("clear_all_keycodes", ())]
+)
+async def test_push_lock_keycode_disconnects_on_a_running_lock_keep_their_type(
+    name: str, args: tuple[int, ...]
+) -> None:
     """Attempts that all disconnect on a running PushLock raise DisconnectedError."""
     push_lock, lock = _keycode_push_lock()
-    lock.clear_keycode.side_effect = DisconnectedError("link dropped")
+    getattr(lock, name).side_effect = DisconnectedError("link dropped")
 
     with (
         patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
@@ -3470,9 +3483,9 @@ async def test_push_lock_keycode_disconnects_on_a_running_lock_keep_their_type()
         patch("yalexs_ble.push.asyncio.sleep", AsyncMock()),
         pytest.raises(DisconnectedError, match="link dropped"),
     ):
-        await push_lock.clear_keycode(1)
+        await getattr(push_lock, name)(*args)
 
-    assert lock.clear_keycode.await_count == DEFAULT_ATTEMPTS
+    assert getattr(lock, name).await_count == DEFAULT_ATTEMPTS
 
 
 @pytest.mark.asyncio
@@ -3668,14 +3681,40 @@ async def test_push_lock_keycode_timeout_after_a_reply_with_other_fields(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "frame",
+    ("method", "args", "frame", "opcode"),
     [
-        pytest.param("aa390000c800000000000000000000000000", id="ack"),
-        pytest.param("bb280000ffffffffffffffc8000000000000", id="Clear-reply"),
+        pytest.param(
+            "get_keycode",
+            (200,),
+            "aa390000c800000000000000000000000000",
+            "KEYCODE_GET",
+            id="ack",
+        ),
+        pytest.param(
+            "get_keycode",
+            (200,),
+            "bb280000ffffffffffffffc8000000000000",
+            "KEYCODE_GET",
+            id="Clear-reply",
+        ),
+        pytest.param(
+            "clear_all_keycodes",
+            (),
+            "aa29002d0000000000000000000000000000",
+            "KEYCODE_CLEAR_ALL",
+            id="ClearAll-ack",
+        ),
+        pytest.param(
+            "clear_all_keycodes",
+            (),
+            "bb28005cffffffffffffffc8000000000000",
+            "KEYCODE_CLEAR_ALL",
+            id="ClearAll-Clear-reply",
+        ),
     ],
 )
 async def test_push_lock_keycode_timeout_after_frames_of_other_opcodes(
-    frame: str,
+    method: str, args: tuple[int, ...], frame: str, opcode: str
 ) -> None:
     push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:38")
 
@@ -3688,10 +3727,10 @@ async def test_push_lock_keycode_timeout_after_frames_of_other_opcodes(
         patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
         pytest.raises(
-            TimeoutError, match="did not answer get_keycode: no KEYCODE_GET reply"
+            TimeoutError, match=f"did not answer {method}: no {opcode} reply"
         ),
     ):
-        await push_lock.get_keycode(200)
+        await getattr(push_lock, method)(*args)
 
 
 @pytest.mark.asyncio

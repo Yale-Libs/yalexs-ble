@@ -63,6 +63,7 @@ class Commands(IntEnum):
     SETRTC = 0x10
     KEYCODE_SET = 0x27
     KEYCODE_CLEAR = 0x28
+    KEYCODE_CLEAR_ALL = 0x29
     KEYCODE_ACCESS = 0x2B
     KEYCODE_COMMIT = 0x2C
     GETLOG = 0x2D

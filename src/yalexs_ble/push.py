@@ -1378,6 +1378,12 @@ class PushLock:
             lambda lock: lock.clear_keycode(slot, pin, credential_type=credential_type),
         )
 
+    async def clear_all_keycodes(self) -> None:
+        """Clear the lock's keypad PINs with KeyCode_ClearAll."""
+        await self._run_on_lock(
+            "clear_all_keycodes", lambda lock: lock.clear_all_keycodes()
+        )
+
     async def set_keycode_schedule(
         self,
         slot: int,

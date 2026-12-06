@@ -185,6 +185,7 @@ NO_STATE_OPCODES = frozenset(
     {
         Commands.KEYCODE_SET.value,
         Commands.KEYCODE_CLEAR.value,
+        Commands.KEYCODE_CLEAR_ALL.value,
         Commands.KEYCODE_ACCESS.value,
         Commands.KEYCODE_COMMIT.value,
         Commands.KEYCODE_GET.value,
@@ -218,11 +219,13 @@ _KEYCODE_REPLY_FIELDS: dict[int, tuple[slice, ...]] = {
     Commands.KEYCODE_COMMIT.value: (slice(0x0B, 0x0E),),
     Commands.KEYCODE_GET.value: (slice(0x04, 0x06),),
     Commands.KEYCODE_CLEAR.value: (),
+    Commands.KEYCODE_CLEAR_ALL.value: (),
 }
 # The keycode replies that hold a result at byte 15; the Set and Access replies do not.
 _KEYCODE_RESULT_OPCODES = frozenset(
     {
         Commands.KEYCODE_CLEAR.value,
+        Commands.KEYCODE_CLEAR_ALL.value,
         Commands.KEYCODE_COMMIT.value,
         Commands.KEYCODE_GET.value,
     }
@@ -908,6 +911,13 @@ class Lock:
         cmd = self._keycode_slot_command(
             Commands.KEYCODE_CLEAR, key, slot, credential_type
         )
+        await self._send_keycode(cmd)
+
+    @raise_if_not_connected
+    async def clear_all_keycodes(self) -> None:
+        """Clear the lock's keypad PINs with KeyCode_ClearAll."""
+        assert self.session is not None  # nosec
+        cmd = self.session.build_command(Commands.KEYCODE_CLEAR_ALL)
         await self._send_keycode(cmd)
 
     @raise_if_not_connected
