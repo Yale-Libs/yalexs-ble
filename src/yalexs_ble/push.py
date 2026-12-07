@@ -1316,7 +1316,7 @@ class PushLock:
         self._complete_operation(time.monotonic())
 
     async def get_keycode(self, slot: int) -> str | None:
-        """Read the PIN in a keypad slot; None if the slot is empty."""
+        """Read the PIN in a keypad slot; None for a PIN field of seven 0xFF."""
         validate_keycode_slot(slot)
         return await self._run_on_lock(
             "get_keycode", lambda lock: lock.get_keycode(slot)

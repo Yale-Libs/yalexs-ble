@@ -252,7 +252,7 @@ An inside-door PIN is the same sequence with `credential_type=0x05` in both `cle
 
 What a lock returns for a slot nobody has written depends on the lock. The Unity locks tested and a YRD256 with an MD-01 module return a PIN field of seven `0xFF`, and `get_keycode` returns `None`. A Yale Smart Code Handle returns a PIN field of seven `0x00`, and `get_keycode` returns `"00000000000000"`.
 
-A consumer decides that fourteen zeros is an empty slot from the PIN length its lock's record gives.
+On a Smart Code Handle, a read alone cannot tell a slot nobody has written from a slot that holds a PIN of fourteen zeros, because `get_keycode` returns `"00000000000000"` for both. `set_keycode` sends a PIN of fourteen zeros to any lock.
 
 A read past the top of a lock's range does not give the range. The Unity locks tested answer it as they answer an empty slot.
 

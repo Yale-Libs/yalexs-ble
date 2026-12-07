@@ -904,7 +904,7 @@ class Lock:
 
     @raise_if_not_connected
     async def get_keycode(self, slot: int) -> str | None:
-        """Read the PIN in a keypad slot; None if the slot is empty."""
+        """Read the PIN in a keypad slot; None for a PIN field of seven 0xFF."""
         validate_keycode_slot(slot)
         assert self.session is not None  # nosec
         cmd = self.session.build_command(Commands.KEYCODE_GET)
