@@ -1237,18 +1237,18 @@ async def test_clear_keycode_keeps_an_unknown_error_as_an_int() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("pin", "key"),
+    ("pin", "encoded"),
     [
         pytest.param(None, b"\xff" * 7, id="no-pin"),
         pytest.param("135790", bytes.fromhex("135790ffffffff"), id="pin"),
     ],
 )
-async def test_clear_keycode_command_layout(pin: str | None, key: bytes) -> None:
+async def test_clear_keycode_command_layout(pin: str | None, encoded: bytes) -> None:
     lock, session = _keycode_lock([0])
     await lock.clear_keycode(0x01C8, pin)
     cmd = session.sent[0]
     assert cmd[0x01] == Commands.KEYCODE_CLEAR.value
-    assert cmd[0x04:0x0B] == key
+    assert cmd[0x04:0x0B] == encoded
     assert (cmd[0x0B], cmd[0x0C], cmd[0x0D]) == (0xC8, 0x00, 0x01)
     assert cmd[0x10] == 0x02
 
@@ -1623,7 +1623,7 @@ async def test_keycode_matcher_compares_the_command_fields(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("key", "taken"),
+    ("encoded_hex", "taken"),
     [
         pytest.param("1234f000000000", True, id="same-digits-other-padding"),
         pytest.param("1234a5ffffffff", True, id="digits-end-at-0xA"),
@@ -1634,11 +1634,11 @@ async def test_keycode_matcher_compares_the_command_fields(
     ],
 )
 async def test_keycode_set_matcher_compares_the_pin_digits(
-    key: str, taken: bool
+    encoded_hex: str, taken: bool
 ) -> None:
     command, matches = await _sent_keycode(Commands.KEYCODE_SET.value, pin="1234")
     reply = bytearray(keycode_reply(command))
-    reply[0x04:0x0B] = bytes.fromhex(key)
+    reply[0x04:0x0B] = bytes.fromhex(encoded_hex)
     assert matches(bytes(reply)) is taken
 
 
