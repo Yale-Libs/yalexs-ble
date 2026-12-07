@@ -62,7 +62,7 @@ def encode_keycode_pin(pin: str) -> bytes:
 
 
 def decode_keycode_pin(data: bytes | bytearray) -> str | None:
-    """Unpack a BCD keypad PIN padded with 0xF; None for an empty slot.
+    """Unpack a BCD keypad PIN padded with 0xF; None for a field of padding only.
 
     Raises ValueError for a field that is not digits followed by padding.
     """
