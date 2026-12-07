@@ -1360,7 +1360,7 @@ class PushLock:
         *,
         credential_type: int = KEYCODE_CREDENTIAL_PIN,
     ) -> None:
-        """Clear a keypad slot; the key is pin, or seven 0xFF when pin is None."""
+        """Clear a keypad slot; the PIN field is pin, or seven 0xFF when pin is None."""
         validate_keycode_slot(slot)
         if pin is not None:
             encode_keycode_pin(pin)

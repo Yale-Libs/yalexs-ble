@@ -208,8 +208,8 @@ KEYCODE_MAX_SLOT = 0xFFFF
 RESULT_BYTE = 0x0F
 
 
-# The fields of a keycode reply that must equal the command's, by opcode (the Set's key
-# on its PIN digits); for the Set, Access and Commit, each is a field one of the
+# The fields of a keycode reply that must equal the command's, by opcode (the Set's PIN
+# field on its digits); for the Set, Access and Commit, each is a field one of the
 # vendor's apps compares.
 _KEYCODE_REPLY_FIELDS: dict[int, tuple[slice, ...]] = {
     Commands.KEYCODE_SET.value: (slice(0x04, 0x0B),),
@@ -233,9 +233,9 @@ _KEYCODE_RESULT_OPCODES = frozenset(
 _KEYCODE_SCHEDULE_REPLY_FIELDS = (slice(0x04, 0x0D), slice(0x0E, 0x10))
 
 
-def _keycode_digits(key: bytes | bytearray) -> str:
-    """Return a keycode key's PIN digits, its nibbles before the first one above 9."""
-    return "".join(takewhile(str.isdigit, key.hex()))
+def _keycode_digits(encoded: bytes | bytearray) -> str:
+    """Return a PIN field's digits, its nibbles before the first one above 9."""
+    return "".join(takewhile(str.isdigit, encoded.hex()))
 
 
 def _keycode_reply_matcher(
@@ -879,12 +879,12 @@ class Lock:
         return reply
 
     def _keycode_slot_command(
-        self, opcode: int, pin: bytes, slot: int, credential_type: int
+        self, opcode: int, encoded: bytes, slot: int, credential_type: int
     ) -> bytearray:
-        """Build the CLEAR or COMMIT frame: PIN, slot and credential type."""
+        """Build the CLEAR or COMMIT frame: PIN field, slot and credential type."""
         assert self.session is not None  # nosec
         cmd = self.session.build_command(opcode)
-        util._copy(cmd, pin, destLocation=0x04)
+        util._copy(cmd, encoded, destLocation=0x04)
         cmd[0x0B] = slot & 0xFF
         cmd[0x0C] = credential_type
         cmd[0x0D] = slot >> 8
@@ -920,15 +920,15 @@ class Lock:
         *,
         credential_type: int = KEYCODE_CREDENTIAL_PIN,
     ) -> None:
-        """Clear a keypad slot; the key is pin, or seven 0xFF when pin is None."""
+        """Clear a keypad slot; the PIN field is pin, or seven 0xFF when pin is None."""
         validate_keycode_slot(slot)
         validate_credential_type(credential_type)
         if pin is None:
-            key = b"\xff" * util.KEYCODE_PIN_BYTES
+            encoded = b"\xff" * util.KEYCODE_PIN_BYTES
         else:
-            key = util.encode_keycode_pin(pin)
+            encoded = util.encode_keycode_pin(pin)
         cmd = self._keycode_slot_command(
-            Commands.KEYCODE_CLEAR, key, slot, credential_type
+            Commands.KEYCODE_CLEAR, encoded, slot, credential_type
         )
         await self._send_keycode(cmd)
 

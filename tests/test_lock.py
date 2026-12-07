@@ -1242,18 +1242,18 @@ async def test_clear_keycode_keeps_an_unknown_error_as_an_int() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("pin", "key"),
+    ("pin", "encoded"),
     [
         pytest.param(None, b"\xff" * 7, id="no-pin"),
         pytest.param("135790", bytes.fromhex("135790ffffffff"), id="pin"),
     ],
 )
-async def test_clear_keycode_command_layout(pin: str | None, key: bytes) -> None:
+async def test_clear_keycode_command_layout(pin: str | None, encoded: bytes) -> None:
     lock, session = _keycode_lock([0])
     await lock.clear_keycode(0x01C8, pin)
     cmd = session.sent[0]
     assert cmd[0x01] == Commands.KEYCODE_CLEAR.value
-    assert cmd[0x04:0x0B] == key
+    assert cmd[0x04:0x0B] == encoded
     assert (cmd[0x0B], cmd[0x0C], cmd[0x0D]) == (0xC8, 0x00, 0x01)
     assert cmd[0x10] == 0x02
 
@@ -1605,11 +1605,11 @@ def test_encode_decode_keycode_pin() -> None:
             util.decode_keycode_pin(bytes.fromhex(malformed))
 
 
-def _keycode_command(opcode: int, key: str = "135790", slot: int = 200) -> bytearray:
+def _keycode_command(opcode: int, pin: str = "135790", slot: int = 200) -> bytearray:
     """A constructed keycode command for one opcode.
 
     A Get holds the slot at 4 and 5, and an Access holds 0x80 at 12. A Set, Commit
-    or Clear holds the key at 4 to 10 and the slot at 11 and 13.
+    or Clear holds the PIN field at 4 to 10 and the slot at 11 and 13.
     """
     command = Session.build_command(MagicMock(), opcode)
     if opcode == Commands.KEYCODE_GET.value:
@@ -1617,7 +1617,7 @@ def _keycode_command(opcode: int, key: str = "135790", slot: int = 200) -> bytea
     elif opcode == Commands.KEYCODE_ACCESS.value:
         command[0x0C] = 0x80
     else:
-        command[0x04:0x0B] = util.encode_keycode_pin(key)
+        command[0x04:0x0B] = util.encode_keycode_pin(pin)
         command[0x0B] = slot & 0xFF
         command[0x0D] = slot >> 8
     return command
@@ -1674,7 +1674,7 @@ def test_keycode_reply_matcher_compares_the_command_fields(
 
 
 @pytest.mark.parametrize(
-    ("key", "taken"),
+    ("encoded_hex", "taken"),
     [
         pytest.param("1234f000000000", True, id="same-digits-other-padding"),
         pytest.param("1234a5ffffffff", True, id="digits-end-at-0xA"),
@@ -1684,10 +1684,12 @@ def test_keycode_reply_matcher_compares_the_command_fields(
         pytest.param("f1234fffffffff", False, id="no-digits"),
     ],
 )
-def test_keycode_set_matcher_compares_the_pin_digits(key: str, taken: bool) -> None:
-    command = _keycode_command(Commands.KEYCODE_SET.value, key="1234")
+def test_keycode_set_matcher_compares_the_pin_digits(
+    encoded_hex: str, taken: bool
+) -> None:
+    command = _keycode_command(Commands.KEYCODE_SET.value, pin="1234")
     reply = bytearray(_reply(command))
-    reply[0x04:0x0B] = bytes.fromhex(key)
+    reply[0x04:0x0B] = bytes.fromhex(encoded_hex)
     assert _keycode_reply_matcher(command)(bytes(reply)) is taken
 
 
