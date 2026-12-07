@@ -1,16 +1,16 @@
 # Keycodes
 
-A consumer stores, reads and clears the PINs a lock holds with five calls of `PushLock`: `get_keycode`, `set_keycode`, `clear_keycode`, `clear_all_keycodes` and `set_keycode_schedule`. This page describes what each call sends, the credential types, each value, the schedules, and what each call raises.
+A consumer stores, reads and clears a lock's PINs with five calls of `PushLock`: `get_keycode`, `set_keycode`, `clear_keycode`, `clear_all_keycodes` and `set_keycode_schedule`. This page describes the values a consumer supplies, what each call sends, the credential types, the schedules, and what each call raises.
 
 This page is a limited, best-effort description. It is derived from static analysis of the vendor's apps, from how locks behave with credentials the apps issued, and from the results of these calls on the locks named under "What was tested on which lock". It does not promise how a lock model it does not name behaves.
 
-## Why the consumer supplies the values
+## The library does not enforce the lock's capabilities
 
 A lock holds each PIN in a numbered slot, and a slot's PIN can be limited to a schedule.
 
-Over Bluetooth a lock does not report its slot range, its PIN length, the credential types it takes or the schedule frames it needs. The lock's cloud record does, so the consumer supplies each value and applies the lock's bounds.
+Over Bluetooth a lock does not report its slot range, its PIN length, the credential types it takes or the schedule frames it needs. The vendor's apps do not know these lock characteristics either and download them from the lock's cloud record before use.
 
-The library writes each value into its frame as given. It checks only that the value fits its field, and it makes every check before it connects:
+The library writes each value into its frame as given. It checks only that the value fits its field, and it makes every check before it connects. The supply of valid values is the responsibility of the consumer that supplies each value and applies the lock's bounds:
 
 | Argument                 | The library's check         | The consumer's part                         |
 | ------------------------ | --------------------------- | ------------------------------------------- |
@@ -45,17 +45,11 @@ The Unity locks tested do not apply the PIN length or the keypad gate themselves
 
 ### Yale Home's rules
 
-An inside-door PIN (`0x05`) must fit the record's `insideDoorPinRegex`. Yale Home reads two parts of it: the first `[...]` class gives the allowed digits, and the `{N}` count gives the exact length. For example, `[1-4]{6}` would mean six digits, each 1 to 4. With no regex, or one with no `{N}`, Yale Home does not accept an inside-door PIN. When Yale Home saves an inside-door PIN, it also checks the PIN's length against `pinLengthMin`, `pinLengthMax` and `pinLength` by the rule above.
+An inside-door PIN (`0x05`) must fit the record's `insideDoorPinRegex`. The app reads two parts of the regex: its first `[...]` class gives the allowed digits, and its `{N}` count gives the exact length. For example, `[1-4]{6}` would mean six digits, each 1 to 4. With no regex, or a regex with no `{N}`, the app does not accept an inside-door PIN. When it saves one, it also applies the PIN length rule above.
 
-Yale Home offers PINs only when the lock setting `entryCodeManagementEnabled` is true and its read succeeds.
+The app offers PINs only when it reads the lock setting `entryCodeManagementEnabled` and finds it true. Beyond the schedule rule above, it offers a Temporary or a Recurring schedule on a 400-series lock with a bridge. When the record's `uxCapabilities` has `noEntryCodeSchedule` true, it gives a PIN user the Always schedule alone.
 
-Yale Home also offers a Temporary or a Recurring schedule on a 400-series lock with a bridge.
-
-Yale Home gives a PIN user the Always schedule alone when the record's `uxCapabilities` has `noEntryCodeSchedule` true.
-
-Yale Home refuses a new PIN equal to another user's credential of the same type on the lock. Its older PIN list compares credentials of every type.
-
-On a lock whose record has a `keypad` block, Yale Home refuses a PIN equal to the linked keypad's reset code. Yale Home reads the reset code from the cloud.
+The app refuses a new PIN that equals another user's credential of the same type on the lock. Its older PIN list compares credentials of every type. On a lock whose record has a `keypad` block, the app also refuses a PIN that equals the linked keypad's reset code, which it reads from the cloud.
 
 ### August Home's rules
 
@@ -117,8 +111,6 @@ Each call checks its arguments before it connects, and sends its frames in order
 `set_keycode` does not send a `KeyCode_Clear`. A consumer that wants the slot cleared before a load calls `clear_keycode` first.
 
 Both apps send a `KeyCode_Clear` with the credential's own PIN in its PIN field, never seven `0xFF`. Before a load the PIN field holds the PIN being loaded, and in a delete the PIN the slot holds. Whether a lock other than the Unity and the Smart Code Handle tested empties a slot for a Clear whose PIN field does not hold the slot's PIN is not established.
-
-`clear_all_keycodes` clears the lock's PINs: those the vendor's apps and cloud loaded, as well as the consumer's own. Whether it clears every credential slot or only the PINs is not established.
 
 `get_keycode` does not take a credential type: its frame has none.
 
@@ -258,7 +250,7 @@ A read past the top of a lock's range does not give the range. The Unity locks t
 
 ## Slots shared with the vendor's apps and cloud
 
-The slot of every PIN the vendor's apps load comes from the cloud. Neither Yale Home nor August Home reads the lock's slots, a capacity or a slot count before a load, on any lock model. What the cloud itself reads through a bridge is not established.
+The slot of every PIN the vendor's apps load comes from the cloud. Neither Yale Home nor August Home reads the lock's slots, a capacity or a slot count before a load, on any lock model.
 
 Yale Home sends a `KeyCode_Clear` at the cloud's slot before every load. On the Unity lock tested, a Clear empties the slot even when its PIN field does not hold the slot's PIN. So a Yale Home load at a slot a consumer used removes the consumer's PIN.
 
@@ -313,22 +305,22 @@ The calls do not cover two things:
 
 ## What raises
 
-| Outcome                                                                                                  | The call                                                                                                                                                                                                                                                |
+| When                                                                                                     | The call                                                                                                                                                                                                                                                |
 | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | a `slot`, `pin`, `credential_type` or schedule value does not fit its field                              | raises `ValueError` before it connects, and nothing is sent                                                                                                                                                                                             |
 | a `slot`, a `credential_type` or a schedule value is a `bool` or not an `int`, or a `pin` is not a `str` | raises `TypeError` before it connects, and nothing is sent                                                                                                                                                                                              |
-| the `PushLock` is not running, or is stopped while the call makes its first connection                   | raises `NotRunningError`; nothing is sent                                                                                                                                                                                                               |
+| the `PushLock` is not running, or is stopped while the call makes its first connection                   | raises `NotRunningError`, and nothing is sent                                                                                                                                                                                                           |
 | the `PushLock` is stopped during the call, after its first connection                                    | raises `ResultUnknownError`                                                                                                                                                                                                                             |
-| the lock's reply to `UnityGetKeyCode` holds a PIN field that is not digits followed by `0xF` padding     | `get_keycode` raises `ValueError`, after the read; the link is kept                                                                                                                                                                                     |
-| the lock refuses a `KeyCode_Clear`, a `KeyCode_ClearAll`, a `KeyCode_Commit` or a `UnityGetKeyCode`      | raises `KeycodeError`: `command` is the `Commands` member of the refused command, and `error` is the lock's value, an `OperationError` member or the `int`                                                                                              |
+| the lock's reply to `UnityGetKeyCode` holds a PIN field that is not digits followed by `0xF` padding     | `get_keycode` raises `ValueError` after the read, and the link is kept                                                                                                                                                                                  |
+| the lock refuses a `KeyCode_Clear`, a `KeyCode_ClearAll`, a `KeyCode_Commit` or a `UnityGetKeyCode`      | raises `KeycodeError`: `command` is the `Commands` member of the refused command, and `error` is the result the lock returned: an `OperationError` member, or the `int` when `OperationError` has no member for it                                      |
 | the lock does not answer a step within `RESPONSE_TIMEOUT` (10 s), or answers with other fields           | raises `TimeoutError`, whose message says "no matching" only when a reply with other fields arrived; the link is kept and nothing is sent again                                                                                                         |
 | the link is lost during the call                                                                         | the library runs the whole call again, up to four attempts                                                                                                                                                                                              |
 | every attempt fails                                                                                      | raises the last attempt's error: `DisconnectedError` for a lost link or a failed authentication, `ResponseError` for a reply that failed validation on three writes of one frame, and otherwise one of bleak-retry-connector's `BLEAK_RETRY_EXCEPTIONS` |
 | authentication fails for the fifth time in a row, counted across calls and the `PushLock`'s updates      | raises `AuthError` at once, even on the call's first attempt                                                                                                                                                                                            |
 | the connection does not find the lock, or times out                                                      | raises `BleakNotFoundError`, and the call is not run again                                                                                                                                                                                              |
 
-`set_keycode_schedule` never raises `KeycodeError`: its reply has no result.
+`set_keycode_schedule` never raises `KeycodeError`, because its reply has no result.
 
 A load can be refused with `KEYCODE_EXISTING_KEY` (`0x06`), `KEYCODE_NOSPACE` (`0x07`), `KEYCODE_TIMEOUT` (`0x08`) or `KEYCODE_SLOT_IN_USE` (`0x45`). August Home reports a Commit refused with `NACK` (`0x3B`) or `KEYCODE_TIMEOUT` as a duplicate PIN when the master code at `masterPinSlot` equals the PIN.
 
-**The known limit.** A late reply that returns the compared fields completes the next wait for the same command, as any `KeyCode_Clear` or `KeyCode_ClearAll` reply does. A call that takes a late Clear, ClearAll, Commit or Get reply reports the earlier command's result, and `get_keycode` then returns the earlier read's PIN.
+**The known limit.** A reply that arrives after its step timed out can answer a later call's step of the same command. The reply answers that step when it arrives during the step's wait and it returns the fields the step compares. A late `KeyCode_Clear` or `KeyCode_ClearAll` reply answers any such step, because those steps compare nothing. A call that takes a late Clear, ClearAll, Commit or Get reply reports the earlier command's result, and `get_keycode` then returns the earlier read's PIN.
