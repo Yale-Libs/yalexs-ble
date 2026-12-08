@@ -36,6 +36,7 @@ from yalexs_ble.lock import (
     UNLATCH_OPERATION_BYTE,
     Lock,
     _ack_matcher,
+    _first_reply_matcher,
     _keycode_response_matcher,
     _operation_response_matcher,
     _poll_response_matcher,
@@ -1403,10 +1404,19 @@ async def test_set_keycode_pin_validation(pin: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_keycode_operations_require_a_connection() -> None:
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("get_keycode", (1,)),
+        ("clear_log", ()),
+    ],
+)
+async def test_lock_commands_require_a_connection(
+    method: str, args: tuple[object, ...]
+) -> None:
     lock = _make_lock()
     with pytest.raises(DisconnectedError):
-        await lock.get_keycode(1)
+        await getattr(lock, method)(*args)
 
 
 def test_encode_decode_keycode_pin() -> None:
@@ -1438,15 +1448,23 @@ def test_keycode_get_matcher_requires_the_echoed_slot() -> None:
     assert not matches(bytes.fromhex("aa39004ec800000000000000000000000200"))
 
 
-@pytest.mark.parametrize("opcode", [0x27, 0x28, 0x2B, 0x2C, 0x39, 0x2D, 0x06])
-@pytest.mark.parametrize("flag", [0xBB, 0xAA])
-def test_no_state_frames_produce_no_state(opcode: int, flag: int) -> None:
+@pytest.mark.parametrize(
+    "frame",
+    [
+        # Constructed keycode and activity log frames on either flag.
+        *(
+            bytes([flag]) + _result(opcode, 0x06, 200)[1:]
+            for opcode in (0x27, 0x28, 0x2B, 0x2C, 0x39, 0x2D, 0x06)
+            for flag in (0xBB, 0xAA)
+        ),
+    ],
+    ids=bytes.hex,
+)
+def test_no_state_frames_produce_no_state(frame: bytes) -> None:
     received: list[object] = []
     lock = _make_lock(received.append)
-    frame = bytearray(_result(opcode, 0x06, 200))
-    frame[0] = flag
-    assert lock._parse_state(bytes(frame)) == ()
-    lock._internal_state_callback(bytes(frame))
+    assert lock._parse_state(frame) == ()
+    lock._internal_state_callback(frame)
     assert received == []
 
 
@@ -1514,6 +1532,21 @@ CLEAR_LOG_ACK = bytes.fromhex("aa06004e0000000000000000000000000200")
 CLEAR_LOG_RESPONSE = _with_checksum("bb0600000000000000000000000000000000")
 
 
+def test_first_reply_matcher_takes_the_aa_or_bb_frame_of_its_opcode() -> None:
+    """The matcher takes an 0xAA or 0xBB frame with its opcode and no other."""
+    matches = _first_reply_matcher(Commands.CLEARLOG.value)
+    # Constructed frames; the matcher reads bytes 0 and 1 only.
+    status_push = bytes.fromhex("bb0200000200000003000000000000000000")
+    command = bytes.fromhex("ee0600000000000000000000000000000200")
+
+    assert matches(bytes.fromhex("aa0600000000000000000000000000000200"))
+    assert matches(bytes.fromhex("bb0600000000000000000000000000000000"))
+    assert not matches(LOCK_ACK)
+    assert not matches(status_push)
+    assert not matches(command)
+    assert not matches(bytes.fromhex("aa"))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "reply",
@@ -1527,15 +1560,14 @@ async def test_clear_log_writes_one_clear_log_frame_and_returns_on_its_reply(
 ) -> None:
     """The ClearLog frame holds 0x06 at byte 1 and zero from byte 4 to 15."""
     lock, session = _connected_lock()
-    session.client.write_gatt_char = _answered_by(session, reply)
+    write = _answered_by(session, reply)
+    session.client.write_gatt_char = write
 
     await lock.clear_log()
 
-    (written,) = (
-        call.args[1] for call in session.client.write_gatt_char.await_args_list
-    )
+    (write_call,) = write.await_args_list
     # A constructed ClearLog frame.
-    assert written == _with_checksum("ee0600000000000000000000000000000200")
+    assert write_call.args[1] == _with_checksum("ee0600000000000000000000000000000200")
 
 
 @pytest.mark.asyncio
@@ -1558,7 +1590,8 @@ async def test_clear_log_unanswered_raises_timeout_error_and_keeps_the_connectio
 ) -> None:
     """Without a ClearLog reply, the frame is written once and the link is kept."""
     lock, session = _connected_lock()
-    session.client.write_gatt_char = _answered_by(session, *frames)
+    write = _answered_by(session, *frames)
+    session.client.write_gatt_char = write
 
     with (
         patch("yalexs_ble.util.asyncio_timeout", lambda _: asyncio.timeout(0.01)),
@@ -1566,7 +1599,7 @@ async def test_clear_log_unanswered_raises_timeout_error_and_keeps_the_connectio
     ):
         await lock.clear_log()
 
-    session.client.write_gatt_char.assert_awaited_once()
+    write.assert_awaited_once()
     session.client.disconnect.assert_not_awaited()
     assert lock.is_connected
 

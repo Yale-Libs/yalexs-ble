@@ -3641,9 +3641,7 @@ async def test_push_lock_keycode_error_propagates_without_retry() -> None:
     ],
 )
 async def test_push_lock_commands_require_running(
-    method: str,
-    args: tuple[int, ...],
-    caplog: pytest.LogCaptureFixture,
+    method: str, args: tuple[object, ...], caplog: pytest.LogCaptureFixture
 ) -> None:
     push_lock, _ = _keycode_push_lock()
     push_lock._running = False
@@ -3710,15 +3708,16 @@ def _latch_reauth(address: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("method", "args"),
+    ("method", "args", "name"),
     [
-        ("set_keycode", (1, "135790")),
-        ("clear_log", ()),
+        ("set_keycode", (1, "135790"), "set_keycode"),
+        ("clear_log", (), "clear_log"),
     ],
 )
 async def test_push_lock_command_timeout_keeps_the_connection(
     method: str,
     args: tuple[object, ...],
+    name: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     push_lock, lock, _session, client = _keycode_real_session(
@@ -3741,7 +3740,7 @@ async def test_push_lock_command_timeout_keeps_the_connection(
             wraps=push_lock._disconnect_with_timer,
         ) as idle_timer,
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.3)),
-        pytest.raises(TimeoutError, match=f"did not answer {method}$") as raised,
+        pytest.raises(TimeoutError, match=f"did not answer {name}$") as raised,
     ):
         push_lock._reset_disconnect_timer()
         await getattr(push_lock, method)(*args)
@@ -3756,8 +3755,7 @@ async def test_push_lock_command_timeout_keeps_the_connection(
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert warnings[0].getMessage() == (
-        f"Test Lock: {method} failed: TimeoutError: Test Lock: lock did not answer"
-        f" {method}"
+        f"Test Lock: {name} failed: TimeoutError: Test Lock: lock did not answer {name}"
     )
 
 
@@ -3766,10 +3764,10 @@ CLEAR_LOG_ACK = bytes.fromhex("aa06004e0000000000000000000000000200")
 
 
 @pytest.mark.asyncio
-async def test_push_lock_clear_log_publishes_no_state(
+async def test_push_answers_without_lock_state_publish_no_state(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The ClearLog answer publishes nothing and keeps lock_state."""
+    """An answer without a lock state publishes nothing and keeps lock_state."""
     push_lock = _operational_push_lock("aa:bb:cc:dd:ee:39")
     lock, session, client = _lock_on_a_real_session(push_lock)
     before = replace(_known_state(LockStatus.LOCKED), auth=AuthState(successful=True))
@@ -4615,22 +4613,18 @@ async def test_a_count_too_large_to_read_clears_the_log_and_the_drain_reads_on(
 ) -> None:
     """A count too large to read sends ClearLog, is polled again, and warns once."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:d5", always_connected=False)
-    _, written = _drain_on_a_real_session(
-        push_lock,
-        [
-            _count_reply(count),
-            CLEAR_LOG_ACK,
-            _count_reply(count_after_the_clear),
-            *records,
-            _GET_LOG_ERROR,
-        ],
-    )
-    received: list[list[tuple[bytes, bool]]] = [[], []]
 
     with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"):
-        for kept in received:
-            push_lock.register_log_record_callback(_recorder(kept))
-        await _drained(push_lock)
+        written, received = await _register_and_drain(
+            push_lock,
+            [
+                _count_reply(count),
+                CLEAR_LOG_ACK,
+                _count_reply(count_after_the_clear),
+                *records,
+                _GET_LOG_ERROR,
+            ],
+        )
 
     assert _commands(written) == [
         _COUNT_READ,
@@ -4638,33 +4632,33 @@ async def test_a_count_too_large_to_read_clears_the_log_and_the_drain_reads_on(
         _COUNT_READ,
         *[_GET_LOG] * (len(records) + 1),
     ]
-    delivered = [
+    assert received == [
         *((record, True) for record in records[:count_after_the_clear]),
         *((record, False) for record in records[count_after_the_clear:]),
         (_GET_LOG_ERROR, False),
     ]
-    assert received == [delivered, delivered]
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
         f"Test Lock: Activity log unread count {count} is too large to read, so those"
         " records are not read; the lock answered ClearLog and reports"
         f" {count_after_the_clear}"
     ]
-    assert "Reading lock activity" not in caplog.text
+    assert not _drain_failure_lines(caplog)
     assert push_lock._activity_drain_pending is False
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("count", "reread", "clear_log_failure", "reads_per_drain", "clears"),
+    ("count", "reread", "clear_log_failure", "reads_per_drain", "clears", "refused"),
     [
-        pytest.param(-1, None, None, 1, 0, id="below-zero"),
-        pytest.param(-559038737, None, None, 1, 0, id="top-bit-set"),
+        pytest.param(-1, None, None, 1, 0, -1, id="below-zero"),
+        pytest.param(-559038737, None, None, 1, 0, -559038737, id="top-bit-set"),
         pytest.param(
             UNREAD_COUNT_LIMIT,
             None,
             TimeoutError(),
             1,
             ACTIVITY_DRAIN_FAILURE_THRESHOLD,
+            None,
             id="too-large-clear-log-unanswered",
         ),
         pytest.param(
@@ -4673,6 +4667,7 @@ async def test_a_count_too_large_to_read_clears_the_log_and_the_drain_reads_on(
             None,
             2,
             ACTIVITY_DRAIN_FAILURE_THRESHOLD,
+            UNREAD_COUNT_LIMIT,
             id="too-large-after-the-clear",
         ),
         pytest.param(
@@ -4681,6 +4676,7 @@ async def test_a_count_too_large_to_read_clears_the_log_and_the_drain_reads_on(
             None,
             2,
             ACTIVITY_DRAIN_FAILURE_THRESHOLD,
+            -1,
             id="below-zero-after-the-clear",
         ),
     ],
@@ -4691,6 +4687,7 @@ async def test_a_refused_count_or_an_unanswered_clear_log_fails_the_drain(
     clear_log_failure: Exception | None,
     reads_per_drain: int,
     clears: int,
+    refused: int | None,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """No GetLog is sent, the drain stays pending, and the third failure backs off."""
@@ -4720,11 +4717,10 @@ async def test_a_refused_count_or_an_unanswered_clear_log_fails_the_drain(
     warning = lines[-1]
     assert warning.exc_info is not None
     failure = warning.exc_info[1]
-    if clear_log_failure:
+    if refused is None:
         assert failure is clear_log_failure
     else:
         assert isinstance(failure, ResponseError)
-        refused = count if reread is None else reread
         assert str(failure) == f"Unread count {refused} is not a depth"
     assert all(f"({failure})" in r.getMessage() for r in lines)
     assert (
