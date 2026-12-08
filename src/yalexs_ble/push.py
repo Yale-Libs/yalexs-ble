@@ -69,6 +69,7 @@ from .session import (
 )
 from .util import (
     _exc_cause,
+    _exc_detail,
     asyncio_timeout,
     encode_keycode_pin,
     is_disconnected_error,
@@ -1428,14 +1429,16 @@ class PushLock:
                     raise
                 raise self._stopped_error(name) from err
             if isinstance(outcome, TimeoutError):
-                detail = f": {outcome}" if str(outcome) else ""
                 raise TimeoutError(  # noqa: TRY301
-                    f"{self.name}: lock did not answer {name}{detail}"
+                    f"{self.name}: lock did not answer {name}{_exc_detail(outcome)}"
                 ) from outcome
         except Exception as err:
-            detail = f": {err}" if str(err) else ""
             _LOGGER.debug(
-                "%s: %s failed: %s%s", self.name, name, type(err).__name__, detail
+                "%s: %s failed: %s%s",
+                self.name,
+                name,
+                type(err).__name__,
+                _exc_detail(err),
             )
             raise
         return outcome
