@@ -960,26 +960,22 @@ class PushLock:
         """Close the link of the Lock held in _client, if one is held."""
         client = self._client
         self._client = None
-        if client:
-            _LOGGER.debug("%s: Disconnecting", self.name)
-            await self._close(client)
-            _LOGGER.debug("%s: Disconnect ended", self.name)
-
-    async def _close(self, lock: Lock) -> None:
-        """Disconnect lock on its own task, which a canceled caller leaves running."""
-        close = self.loop.create_task(self._close_or_give_up(lock))
+        if not client:
+            return
+        _LOGGER.debug("%s: Disconnecting", self.name)
+        # The close runs on its own task, which a canceled caller leaves running.
+        close = self.loop.create_task(self._close_or_give_up(client))
         _PENDING_CLOSES.record(self.address, close)
         caller = asyncio.current_task()
         assert caller is not None  # nosec
-        if caller.cancelling():
-            close.add_done_callback(self._log_close_error)
-            raise asyncio.CancelledError
         try:
-            await asyncio.wait((close,))
+            if caller.cancelling():
+                raise asyncio.CancelledError  # noqa: TRY301
+            await asyncio.shield(close)
         except asyncio.CancelledError:
             close.add_done_callback(self._log_close_error)
             raise
-        close.result()
+        _LOGGER.debug("%s: Disconnect ended", self.name)
 
     async def _close_or_give_up(self, lock: Lock) -> None:
         """Disconnect lock, giving up after CLOSE_LIMIT seconds."""
@@ -1009,11 +1005,11 @@ class PushLock:
         if not close.cancelled() and (exc := close.exception()) is not None:
             _LOGGER.error("%s: Disconnect raised", self.name, exc_info=exc)
 
-    async def _wait_for_closes(self) -> None:
-        """Wait for every running link close of the address."""
-        if pending := _PENDING_CLOSES.pending(self.address):
+    async def _wait_for(self, tasks: _PendingTasks, what: str) -> None:
+        """Wait for every running task of the address in tasks to end."""
+        if pending := tasks.pending(self.address):
             _LOGGER.debug(
-                "%s: Waiting for the running link closes of the address", self.name
+                "%s: Waiting for the running %s of the address", self.name, what
             )
             await asyncio.wait(pending)
 
@@ -1043,7 +1039,7 @@ class PushLock:
                 self._reset_disconnect_timer()
                 return self._client
             await self._close_client()
-            await self._wait_for_closes()
+            await self._wait_for(_PENDING_CLOSES, "link closes")
             self._client = self._get_lock_instance()
             max_attempts = 1 if self._first_update_future else MAX_CONNECT_ATTEMPTS
             try:
@@ -1656,12 +1652,11 @@ class PushLock:
     async def validate(self) -> None:
         """Validate the lock credentials by running an update."""
         _LOGGER.debug("%s: Starting validate", self.name)
-        await self._wait_for_teardowns()
+        await self._wait_for(_PENDING_TEARDOWNS, "teardowns")
         try:
             await self._update()
         finally:
             if not self._running:
-                self._cancel_disconnect_timer()
                 await self._execute_disconnect_logging_errors()
         self._clear_reconnect_backoff()
         _LOGGER.debug("%s: Finished validate", self.name)
@@ -2333,7 +2328,7 @@ class PushLock:
 
     async def start(self) -> Callable[[], None]:
         """Start watching for updates once the address's running teardowns end."""
-        await self._wait_for_teardowns()
+        await self._wait_for(_PENDING_TEARDOWNS, "teardowns")
         _LOGGER.debug("Waiting for advertisement callbacks for %s", self.name)
         if self._running:
             raise RuntimeError("Already running")
@@ -2345,14 +2340,6 @@ class PushLock:
             self._schedule_future_update_with_debounce(ADV_UPDATE_COALESCE_SECONDS)
 
         return self._cancel
-
-    async def _wait_for_teardowns(self) -> None:
-        """Wait for every running teardown of the address to end."""
-        if teardowns := _PENDING_TEARDOWNS.pending(self.address):
-            _LOGGER.debug(
-                "%s: Waiting for the running teardowns of the address", self.name
-            )
-            await asyncio.wait(teardowns)
 
     def _cancel(self) -> None:
         self._running = False

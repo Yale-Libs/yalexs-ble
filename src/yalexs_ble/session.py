@@ -40,6 +40,14 @@ ACK_TIMEOUT = 8.0
 OPERATION_RESPONSE_TIMEOUT = 12.0
 
 
+async def _disconnect_client(client: BleakClient, name: str, what: str) -> None:
+    """Disconnect client, logging a BLEAK_RETRY_EXCEPTIONS error it raises at DEBUG."""
+    try:
+        await client.disconnect()
+    except BLEAK_RETRY_EXCEPTIONS:
+        _LOGGER.debug("%s: %s", name, what, exc_info=True)
+
+
 class YaleXSBLEError(Exception):
     """Base class for YaleXSBLE errors."""
 
@@ -412,10 +420,8 @@ class Session:
         """Disconnect the client so the next connection starts a fresh cipher."""
         _LOGGER.debug("%s: Disconnecting after a failed write", self.name)
         try:
-            await self.client.disconnect()
-        except BLEAK_RETRY_EXCEPTIONS:
-            _LOGGER.debug(
-                "%s: Disconnect after a failed write raised", self.name, exc_info=True
+            await _disconnect_client(
+                self.client, self.name, "Disconnect after a failed write raised"
             )
         except Exception:
             _LOGGER.exception("%s: Disconnect after a failed write raised", self.name)
