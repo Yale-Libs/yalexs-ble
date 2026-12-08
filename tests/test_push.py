@@ -3703,6 +3703,7 @@ async def test_push_lock_command_timeout_keeps_the_connection(
     ):
         push_lock._reset_disconnect_timer()
         await getattr(push_lock, method)(*args)
+    push_lock._cancel_disconnect_timer()
 
     assert isinstance(raised.value.__cause__, TimeoutError)
     assert push_lock.auth is None
