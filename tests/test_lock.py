@@ -1,6 +1,5 @@
 import asyncio
 import contextlib
-import gc
 import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -28,11 +27,13 @@ from tests.helpers import (
     ZONE_PAYLOAD,
     ZONE_PAYLOAD_BAD_ARGUMENTS,
     ZONE_REPLY,
+    _loop_errors,
     bb_frame,
     call_method,
     checksummed,
     connected_client,
     no_message_and_message,
+    spin_until,
     unity_frame,
     with_bad_checksum,
     with_checksum,
@@ -1919,15 +1920,6 @@ def test_each_builder_takes_a_frame_from_its_least_length(
     assert not matches(frame[: least - 1])
 
 
-async def _spin_until(predicate: Callable[[], bool]) -> None:
-    """Yield to the event loop until predicate() holds (bounded)."""
-    for _ in range(1000):
-        if predicate():
-            return
-        await asyncio.sleep(0)
-    raise AssertionError("condition was never reached")
-
-
 def _make_connected_lock_with_session(
     state_callback: Callable[[Iterable[LockStateValue]], None] = lambda _: None,
 ) -> Lock:
@@ -2002,7 +1994,7 @@ async def _drive_operation(
     events: list[str] = []
 
     async def feed() -> None:
-        await _spin_until(lambda: session._ack_future is not None)
+        await spin_until(lambda: session._ack_future is not None)
         if before_ack is not None:
             session._notify(0, bytearray(before_ack))
             assert session._ack_future is not None, "taken for the acknowledgment"
@@ -2219,7 +2211,7 @@ async def test_force_lock_failure_op_response_raises_operation_failed(
     assert session is not None
 
     async def feed() -> None:
-        await _spin_until(lambda: session._ack_future is not None)
+        await spin_until(lambda: session._ack_future is not None)
         session._notify(0, bytearray(LOCK_ACK))
         await asyncio.sleep(0)
         session._notify(
@@ -2249,7 +2241,7 @@ async def test_a_failure_after_our_op_response_logs_at_warning(
     assert session is not None
 
     async def feed() -> None:
-        await _spin_until(lambda: session._ack_future is not None)
+        await spin_until(lambda: session._ack_future is not None)
         session._notify(0, bytearray(LOCK_ACK))
         await asyncio.sleep(0)
         session._notify(0, bytearray(_op_response_frame(Commands.LOCK)))
@@ -3216,8 +3208,6 @@ async def test_a_re_send_that_fails_as_the_reply_arrives_logs_nothing() -> None:
     """The reply completes the call, and the re-send's failed prepare is not logged."""
     lock, session = _connected_lock()
     loop = asyncio.get_running_loop()
-    unhandled: list[dict[str, Any]] = []
-    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
 
     async def write_gatt_char(_char: object, _frame: bytes, _response: bool) -> None:
         session._notify(0, bytearray(CORRUPT_CLOCK_WRITE_ACK))
@@ -3226,11 +3216,8 @@ async def test_a_re_send_that_fails_as_the_reply_arrives_logs_nothing() -> None:
 
     session.client.write_gatt_char = AsyncMock(side_effect=write_gatt_char)
 
-    try:
+    with _loop_errors() as unhandled:
         rtc_write = await lock.sync_rtc(offset=0xFFFFFFFF - HOST_START - 0.5)
-        gc.collect()
-    finally:
-        loop.set_exception_handler(None)
 
     assert rtc_write.second == 0xFFFFFFFF
     assert session.client.write_gatt_char.await_count == 1

@@ -113,6 +113,11 @@ def _exc_cause(exc: BaseException) -> str:
     return str(exc) or type(exc).__name__
 
 
+def _exc_type_and_cause(exc: BaseException) -> str:
+    """Return the exception's type name, then its message when it has one."""
+    return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+
+
 @dataclass
 class ValidatedLockConfig:
     """A validated lock configuration."""

@@ -1,5 +1,4 @@
 import asyncio
-import gc
 import logging
 import re
 import struct
@@ -50,6 +49,7 @@ from tests.helpers import (
     _keycode_push_lock,
     _known_state,
     _loop_clock_moves_on,
+    _loop_errors,
     _named_push_lock,
     _operational_push_lock,
     _patched_host_clock,
@@ -11967,23 +11967,6 @@ async def _held(event: asyncio.Event) -> None:
     """Set event, then never return."""
     event.set()
     await asyncio.Event().wait()
-
-
-@contextmanager
-def _loop_errors() -> Iterator[list[dict[str, Any]]]:
-    """Yield the contexts the running loop's exception handler gets in the block.
-
-    Garbage is collected at the block's end, so a task whose error was never
-    retrieved is reported.
-    """
-    loop = asyncio.get_running_loop()
-    contexts: list[dict[str, Any]] = []
-    loop.set_exception_handler(lambda _loop, context: contexts.append(context))
-    try:
-        yield contexts
-    finally:
-        gc.collect()
-        loop.set_exception_handler(None)
 
 
 @pytest.mark.asyncio
