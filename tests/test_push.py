@@ -3536,6 +3536,12 @@ def _latch_reauth(address: str) -> None:
             "set_keycode_schedule",
             ": no KEYCODE_ACCESS reply",
         ),
+        (
+            "clear_all_keycodes",
+            (),
+            "clear_all_keycodes",
+            ": no KEYCODE_CLEAR_ALL reply",
+        ),
         ("get_status", (StatusType.RTC,), "get_status 0x0A", ""),
         ("sync_rtc", (), "sync_rtc", ""),
         ("set_rtc", (CLOCK_WRITE_TIME,), "set_rtc", ""),
