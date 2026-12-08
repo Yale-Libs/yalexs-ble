@@ -231,21 +231,32 @@ def validate_status_type(status_type: int) -> None:
         )
 
 
-def validate_parameter_id(parameter: int) -> None:
-    """Raise ValueError for a parameter id that does not fit one unsigned byte."""
-    if not 0 <= parameter <= 0xFF:
+def _validate_int(value: object, name: str) -> int:
+    """Return value, or raise TypeError for a bool or a value that is not an int."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} has type {type(value).__name__}, not int: {value!r}")
+    return value
+
+
+def _validate_unsigned(value: object, length: int, name: str) -> None:
+    """Raise TypeError for a bool or a non-int, and ValueError for a value outside
+    length unsigned bytes."""
+    maximum = (1 << 8 * length) - 1
+    if not 0 <= _validate_int(value, name) <= maximum:
+        word = {1: "one", 4: "four"}[length]
         raise ValueError(
-            f"Parameter id is not an unsigned one-byte value (0 to 0xFF): {parameter}"
+            f"{name} is not an unsigned {word}-byte value (0 to 0x{maximum:X}): {value}"
         )
+
+
+def validate_parameter_id(parameter: int) -> None:
+    """Raise TypeError or ValueError for a parameter id the frame cannot hold."""
+    _validate_unsigned(parameter, 1, "Parameter id")
 
 
 def validate_parameter_value(value: int) -> None:
-    """Raise ValueError for a parameter value that does not fit four unsigned bytes."""
-    if not 0 <= value <= 0xFFFFFFFF:
-        raise ValueError(
-            "Parameter value is not an unsigned four-byte value "
-            f"(0 to 0xFFFFFFFF): {value}"
-        )
+    """Raise TypeError or ValueError for a parameter value the frame cannot hold."""
+    _validate_unsigned(value, 4, "Parameter value")
 
 
 def validate_rtc_time(seconds: int) -> None:
@@ -290,12 +301,8 @@ def validate_timezone_info(payload: bytes) -> None:
 
 
 def validate_unity_parameter_value(value: int) -> None:
-    """Raise ValueError for a Unity parameter value outside one unsigned byte."""
-    if not 0 <= value <= 0xFF:
-        raise ValueError(
-            "Unity parameter value is not an unsigned one-byte value "
-            f"(0 to 0xFF): {value}"
-        )
+    """Raise TypeError or ValueError for a Unity parameter value a byte cannot hold."""
+    _validate_unsigned(value, 1, "Unity parameter value")
 
 
 def _ack_matcher(opcode: int, operation_byte: int) -> Callable[[bytes], bool]:
@@ -1009,9 +1016,13 @@ class Lock:
         """
         validate_parameter_id(parameter)
         _LOGGER.debug("%s: Reading Unity parameter 0x%02X", self.name, parameter)
-        assert self.session is not None  # nosec
-        command = self.session.build_operation_command(Commands.GETUNITY, parameter)
-        value = await self._send_unity_command(command, "get_unity_parameter")
+        response = await self._execute_command(
+            Commands.GETUNITY,
+            parameter,
+            "get_unity_parameter",
+            _parameter_response_matcher(Commands.GETUNITY.value, parameter),
+        )
+        value = self._unity_reply_value(response, "get_unity_parameter", parameter)
         _LOGGER.debug(
             "%s: Unity parameter 0x%02X reads 0x%02X", self.name, parameter, value
         )
@@ -1031,7 +1042,12 @@ class Lock:
         assert self.session is not None  # nosec
         command = self.session.build_operation_command(Commands.SETUNITY, parameter)
         command[0x05] = value
-        answered = await self._send_unity_command(command, "set_unity_parameter")
+        response = await self.session.execute(
+            command,
+            "set_unity_parameter",
+            _parameter_response_matcher(Commands.SETUNITY.value, parameter),
+        )
+        answered = self._unity_reply_value(response, "set_unity_parameter", parameter)
         _LOGGER.debug(
             "%s: Unity parameter 0x%02X write answered with 0x%02X",
             self.name,
@@ -1040,15 +1056,10 @@ class Lock:
         )
         return answered
 
-    async def _send_unity_command(self, command: bytearray, command_name: str) -> int:
-        """Send a GetUnity or SetUnity command for entry 0; return the reply's value."""
-        assert self.session is not None  # nosec
-        parameter = command[0x04]
-        response = await self.session.execute(
-            command,
-            command_name,
-            _parameter_response_matcher(command[0x01], parameter),
-        )
+    def _unity_reply_value(
+        self, response: bytes, command_name: str, parameter: int
+    ) -> int:
+        """Return the value in a Unity reply's entry 0, or raise on its error byte."""
         if error := response[0x06]:
             raise UnityParameterError(command_name, parameter, error)
         return response[0x05]

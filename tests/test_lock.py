@@ -18,12 +18,15 @@ from tests.helpers import (
     CLOCK_OFFSET_BAD_ARGUMENTS,
     CLOCK_WRITE_ACK,
     CLOCK_WRITE_TIME,
+    PARAMETER_BAD_ARGUMENTS,
+    UNITY_PARAMETER_BAD_ARGUMENTS,
     ZONE_ACK,
     ZONE_PAYLOAD,
     ZONE_PAYLOAD_BAD_ARGUMENTS,
     ZONE_REPLY,
     bb_frame,
     call_method,
+    unity_frame,
     with_checksum,
 )
 from yalexs_ble import util
@@ -949,6 +952,16 @@ def _connected_lock(
     lock.session = session
     lock.secure_session = MagicMock()
     return lock, session
+
+
+def _answered_by(session: Session, *frames: bytes) -> AsyncMock:
+    """Deliver frames on the notify path when the command is written."""
+
+    async def deliver(*_args: object, **_kwargs: object) -> None:
+        for frame in frames:
+            session._notify(0, bytearray(frame))
+
+    return AsyncMock(side_effect=deliver)
 
 
 def test_poll_response_matcher_takes_only_the_requested_subtype() -> None:
@@ -2092,37 +2105,6 @@ async def test_a_disconnect_canceled_in_the_shutdown_stays_canceled() -> None:
     client.disconnect.assert_not_awaited()
 
 
-def _settings_frame(opcode: int, parameter: int, value: int) -> bytes:
-    """Build the 0xBB settings response with the opcode, the id, and the value."""
-    frame = bytearray(RESPONSE_FRAME_LEN)
-    frame[0x00] = 0xBB
-    frame[0x01] = opcode
-    frame[0x04] = parameter
-    frame[0x08:0x0C] = value.to_bytes(4, "little")
-    frame[0x03] = _simple_checksum(frame)
-    return bytes(frame)
-
-
-def _unity_frame(opcode: int, parameter: int, value: int) -> bytes:
-    """Build the 0xBB Unity reply with entry 0 set and entries 1 to 3 zero."""
-    frame = bytearray(RESPONSE_FRAME_LEN)
-    frame[0x00] = 0xBB
-    frame[0x01] = opcode
-    frame[0x04:0x07] = bytes((parameter, value, 0))
-    frame[0x03] = _simple_checksum(frame)
-    return bytes(frame)
-
-
-def _answered_by(session: Session, *frames: bytes) -> AsyncMock:
-    """Deliver frames on the notify path when the command is written."""
-
-    async def deliver(*_args: object, **_kwargs: object) -> None:
-        for frame in frames:
-            session._notify(0, bytearray(frame))
-
-    return AsyncMock(side_effect=deliver)
-
-
 # The offset that makes sync_rtc write CLOCK_WRITE_TIME half a second after HOST_START,
 # and what sync_rtc returns for that write when the lock answers at once.
 CLOCK_WRITE_OFFSET = CLOCK_WRITE_TIME - HOST_START - 0.5
@@ -2392,29 +2374,6 @@ async def test_a_start_notify_that_fails_names_its_cause(
             [],
             id="zone-clock-reply-first",
         ),
-    ],
-)
-@pytest.mark.usefixtures("host_clock")
-async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
-    method: str,
-    args: tuple[object, ...] | dict[str, float],
-    frames: list[bytes],
-    value: object,
-    states: list[list[LockStateValue]],
-) -> None:
-    """The command completes on its own reply and not on a frame of another command."""
-    received: list[list[LockStateValue]] = []
-    lock, session = _connected_lock(lambda s: received.append(list(s)))
-    session.client.write_gatt_char = _answered_by(session, *frames)
-
-    assert await call_method(lock, method, args) == value
-    assert received == states
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "args", "frames", "value", "states"),
-    [
         pytest.param(
             "get_parameter",
             (0x28,),
@@ -2428,7 +2387,7 @@ async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
             (0x28, 0x005A005A),
             [
                 SETTINGS_WRITE_ACK,
-                _settings_frame(Commands.WRITESETTING.value, 0x28, value=5),
+                bb_frame(Commands.WRITESETTING.value, 0x28, value=5),
             ],
             5,
             [],
@@ -2437,7 +2396,7 @@ async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
         pytest.param(
             "get_parameter",
             (0xB2,),
-            [_settings_frame(Commands.READSETTING.value, 0xB2, value=30)],
+            [bb_frame(Commands.READSETTING.value, 0xB2, value=30)],
             30,
             [],
             id="read-lone-answer",
@@ -2446,8 +2405,8 @@ async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
             "get_parameter",
             (0xB2,),
             [
-                _settings_frame(Commands.READSETTING.value, 0x84, value=4000),
-                _settings_frame(Commands.READSETTING.value, 0xB2, value=30),
+                bb_frame(Commands.READSETTING.value, 0x84, value=4000),
+                bb_frame(Commands.READSETTING.value, 0xB2, value=30),
             ],
             30,
             [],
@@ -2458,7 +2417,7 @@ async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
             (0xB2,),
             [
                 LOCK_FRAME,
-                _settings_frame(Commands.READSETTING.value, 0xB2, value=30),
+                bb_frame(Commands.READSETTING.value, 0xB2, value=30),
             ],
             30,
             [[LockStatus.UNLOCKED]],
@@ -2470,7 +2429,7 @@ async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
             [
                 # Failure op-response with no operation in flight.
                 _op_response_frame(Commands.LOCK, OperationError.MECH_POSITION),
-                _settings_frame(Commands.READSETTING.value, 0xB2, value=30),
+                bb_frame(Commands.READSETTING.value, 0xB2, value=30),
             ],
             30,
             [[LockStatus.JAMMED]],
@@ -2488,7 +2447,7 @@ async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
         pytest.param(
             "get_unity_parameter",
             (0x01,),
-            [_unity_frame(Commands.GETUNITY.value, 0x01, value=2)],
+            [unity_frame(Commands.GETUNITY.value, 0x01, value=2)],
             2,
             [],
             id="unity-read-lone-answer",
@@ -2496,7 +2455,7 @@ async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
         pytest.param(
             "get_unity_parameter",
             (0x01,),
-            [UNITY_READ_ACK, _unity_frame(Commands.GETUNITY.value, 0x01, value=2)],
+            [UNITY_READ_ACK, unity_frame(Commands.GETUNITY.value, 0x01, value=2)],
             2,
             [],
             id="unity-read-ack-then-answer",
@@ -2506,7 +2465,7 @@ async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
             (0x01, 0x02),
             [
                 UNITY_WRITE_ACK,
-                _unity_frame(Commands.SETUNITY.value, 0x01, value=5),
+                unity_frame(Commands.SETUNITY.value, 0x01, value=5),
             ],
             5,
             [],
@@ -2516,8 +2475,8 @@ async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
             "get_unity_parameter",
             (0x01,),
             [
-                _unity_frame(Commands.GETUNITY.value, 0x08, value=1),
-                _unity_frame(Commands.GETUNITY.value, 0x01, value=2),
+                unity_frame(Commands.GETUNITY.value, 0x08, value=1),
+                unity_frame(Commands.GETUNITY.value, 0x01, value=2),
             ],
             2,
             [],
@@ -2527,8 +2486,8 @@ async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
             "get_unity_parameter",
             (0x01,),
             [
-                _unity_frame(Commands.SETUNITY.value, 0x01, value=5),
-                _unity_frame(Commands.GETUNITY.value, 0x01, value=2),
+                unity_frame(Commands.SETUNITY.value, 0x01, value=5),
+                unity_frame(Commands.GETUNITY.value, 0x01, value=2),
             ],
             2,
             [],
@@ -2537,26 +2496,27 @@ async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
         pytest.param(
             "set_unity_parameter",
             (0x0D, 0xFF),
-            [_unity_frame(Commands.SETUNITY.value, 0x0D, value=0xFF)],
+            [unity_frame(Commands.SETUNITY.value, 0x0D, value=0xFF)],
             0xFF,
             [],
             id="unity-write-lone-answer",
         ),
     ],
 )
-async def test_a_parameter_command_completes_on_its_own_bb_frame(
+@pytest.mark.usefixtures("host_clock")
+async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
     method: str,
-    args: tuple[int, ...],
+    args: tuple[object, ...] | dict[str, float],
     frames: list[bytes],
-    value: int,
+    value: object,
     states: list[list[LockStateValue]],
 ) -> None:
-    """The command returns the value field of the 0xBB frame with its opcode and id."""
+    """The command completes on its own reply and not on a frame of another command."""
     received: list[list[LockStateValue]] = []
     lock, session = _connected_lock(lambda s: received.append(list(s)))
     session.client.write_gatt_char = _answered_by(session, *frames)
 
-    assert await getattr(lock, method)(*args) == value
+    assert await call_method(lock, method, args) == value
     assert received == states
 
 
@@ -2768,7 +2728,7 @@ async def test_set_parameter_writes_the_value_little_endian_and_returns_the_answ
     lock, session = _connected_lock()
     session.client.write_gatt_char = _answered_by(
         session,
-        _settings_frame(Commands.WRITESETTING.value, parameter, value=value),
+        bb_frame(Commands.WRITESETTING.value, parameter, value=value),
     )
 
     assert await lock.set_parameter(parameter, value) == value
@@ -3390,6 +3350,8 @@ async def test_a_clock_write_names_its_call_in_the_session_log(
             "Time zone payload is not 12 bytes: 13",
         ),
         *ZONE_PAYLOAD_BAD_ARGUMENTS,
+        *PARAMETER_BAD_ARGUMENTS,
+        *UNITY_PARAMETER_BAD_ARGUMENTS,
     ],
 )
 @pytest.mark.usefixtures("host_clock")
@@ -3411,29 +3373,36 @@ async def test_commands_refuse_a_bad_argument_and_write_nothing(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("method", "args", "match"),
+    ("method", "args", "answer", "command"),
     [
-        ("get_parameter", (-1,), "not an unsigned one-byte value"),
-        ("get_parameter", (0x100,), "not an unsigned one-byte value"),
-        ("set_parameter", (0x100, 30), "not an unsigned one-byte value"),
-        ("set_parameter", (0xB2, -1), "not an unsigned four-byte value"),
-        ("set_parameter", (0xB2, 0x100000000), "not an unsigned four-byte value"),
-        ("get_unity_parameter", (-1,), "Parameter id is not an unsigned one-byte"),
-        ("get_unity_parameter", (0x100,), "Parameter id is not an unsigned one-byte"),
-        ("set_unity_parameter", (-1, 2), "Parameter id is not an unsigned one-byte"),
-        ("set_unity_parameter", (0x100, 2), "Parameter id is not an unsigned one-byte"),
-        ("set_unity_parameter", (0x01, -1), "value is not an unsigned one-byte"),
-        ("set_unity_parameter", (0x01, 0x100), "value is not an unsigned one-byte"),
+        pytest.param(
+            "get_unity_parameter",
+            (0x01,),
+            unity_frame(Commands.GETUNITY.value, 0x01, 2),
+            # Constructed GetUnity: id 0x01 in entry 0, entries 1 to 3 zero.
+            "ee3500da0100000000000000000000000200",
+            id="read",
+        ),
+        pytest.param(
+            "set_unity_parameter",
+            (0x0D, 0xFF),
+            unity_frame(Commands.SETUNITY.value, 0x0D, 0xFF),
+            # Constructed SetUnity: id 0x0D and value 0xFF in entry 0.
+            "ee3400d00dff000000000000000000000200",
+            id="write",
+        ),
     ],
 )
-async def test_parameter_commands_reject_an_argument_the_frame_cannot_hold(
-    method: str, args: tuple[int, ...], match: str
+async def test_a_unity_parameter_command_writes_one_entry(
+    method: str, args: tuple[int, ...], answer: bytes, command: str
 ) -> None:
-    """An argument outside its field raises ValueError and nothing is written."""
+    """The frame holds the id, and on a write the value, in entry 0."""
     lock, session = _connected_lock()
-    session.client.write_gatt_char = AsyncMock()
+    session.client.write_gatt_char = _answered_by(session, answer)
 
-    with pytest.raises(ValueError, match=match):
-        await getattr(lock, method)(*args)
+    await getattr(lock, method)(*args)
 
-    session.client.write_gatt_char.assert_not_awaited()
+    (written,) = (
+        call.args[1] for call in session.client.write_gatt_char.await_args_list
+    )
+    assert written == bytes.fromhex(command)
