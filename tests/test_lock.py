@@ -499,7 +499,11 @@ def test_parameter_response_matcher_takes_value_frame_not_ack() -> None:
     assert not other_id_matcher(SETTINGS_WRITE_RESPONSE)
 
 
-@pytest.mark.parametrize("opcode", [Commands.SETRTC.value, Commands.CLEARLOG.value])
+@pytest.mark.parametrize(
+    "opcode",
+    [Commands.SETRTC.value, Commands.CLEARLOG.value],
+    ids=["setrtc", "clearlog"],
+)
 def test_first_reply_matcher_takes_the_aa_or_bb_frame_of_its_opcode(
     opcode: int,
 ) -> None:

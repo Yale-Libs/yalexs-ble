@@ -988,8 +988,7 @@ class PushLock:
                 return
             if answered:
                 # Only an answer is known to have restarted the lock's idle window.
-                self._last_operation_complete_time = time.monotonic()
-                self._reschedule_next_keep_alive()
+                self._stamp_answer()
 
     def _floor_outlasts_the_link(self) -> bool:
         """Whether the cycle at the floor's end would come after the idle cutoff."""
@@ -1013,6 +1012,11 @@ class PushLock:
             0, KEEP_ALIVE_TIME - self._time_since_last_operation()
         )
         self._schedule_next_keep_alive(next_keep_alive_time)
+
+    def _stamp_answer(self) -> None:
+        """Record that the lock answered now and reschedule the keep-alive."""
+        self._last_operation_complete_time = time.monotonic()
+        self._reschedule_next_keep_alive()
 
     def _schedule_next_keep_alive(self, delay: float) -> None:
         """Schedule the next keep alive."""
@@ -1991,7 +1995,7 @@ class PushLock:
             _LOGGER.debug(
                 "%s: Unread count request failed with %s",
                 self.name,
-                type(err).__name__,
+                _exc_type_and_cause(err),
             )
             raise
         self._record_auth_success()
@@ -2155,15 +2159,13 @@ class PushLock:
             await self._set_slow_connection_params(lock)
 
         if made_request:
-            self._last_operation_complete_time = time.monotonic()
-            self._reschedule_next_keep_alive()
+            self._stamp_answer()
 
-        # After the cycle's callback and _last_operation_complete_time, so only an
-        # answered count poll moves that time and a silent wait cannot push the
+        # After the cycle's callback and its _stamp_answer, so only an answered count
+        # poll moves _last_operation_complete_time and a silent wait cannot push the
         # keep-alive past the lock's idle window.
         if await self._poll_activity_log_depth(lock):
-            self._last_operation_complete_time = time.monotonic()
-            self._reschedule_next_keep_alive()
+            self._stamp_answer()
 
         if self._running:
             self._first_running_cycle_complete = True
