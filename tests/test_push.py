@@ -10011,7 +10011,7 @@ async def test_the_cycle_after_a_command_that_moves_no_motor_writes_no_command(
 
     push_lock._running = False
 
-    assert [(command[0x01], command[0x04]) for command in written] == [
+    assert _commands(written) == [
         (Commands.GETSTATUS.value, StatusType.BATTERY.value),
         (Commands.GETSTATUS.value, StatusType.DOOR_ONLY.value),
         (Commands.GETSTATUS.value, StatusType.LOCK_ONLY.value),
@@ -10161,7 +10161,7 @@ async def test_update_sends_no_settings_command(
         (Commands.GETSTATUS.value, StatusType.DOOR_ONLY.value),
         (Commands.GETSTATUS.value, StatusType.LOCK_ONLY.value),
     ]
-    assert [(c[0x01], c[0x04]) for c in written] == first_cycle + second_cycle
+    assert _commands(written) == first_cycle + second_cycle
     assert push_lock.lock_status is LockStatus.LOCKED
 
 
@@ -10251,7 +10251,7 @@ async def test_a_parameter_command_does_not_make_the_next_cycle_poll_the_lock_st
 
     push_lock._running = False
 
-    assert [(command[0x01], command[0x04]) for command in written] == [
+    assert _commands(written) == [
         (Commands.GETSTATUS.value, StatusType.BATTERY.value),
         (Commands.GETSTATUS.value, StatusType.DOOR_ONLY.value),
         (Commands.GETSTATUS.value, StatusType.LOCK_ONLY.value),
@@ -10301,7 +10301,7 @@ async def test_keep_alive_after_an_answered_write_polls_the_lock_status() -> Non
 
     push_lock._running = False
 
-    assert [(command[0x01], command[0x04]) for command in written[first_cycle:]] == [
+    assert _commands(written[first_cycle:]) == [
         (Commands.WRITESETTING.value, 0xB2),
         (Commands.GETSTATUS.value, StatusType.LOCK_ONLY.value),
     ]
@@ -10455,9 +10455,7 @@ async def test_a_unity_parameter_error_byte_raises_unity_parameter_error(
             f"UnityParameterError: {message}",
         )
     ]
-    assert [(command[0x01], command[0x04]) for command in written] == [
-        (opcode.value, parameter)
-    ]
+    assert _commands(written) == [(opcode.value, parameter)]
 
 
 def _on_a_device(push_lock: PushLock) -> PushLock:

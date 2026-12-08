@@ -30,6 +30,7 @@ from tests.helpers import (
     bb_frame,
     call_method,
     checksummed,
+    lock_decryptor,
     no_message_and_message,
     unity_frame,
     with_bad_checksum,
@@ -917,7 +918,9 @@ def host_clock(monkeypatch: pytest.MonkeyPatch) -> HostClock:
         if timeout is None:
             return await real_wait(futures, **kwargs)
         clock.advance(timeout)
-        return None
+        waited = set(futures)
+        done = {future for future in waited if future.done()}
+        return done, waited - done
 
     monkeypatch.setattr("yalexs_ble.session.asyncio.sleep", sleep)
     monkeypatch.setattr("yalexs_ble.session.asyncio.wait", wait)
@@ -2876,11 +2879,10 @@ CLOCK_KEY = bytes(range(16))
 
 def _lock_side_cipher() -> tuple[Callable[[bytes], bytes], Callable[[bytes], bytes]]:
     """Return the lock's encryption and decryption of a frame, keyed with CLOCK_KEY."""
-    cipher = Cipher(algorithms.AES(CLOCK_KEY), modes.CBC(bytes(16)))
-    encryptor, decryptor = cipher.encryptor(), cipher.decryptor()
+    encryptor = Cipher(algorithms.AES(CLOCK_KEY), modes.CBC(bytes(16))).encryptor()
     return (
         lambda frame: encryptor.update(frame[:16]) + frame[16:],
-        lambda frame: decryptor.update(frame[:16]) + frame[16:],
+        lock_decryptor(CLOCK_KEY, modes.CBC(bytes(16))),
     )
 
 
