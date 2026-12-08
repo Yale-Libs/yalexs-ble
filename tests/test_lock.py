@@ -28,6 +28,7 @@ from tests.helpers import (
     bb_frame,
     call_method,
     checksummed,
+    with_bad_checksum,
     with_checksum,
 )
 from yalexs_ble import util
@@ -2320,7 +2321,7 @@ def test_status_type_has_one_name_per_status_type() -> None:
 
 
 # RTC_FRAME with its checksum broken, so the session refuses it and writes again.
-CORRUPT_RTC_FRAME = bytes([*RTC_FRAME[:3], RTC_FRAME[3] ^ 0x01, *RTC_FRAME[4:]])
+CORRUPT_RTC_FRAME = with_bad_checksum(RTC_FRAME)
 
 
 @pytest.mark.asyncio
@@ -2599,9 +2600,7 @@ async def test_sync_rtc_writes_at_its_moment_and_set_rtc_at_once(
 
 
 # CLOCK_WRITE_ACK with its checksum broken, so the session rejects it and tries again.
-CORRUPT_CLOCK_WRITE_ACK = bytes(
-    [*CLOCK_WRITE_ACK[:3], CLOCK_WRITE_ACK[3] ^ 0x01, *CLOCK_WRITE_ACK[4:]]
-)
+CORRUPT_CLOCK_WRITE_ACK = with_bad_checksum(CLOCK_WRITE_ACK)
 CLOCK_KEY = bytes(range(16))
 
 

@@ -28,6 +28,11 @@ def checksummed(frame: bytes | bytearray) -> bytes:
     return bytes(frame)
 
 
+def with_bad_checksum(frame: bytes) -> bytes:
+    """Return frame with the low bit of its checksum, byte 3, flipped."""
+    return bytes([*frame[:0x03], frame[0x03] ^ 0x01, *frame[0x04:]])
+
+
 # Built: an RTC answer holding 2026-10-31 12:00 UTC, 1793448000 s, at byte[8:12].
 RTC_FRAME = bb_frame(Commands.GETSTATUS.value, StatusType.RTC.value, 1793448000)
 
