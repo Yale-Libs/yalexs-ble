@@ -1,6 +1,7 @@
 """Frames and helpers shared by the lock and push tests."""
 
 import math
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -104,5 +105,104 @@ ZONE_PAYLOAD_BAD_ARGUMENTS = [
         TypeError,
         "Time zone payload has type str, not bytes or bytearray: 'abcdefghijkl'",
         id="a-payload-that-is-a-str",
+    ),
+]
+# get_status status types that are not an int from 0 to 0xFF, refused by Lock and
+# PushLock.
+STATUS_TYPE_BAD_ARGUMENTS = [
+    pytest.param(
+        "get_status",
+        (-1,),
+        ValueError,
+        "Status type is not an unsigned one-byte value",
+        id="a-status-type-below-zero",
+    ),
+    pytest.param(
+        "get_status",
+        (0x100,),
+        ValueError,
+        "Status type is not an unsigned one-byte value",
+        id="a-status-type-past-one-byte",
+    ),
+    pytest.param(
+        "get_status",
+        (2.0,),
+        TypeError,
+        "Status type has type float, not int",
+        id="a-status-type-that-is-a-float",
+    ),
+    pytest.param(
+        "get_status",
+        (True,),
+        TypeError,
+        "Status type has type bool, not int",
+        id="a-status-type-that-is-a-bool",
+    ),
+    pytest.param(
+        "get_status",
+        (float(0x100),),
+        TypeError,
+        "Status type has type float, not int",
+        id="a-float-status-type-past-one-byte",
+    ),
+]
+# sync_rtc and set_rtc calls whose arguments their signatures do not take, refused by
+# Lock and PushLock.
+CLOCK_CALL_BAD_ARGUMENTS = [
+    pytest.param("sync_rtc", (0.5,), TypeError, None, id="an-offset-by-position"),
+    pytest.param(
+        "sync_rtc",
+        {"timestamp": CLOCK_WRITE_TIME},
+        TypeError,
+        None,
+        id="a-timestamp-to-sync-rtc",
+    ),
+    pytest.param("set_rtc", (), TypeError, None, id="no-timestamp"),
+    pytest.param(
+        "set_rtc",
+        {"timestamp": CLOCK_WRITE_TIME, "offset": 0.5},
+        TypeError,
+        None,
+        id="an-offset-to-set-rtc",
+    ),
+]
+# set_rtc timestamps that are not an int from 0 to 0xFFFFFFFF, refused by Lock and
+# PushLock.
+CLOCK_TIMESTAMP_BAD_ARGUMENTS = [
+    pytest.param(
+        "set_rtc",
+        (float(CLOCK_WRITE_TIME),),
+        TypeError,
+        f"Clock timestamp has type float, not int: {float(CLOCK_WRITE_TIME)}",
+        id="a-float",
+    ),
+    pytest.param(
+        "set_rtc",
+        (datetime.fromtimestamp(CLOCK_WRITE_TIME, UTC),),
+        TypeError,
+        "Clock timestamp has type datetime, not int",
+        id="a-datetime",
+    ),
+    pytest.param(
+        "set_rtc",
+        {"timestamp": True},
+        TypeError,
+        "Clock timestamp has type bool, not int: True",
+        id="a-bool",
+    ),
+    pytest.param(
+        "set_rtc",
+        {"timestamp": -1},
+        ValueError,
+        r"Clock timestamp is not an unsigned four-byte value \(0 to 0xFFFFFFFF\): -1$",
+        id="a-timestamp-below-zero",
+    ),
+    pytest.param(
+        "set_rtc",
+        (0x100000000,),
+        ValueError,
+        r"Clock timestamp is not an unsigned four-byte value \(0 to 0xFFFFFFFF\): "
+        r"4294967296$",
+        id="a-timestamp-past-four-bytes",
     ),
 ]

@@ -255,23 +255,9 @@ def validate_status_type(status_type: int) -> None:
     _validate_unsigned(status_type, 1, "Status type")
 
 
-def validate_rtc_time(seconds: int) -> None:
-    """Raise ValueError for a clock time that does not fit four unsigned bytes."""
-    if not 0 <= seconds <= 0xFFFFFFFF:
-        raise ValueError(
-            "Clock time is not an unsigned four-byte value "
-            f"(0 to 0xFFFFFFFF): {seconds}"
-        )
-
-
 def validate_rtc_timestamp(timestamp: int) -> None:
     """Raise TypeError or ValueError for a timestamp set_rtc does not accept."""
-    if isinstance(timestamp, bool) or not isinstance(timestamp, int):
-        raise TypeError(
-            f"Clock timestamp has type {type(timestamp).__name__}, not int: "
-            f"{timestamp!r}"
-        )
-    validate_rtc_time(timestamp)
+    _validate_unsigned(timestamp, 4, "Clock timestamp")
 
 
 def validate_rtc_offset(offset: float) -> None:
@@ -1073,7 +1059,7 @@ class Lock:
         async def fill_the_second_at_its_moment(command: bytearray) -> None:
             seconds = math.ceil(time() + offset + RTC_SEND_LEAD)
             while True:
-                validate_rtc_time(seconds)
+                _validate_unsigned(seconds, 4, "Clock time")
                 await asyncio.sleep(seconds - offset - time())
                 if not session.cooling_down():
                     break

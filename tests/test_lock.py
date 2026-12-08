@@ -4,7 +4,6 @@ import gc
 import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,9 +14,12 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 import yalexs_ble
 from tests.helpers import (
+    CLOCK_CALL_BAD_ARGUMENTS,
     CLOCK_OFFSET_BAD_ARGUMENTS,
+    CLOCK_TIMESTAMP_BAD_ARGUMENTS,
     CLOCK_WRITE_ACK,
     CLOCK_WRITE_TIME,
+    STATUS_TYPE_BAD_ARGUMENTS,
     ZONE_ACK,
     ZONE_PAYLOAD,
     ZONE_PAYLOAD_BAD_ARGUMENTS,
@@ -2924,26 +2926,7 @@ async def test_a_clock_write_names_its_call_in_the_session_log(
 @pytest.mark.parametrize(
     ("method", "args", "error", "match"),
     [
-        (
-            "get_status",
-            (-1,),
-            ValueError,
-            "Status type is not an unsigned one-byte value",
-        ),
-        (
-            "get_status",
-            (0x100,),
-            ValueError,
-            "Status type is not an unsigned one-byte value",
-        ),
-        ("get_status", (2.0,), TypeError, "Status type has type float, not int"),
-        ("get_status", (True,), TypeError, "Status type has type bool, not int"),
-        (
-            "get_status",
-            (float(0x100),),
-            TypeError,
-            "Status type has type float, not int",
-        ),
+        *STATUS_TYPE_BAD_ARGUMENTS,
         # An offset that puts the second to write just outside four unsigned bytes.
         (
             "sync_rtc",
@@ -2957,56 +2940,9 @@ async def test_a_clock_write_names_its_call_in_the_session_log(
             ValueError,
             r"four-byte value \(0 to 0xFFFFFFFF\): 4294967296$",
         ),
-        pytest.param("sync_rtc", (0.5,), TypeError, None, id="an-offset-by-position"),
-        pytest.param(
-            "sync_rtc",
-            {"timestamp": 1793750707},
-            TypeError,
-            None,
-            id="a-timestamp-to-sync-rtc",
-        ),
+        *CLOCK_CALL_BAD_ARGUMENTS,
         *CLOCK_OFFSET_BAD_ARGUMENTS,
-        pytest.param("set_rtc", (), TypeError, None, id="no-timestamp"),
-        pytest.param(
-            "set_rtc",
-            {"timestamp": 1793750707, "offset": 0.5},
-            TypeError,
-            None,
-            id="an-offset-to-set-rtc",
-        ),
-        pytest.param(
-            "set_rtc",
-            (1793750707.0,),
-            TypeError,
-            "Clock timestamp has type float, not int: 1793750707.0",
-            id="a-float",
-        ),
-        pytest.param(
-            "set_rtc",
-            (datetime.fromtimestamp(1793750707, UTC),),
-            TypeError,
-            "Clock timestamp has type datetime, not int",
-            id="a-datetime",
-        ),
-        pytest.param(
-            "set_rtc",
-            {"timestamp": True},
-            TypeError,
-            "Clock timestamp has type bool, not int: True",
-            id="a-bool",
-        ),
-        (
-            "set_rtc",
-            {"timestamp": -1},
-            ValueError,
-            r"four-byte value \(0 to 0xFFFFFFFF\): -1$",
-        ),
-        (
-            "set_rtc",
-            (0x100000000,),
-            ValueError,
-            r"four-byte value \(0 to 0xFFFFFFFF\): 4294967296$",
-        ),
+        *CLOCK_TIMESTAMP_BAD_ARGUMENTS,
         (
             "set_timezone_info",
             (bytes(11),),
