@@ -2,7 +2,7 @@ import asyncio
 import logging
 import struct
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
@@ -4820,6 +4820,14 @@ def _answer_writes(
     return written
 
 
+def _answer_by_opcode_and_byte_4(
+    answers: Mapping[tuple[int, int], bytes],
+) -> Callable[[bytes], bytes | None]:
+    """Return an answer for _answer_writes: the frame answers holds for a command's
+    bytes 1 and 4."""
+    return lambda command: answers.get((command[0x01], command[0x04]))
+
+
 def _drain_on_a_real_session(
     push_lock: PushLock, replies: list[bytes]
 ) -> tuple[Lock, list[bytes]]:
@@ -9456,9 +9464,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
     published: list[LockState] = []
     push_lock.register_callback(lambda state, info, conn: published.append(state))
     answers = {(Commands.GETSTATUS.value, StatusType.RTC.value): RTC_FRAME}
-    _answer_writes(
-        session, client, lambda command: answers.get((command[0x01], command[0x04]))
-    )
+    _answer_writes(session, client, _answer_by_opcode_and_byte_4(answers))
 
     with (
         caplog.at_level(logging.INFO, logger="yalexs_ble.lock"),
@@ -9478,7 +9484,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
         pytest.param(
             "get_status",
             (StatusType.RTC.value,),
-            (Commands.GETSTATUS, StatusType.RTC.value),
+            (Commands.GETSTATUS.value, StatusType.RTC.value),
             RTC_FRAME,
             StatusReply(1793448000, ExchangeTimes(_HOST_TIME, _HOST_TIME)),
             id="status-poll-during-a-cycle",
@@ -9488,7 +9494,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
 async def test_the_cycle_after_a_command_that_moves_no_motor_writes_no_command(
     method: str,
     args: tuple[object, ...],
-    sent: tuple[Commands, int],
+    sent: tuple[int, int],
     answer: bytes,
     returned: object,
 ) -> None:
@@ -9496,10 +9502,8 @@ async def test_the_cycle_after_a_command_that_moves_no_motor_writes_no_command(
     push_lock = _operational_push_lock("aa:bb:cc:dd:ee:3f")
     lock, session, client = _lock_on_a_real_session(push_lock)
     answers = dict(_STATUS_ANSWERS)
-    answers[(sent[0].value, sent[1])] = answer
-    written = _answer_writes(
-        session, client, lambda command: answers.get((command[0x01], command[0x04]))
-    )
+    answers[sent] = answer
+    written = _answer_writes(session, client, _answer_by_opcode_and_byte_4(answers))
     published: list[LockState] = []
     cycle_connecting = asyncio.Event()
     cycle_released = asyncio.Event()
@@ -9529,11 +9533,11 @@ async def test_the_cycle_after_a_command_that_moves_no_motor_writes_no_command(
 
     push_lock._running = False
 
-    assert [(Commands(command[0x01]), command[0x04]) for command in written] == [
-        (Commands.GETSTATUS, StatusType.BATTERY.value),
-        (Commands.GETSTATUS, StatusType.DOOR_ONLY.value),
-        (Commands.READSETTING, SettingType.AUTOLOCK.value),
-        (Commands.GETSTATUS, StatusType.LOCK_ONLY.value),
+    assert [(command[0x01], command[0x04]) for command in written] == [
+        (Commands.GETSTATUS.value, StatusType.BATTERY.value),
+        (Commands.GETSTATUS.value, StatusType.DOOR_ONLY.value),
+        (Commands.READSETTING.value, SettingType.AUTOLOCK.value),
+        (Commands.GETSTATUS.value, StatusType.LOCK_ONLY.value),
         sent,
     ]
     # The cycle under test publishes its state on completion.
