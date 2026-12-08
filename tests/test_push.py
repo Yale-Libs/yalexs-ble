@@ -7918,6 +7918,42 @@ async def test_push_parameter_late_answer_is_taken_by_the_next_command_it_matche
             ValueError,
             "value is not an unsigned one-byte",
         ),
+        (
+            "get_unity_parameter",
+            (float(0x01),),
+            TypeError,
+            "Parameter id has type float, not int",
+        ),
+        (
+            "get_unity_parameter",
+            (True,),
+            TypeError,
+            "Parameter id has type bool, not int",
+        ),
+        (
+            "set_unity_parameter",
+            (float(0x01), 2),
+            TypeError,
+            "Parameter id has type float, not int",
+        ),
+        (
+            "set_unity_parameter",
+            (True, 2),
+            TypeError,
+            "Parameter id has type bool, not int",
+        ),
+        (
+            "set_unity_parameter",
+            (0x01, 2.0),
+            TypeError,
+            "Unity parameter value has type float, not int",
+        ),
+        (
+            "set_unity_parameter",
+            (0x01, True),
+            TypeError,
+            "Unity parameter value has type bool, not int",
+        ),
     ],
 )
 async def test_push_parameter_commands_refuse_a_bad_argument_without_connecting(

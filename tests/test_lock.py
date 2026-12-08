@@ -2067,6 +2067,48 @@ async def test_set_parameter_writes_the_value_little_endian_and_returns_the_answ
             ValueError,
             "value is not an unsigned one-byte",
         ),
+        (
+            "get_unity_parameter",
+            (float(0x01),),
+            TypeError,
+            "Parameter id has type float, not int",
+        ),
+        (
+            "get_unity_parameter",
+            (True,),
+            TypeError,
+            "Parameter id has type bool, not int",
+        ),
+        (
+            "set_unity_parameter",
+            (float(0x01), 2),
+            TypeError,
+            "Parameter id has type float, not int",
+        ),
+        (
+            "set_unity_parameter",
+            (True, 2),
+            TypeError,
+            "Parameter id has type bool, not int",
+        ),
+        (
+            "set_unity_parameter",
+            (0x01, 2.0),
+            TypeError,
+            "Unity parameter value has type float, not int",
+        ),
+        (
+            "set_unity_parameter",
+            (0x01, True),
+            TypeError,
+            "Unity parameter value has type bool, not int",
+        ),
+        (
+            "set_unity_parameter",
+            (0x01, float(0x100)),
+            TypeError,
+            "Unity parameter value has type float, not int",
+        ),
     ],
 )
 async def test_parameter_commands_reject_an_argument_the_frame_cannot_hold(

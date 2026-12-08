@@ -245,12 +245,8 @@ def validate_parameter_value(value: int) -> None:
 
 
 def validate_unity_parameter_value(value: int) -> None:
-    """Raise ValueError for a Unity parameter value outside one unsigned byte."""
-    if not 0 <= value <= 0xFF:
-        raise ValueError(
-            "Unity parameter value is not an unsigned one-byte value "
-            f"(0 to 0xFF): {value}"
-        )
+    """Raise TypeError or ValueError for a Unity parameter value a byte cannot hold."""
+    _validate_unsigned(value, 1, "Unity parameter value")
 
 
 def _ack_matcher(opcode: int, operation_byte: int) -> Callable[[bytes], bool]:
