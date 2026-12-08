@@ -2379,20 +2379,39 @@ async def test_a_late_status_answer_completes_the_next_status_poll_of_its_type(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("method", "args", "match"),
+    ("method", "args", "error", "match"),
     [
-        ("get_status", (-1,), "Status type is not an unsigned one-byte value"),
-        ("get_status", (0x100,), "Status type is not an unsigned one-byte value"),
+        (
+            "get_status",
+            (-1,),
+            ValueError,
+            "Status type is not an unsigned one-byte value",
+        ),
+        (
+            "get_status",
+            (0x100,),
+            ValueError,
+            "Status type is not an unsigned one-byte value",
+        ),
+        ("get_status", (2.0,), TypeError, "Status type has type float, not int"),
+        ("get_status", (True,), TypeError, "Status type has type bool, not int"),
+        (
+            "get_status",
+            (float(0x100),),
+            TypeError,
+            "Status type has type float, not int",
+        ),
     ],
 )
 async def test_status_poll_rejects_a_status_type_the_frame_cannot_hold(
-    method: str, args: tuple[int, ...], match: str
+    method: str, args: tuple[object, ...], error: type[Exception], match: str
 ) -> None:
-    """An argument outside its field raises ValueError and nothing is written."""
+    """An argument the frame cannot hold raises TypeError or ValueError and nothing
+    is written."""
     lock, session = _connected_lock()
     session.client.write_gatt_char = AsyncMock()
 
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(error, match=match):
         await getattr(lock, method)(*args)
 
     session.client.write_gatt_char.assert_not_awaited()

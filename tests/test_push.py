@@ -8681,21 +8681,35 @@ async def test_the_cycle_after_a_status_poll_writes_no_command(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("name", "args", "match"),
+    ("name", "args", "error", "match"),
     [
-        ("get_status", (0x100,), "Status type is not an unsigned one-byte value"),
-        ("get_status", (-1,), "Status type is not an unsigned one-byte value"),
+        (
+            "get_status",
+            (0x100,),
+            ValueError,
+            "Status type is not an unsigned one-byte value",
+        ),
+        (
+            "get_status",
+            (-1,),
+            ValueError,
+            "Status type is not an unsigned one-byte value",
+        ),
+        ("get_status", (2.0,), TypeError, "Status type has type float, not int"),
+        ("get_status", (True,), TypeError, "Status type has type bool, not int"),
     ],
 )
 async def test_push_status_poll_refuses_a_bad_argument(
     name: str,
-    args: tuple[int, ...],
+    args: tuple[object, ...],
+    error: type[Exception],
     match: str,
 ) -> None:
-    """A bad argument raises ValueError without taking the operation lock."""
+    """A bad argument raises TypeError or ValueError without taking the operation
+    lock."""
     push_lock, _lock, _session, _client = _keycode_real_session("aa:bb:cc:dd:ee:42")
 
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(error, match=match):
         # Held, so a command that took the operation lock would time out here.
         async with push_lock._operation_lock, asyncio.timeout(1):
             await getattr(push_lock, name)(*args)
