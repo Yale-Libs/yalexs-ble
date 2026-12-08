@@ -71,6 +71,7 @@ from .session import (
 )
 from .util import (
     _exc_cause,
+    _exc_detail,
     _exc_type_and_cause,
     asyncio_timeout,
     encode_keycode_pin,
@@ -1665,9 +1666,8 @@ class PushLock:
             if isinstance(outcome, TimeoutError):
                 if (leased := self._leased_lock) and leased._taken_back.done():
                     raise outcome  # noqa: TRY301
-                detail = f": {outcome}" if str(outcome) else ""
                 raise TimeoutError(  # noqa: TRY301
-                    f"{self.name}: lock did not answer {name}{detail}"
+                    f"{self.name}: lock did not answer {name}{_exc_detail(outcome)}"
                 ) from outcome
         except Exception as err:
             _LOGGER.debug(

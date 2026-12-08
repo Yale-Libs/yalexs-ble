@@ -113,6 +113,11 @@ def _exc_cause(exc: BaseException) -> str:
     return str(exc) or type(exc).__name__
 
 
+def _exc_detail(exc: BaseException) -> str:
+    """Return ": " and the exception's message, or "" when it has none."""
+    return f": {exc}" if str(exc) else ""
+
+
 def _exc_type_and_cause(exc: BaseException) -> str:
     """Return the exception's type name, then its message when it has one."""
     return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
