@@ -1612,7 +1612,7 @@ def _patch_session_clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
 
 @pytest.mark.asyncio
 async def test_a_corrupt_frame_ends_the_wait_and_the_re_send_waits_out_the_cooldown(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A re-send waits COOLDOWN_TIME after the last frame; a new frame restarts it."""
     received: list[bytes] = []
@@ -1640,17 +1640,23 @@ async def test_a_corrupt_frame_ends_the_wait_and_the_re_send_waits_out_the_coold
     monkeypatch.setattr("yalexs_ble.session.asyncio.wait", fake_wait)
     session.client.write_gatt_char = AsyncMock(side_effect=deliver)
     start = clock["now"]
-    result = await session.execute(bytearray(18), "get_parameter", matcher)
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.session"):
+        result = await session.execute(bytearray(18), "get_parameter", matcher)
 
     assert result == READ_ANSWER
     assert written_at == [start, pytest.approx(start + 1.5 * COOLDOWN_TIME)]
     # The corrupt frame was withheld from the state callback.
     assert received == [READ_ACK, READ_ANSWER]
+    assert [
+        (r.levelname, r.getMessage())
+        for r in caplog.records
+        if "for lock to settle" in r.getMessage()
+    ] == [("DEBUG", f"testlock: Waiting {COOLDOWN_TIME} for lock to settle")] * 2
 
 
 @pytest.mark.asyncio
 async def test_an_answer_during_the_re_send_pause_is_taken_without_a_re_send(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The previous write's answer, arriving during the pause, ends it and is taken."""
     received: list[bytes] = []
@@ -1665,12 +1671,18 @@ async def test_an_answer_during_the_re_send_pause_is_taken_without_a_re_send(
         session.loop.call_soon(session._notify, 0, bytearray(READ_ANSWER))
 
     session.client.write_gatt_char = AsyncMock(side_effect=deliver)
-    async with asyncio.timeout(COOLDOWN_TIME / 2):
-        result = await session.execute(bytearray(18), "get_parameter")
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.session"):
+        async with asyncio.timeout(COOLDOWN_TIME / 2):
+            result = await session.execute(bytearray(18), "get_parameter")
 
     assert result == READ_ANSWER
     assert session.client.write_gatt_char.await_count == 1
     assert received == [READ_ANSWER]
+    assert [
+        (r.levelname, r.getMessage())
+        for r in caplog.records
+        if "for lock to settle" in r.getMessage()
+    ] == [("DEBUG", f"testlock: Waiting {COOLDOWN_TIME} for lock to settle")]
 
 
 @pytest.mark.asyncio
