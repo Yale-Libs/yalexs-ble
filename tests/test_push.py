@@ -11465,6 +11465,29 @@ async def test_a_canceled_close_whose_caller_was_canceled_logs_nothing(
 
 
 @pytest.mark.asyncio
+async def test_a_close_canceled_while_its_caller_waits_ends_the_caller_canceled() -> (
+    None
+):
+    """A close canceled while its caller waits on it ends the caller canceled."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EF:19", always_connected=False)
+    entered = asyncio.Event()
+
+    async def disconnect() -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    push_lock._client = MagicMock(spec=Lock, disconnect=disconnect)
+    caller = asyncio.create_task(push_lock._close_client())
+    await asyncio.wait_for(entered.wait(), 1)
+    [close] = _PENDING_CLOSES.pending(push_lock.address)
+    close.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(caller, 1)
+    assert close.cancelled()
+
+
+@pytest.mark.asyncio
 async def test_the_next_attempt_closes_a_lock_left_by_a_failed_keep_alive_write() -> (
     None
 ):
