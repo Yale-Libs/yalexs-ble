@@ -41,6 +41,14 @@ ACK_TIMEOUT = 8.0
 OPERATION_RESPONSE_TIMEOUT = 12.0
 
 
+async def _disconnect_client(client: BleakClient, name: str, what: str) -> None:
+    """Disconnect client, logging a BLEAK_RETRY_EXCEPTIONS error it raises at DEBUG."""
+    try:
+        await client.disconnect()
+    except BLEAK_RETRY_EXCEPTIONS:
+        _LOGGER.debug("%s: %s", name, what, exc_info=True)
+
+
 class YaleXSBLEError(Exception):
     """Base class for YaleXSBLE errors."""
 
@@ -441,10 +449,8 @@ class Session:
         """Disconnect the client so the next connection starts a fresh cipher."""
         _LOGGER.debug("%s: Disconnecting after a failed write", self.name)
         try:
-            await self.client.disconnect()
-        except BLEAK_RETRY_EXCEPTIONS:
-            _LOGGER.debug(
-                "%s: Disconnect after a failed write raised", self.name, exc_info=True
+            await _disconnect_client(
+                self.client, self.name, "Disconnect after a failed write raised"
             )
         except Exception:
             _LOGGER.exception("%s: Disconnect after a failed write raised", self.name)
@@ -470,6 +476,9 @@ class Session:
         response_matcher: Callable[[bytes], bool] | None = None,
         prepare: Callable[[bytearray], Awaitable[None]] | None = None,
     ) -> tuple[bytes, ExchangeTimes]:
+        if prepare is not None:
+            await prepare(command)
+            self._write_checksum(command)
         # The loop never exhausts: the last attempt re-raises, so the only
         # ways out are break and raise.
         for attempt in range(3):  # pragma: no branch
@@ -708,19 +717,9 @@ class Session:
             raise DisconnectedError(f"{self.name}: {err}") from err
 
     @contextlib.asynccontextmanager
-    async def _command_scope(
-        self,
-        command: bytearray,
-        *,
-        prepare: Callable[[bytearray], Awaitable[None]] | None = None,
-    ) -> AsyncIterator[None]:
-        """Wait out the cooldown, run prepare, and write the checksum.
-
-        The exchange that follows is guarded against a disconnect.
-        """
+    async def _command_scope(self, command: bytearray) -> AsyncIterator[None]:
+        """Prepare a command and guard its exchange against a disconnect."""
         await self._wait_for_cooldown()
-        if prepare is not None:
-            await prepare(command)
         self._write_checksum(command)
         disconnected_future = asyncio.get_running_loop().create_future()
         disconnected_futures = self._disconnected_futures
@@ -762,14 +761,12 @@ class Session:
 
         prepare, when given, is awaited with the command after the cooldown and
         before its checksum is written, and with a copy of the command before each
-        re-send. A command given a prepare is left holding the unencrypted bytes of
-        its last write. The first prepare runs before the session's write lock is
-        taken, so a command holding the write lock at that moment delays the frame
-        past the moment prepare chose. For a command written more than once,
-        request_written is of the last write before the reply.
+        re-send. A command is left holding the unencrypted bytes of its last write.
+        For a command written more than once, request_written is of the last write
+        before the reply.
         """
         try:
-            async with self._command_scope(command, prepare=prepare):
+            async with self._command_scope(command):
                 return await self._write(
                     command, command_name, response_matcher, prepare
                 )
