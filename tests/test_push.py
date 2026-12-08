@@ -12,6 +12,7 @@ from collections.abc import (
     Coroutine,
     Iterable,
     Iterator,
+    Mapping,
     Sequence,
 )
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
@@ -4039,6 +4040,14 @@ def _answer_writes(
     return written
 
 
+def _answer_by_opcode_and_byte_4(
+    answers: Mapping[tuple[int, int], bytes],
+) -> Callable[[bytes], bytes | None]:
+    """Return an answer for _answer_writes: the frame answers holds for a command's
+    bytes 1 and 4."""
+    return lambda command: answers.get((command[0x01], command[0x04]))
+
+
 def _drain_on_a_real_session(
     push_lock: PushLock, replies: Iterable[bytes]
 ) -> tuple[Lock, list[bytes]]:
@@ -6208,7 +6217,7 @@ async def test_execute_lock_operation_success_stamps_complete_state(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["lock", "unlock", "securemode", "unlatch"])
 async def test_a_lock_operation_while_not_running_raises_not_running_unsent(
-    method: str,
+    method: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A lock operation on a PushLock that is not running raises NotRunningError
     and connects to nothing."""
@@ -6216,6 +6225,7 @@ async def test_a_lock_operation_while_not_running_raises_not_running_unsent(
     push_lock._running = False
 
     with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
         patch.object(
             push_lock, "_ensure_connected", new_callable=AsyncMock
         ) as ensure_connected,
@@ -6226,6 +6236,7 @@ async def test_a_lock_operation_while_not_running_raises_not_running_unsent(
         await getattr(push_lock, method)()
 
     ensure_connected.assert_not_awaited()
+    assert "Starting force_" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -7464,6 +7475,36 @@ async def test_a_jam_reported_while_a_retry_connects_ends_the_attempts() -> None
     assert attempts == 1
     assert push_lock._operation_outcome == LockStatus.UNKNOWN
     assert push_lock.lock_status == LockStatus.JAMMED
+
+
+@pytest.mark.asyncio
+async def test_a_jam_reported_during_the_reconnect_ends_the_attempts() -> None:
+    """A failed connect, then a jam reported during the next connect, sends nothing."""
+    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:c9")
+    push_lock._lock_state = _known_state(LockStatus.UNLOCKED)
+    mock_lock = MagicMock()
+    mock_lock.force_lock = AsyncMock()
+    connects = 0
+
+    async def ensure_connected() -> MagicMock:
+        nonlocal connects
+        connects += 1
+        if connects == 1:
+            raise BleakError("no link")
+        push_lock._update_any_state([LockStatus.JAMMED])
+        return mock_lock
+
+    with (
+        _patched_clock(),
+        patch.object(push_lock, "_ensure_connected", side_effect=ensure_connected),
+        patch.object(push_lock, "_async_handle_disconnected", AsyncMock()),
+        patch("yalexs_ble.push.asyncio.sleep", AsyncMock()),
+        pytest.raises(OperationIncompleteError),
+    ):
+        await push_lock.lock()
+
+    assert connects == 2
+    mock_lock.force_lock.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -10158,9 +10199,7 @@ _STATUS_ANSWERS = {
 }
 
 
-def _status_answer(command: bytes) -> bytes | None:
-    """Return the _STATUS_ANSWERS frame for command's bytes 1 and 4."""
-    return _STATUS_ANSWERS.get((command[0x01], command[0x04]))
+_status_answer = _answer_by_opcode_and_byte_4(_STATUS_ANSWERS)
 
 
 _CLOCK_TIME_BYTE_4 = CLOCK_WRITE_TIME & 0xFF
@@ -10199,9 +10238,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
         (Commands.TIMEZONE_INFO.value, ZONE_PAYLOAD[0]): ZONE_ACK + ZONE_REPLY,
         (Commands.CLEARLOG.value, 0x00): CLEAR_LOG_ACK,
     }
-    _answer_writes(
-        session, client, lambda command: answers.get((command[0x01], command[0x04]))
-    )
+    _answer_writes(session, client, _answer_by_opcode_and_byte_4(answers))
 
     with (
         caplog.at_level(logging.INFO, logger="yalexs_ble.lock"),
@@ -10230,7 +10267,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
         pytest.param(
             "get_status",
             (StatusType.RTC.value,),
-            (Commands.GETSTATUS, StatusType.RTC.value),
+            (Commands.GETSTATUS.value, StatusType.RTC.value),
             RTC_FRAME,
             StatusReply(1793448000, ExchangeTimes(_HOST_TIME, _HOST_TIME)),
             id="status-poll-during-a-cycle",
@@ -10238,7 +10275,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
         pytest.param(
             "sync_rtc",
             (),
-            (Commands.SETRTC, _CLOCK_TIME_BYTE_4),
+            (Commands.SETRTC.value, _CLOCK_TIME_BYTE_4),
             CLOCK_WRITE_ACK,
             RtcWrite(
                 CLOCK_WRITE_TIME, ExchangeTimes(CLOCK_WRITE_TIME, CLOCK_WRITE_TIME)
@@ -10248,7 +10285,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
         pytest.param(
             "sync_rtc",
             {"offset": 0.25},
-            (Commands.SETRTC, _CLOCK_TIME_BYTE_4),
+            (Commands.SETRTC.value, _CLOCK_TIME_BYTE_4),
             CLOCK_WRITE_ACK,
             RtcWrite(
                 CLOCK_WRITE_TIME,
@@ -10259,7 +10296,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
         pytest.param(
             "set_rtc",
             (CLOCK_WRITE_TIME,),
-            (Commands.SETRTC, _CLOCK_TIME_BYTE_4),
+            (Commands.SETRTC.value, _CLOCK_TIME_BYTE_4),
             CLOCK_WRITE_ACK,
             RtcWrite(CLOCK_WRITE_TIME, ExchangeTimes(_HOST_TIME, _HOST_TIME)),
             id="clock-write-of-a-timestamp-during-a-cycle",
@@ -10267,7 +10304,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
         pytest.param(
             "set_timezone_info",
             (ZONE_PAYLOAD,),
-            (Commands.TIMEZONE_INFO, ZONE_PAYLOAD[0]),
+            (Commands.TIMEZONE_INFO.value, ZONE_PAYLOAD[0]),
             ZONE_REPLY,
             ZONE_REPLY[0x04:0x10],
             id="zone-write-during-a-cycle",
@@ -10277,7 +10314,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
 async def test_the_cycle_after_a_command_that_moves_no_motor_writes_no_command(
     method: str,
     args: tuple[object, ...] | dict[str, object],
-    sent: tuple[Commands, int],
+    sent: tuple[int, int],
     answer: bytes,
     returned: object,
 ) -> None:
@@ -10285,10 +10322,8 @@ async def test_the_cycle_after_a_command_that_moves_no_motor_writes_no_command(
     push_lock = _operational_push_lock("aa:bb:cc:dd:ee:3f")
     lock, session, client = _lock_on_a_real_session(push_lock)
     answers = dict(_STATUS_ANSWERS)
-    answers[(sent[0].value, sent[1])] = answer
-    written = _answer_writes(
-        session, client, lambda command: answers.get((command[0x01], command[0x04]))
-    )
+    answers[sent] = answer
+    written = _answer_writes(session, client, _answer_by_opcode_and_byte_4(answers))
     published: list[LockState] = []
     cycle_connecting = asyncio.Event()
     cycle_released = asyncio.Event()
@@ -10318,10 +10353,10 @@ async def test_the_cycle_after_a_command_that_moves_no_motor_writes_no_command(
 
     push_lock._running = False
 
-    assert [(Commands(command[0x01]), command[0x04]) for command in written] == [
-        (Commands.GETSTATUS, StatusType.BATTERY.value),
-        (Commands.GETSTATUS, StatusType.DOOR_ONLY.value),
-        (Commands.GETSTATUS, StatusType.LOCK_ONLY.value),
+    assert _commands(written) == [
+        (Commands.GETSTATUS.value, StatusType.BATTERY.value),
+        (Commands.GETSTATUS.value, StatusType.DOOR_ONLY.value),
+        (Commands.GETSTATUS.value, StatusType.LOCK_ONLY.value),
         sent,
     ]
     # The cycle under test publishes its state on completion, in every row.
@@ -10455,9 +10490,7 @@ async def test_update_sends_no_settings_command(
     client.set_connection_params = AsyncMock()
     # Captured at the client, so a command from any poll site is seen.
     written = _answer_writes(
-        session,
-        client,
-        lambda command: _STATUS_ANSWERS.get((command[0x01], command[0x04])),
+        session, client, _answer_by_opcode_and_byte_4(_STATUS_ANSWERS)
     )
 
     await _run_update(push_lock, lock)
@@ -10470,7 +10503,7 @@ async def test_update_sends_no_settings_command(
         (Commands.GETSTATUS.value, StatusType.DOOR_ONLY.value),
         (Commands.GETSTATUS.value, StatusType.LOCK_ONLY.value),
     ]
-    assert [(c[0x01], c[0x04]) for c in written] == first_cycle + second_cycle
+    assert _commands(written) == first_cycle + second_cycle
     assert push_lock.lock_status is LockStatus.LOCKED
 
 
@@ -10543,9 +10576,7 @@ async def test_a_parameter_command_does_not_make_the_next_cycle_poll_the_lock_st
     answers = dict(_STATUS_ANSWERS)
     if answer is not None:
         answers[(opcode.value, args[0])] = answer
-    written = _answer_writes(
-        session, client, lambda command: answers.get((command[0x01], command[0x04]))
-    )
+    written = _answer_writes(session, client, _answer_by_opcode_and_byte_4(answers))
     published: list[LockState] = []
 
     with patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.01)):
@@ -10562,11 +10593,11 @@ async def test_a_parameter_command_does_not_make_the_next_cycle_poll_the_lock_st
 
     push_lock._running = False
 
-    assert [(Commands(command[0x01]), command[0x04]) for command in written] == [
-        (Commands.GETSTATUS, StatusType.BATTERY.value),
-        (Commands.GETSTATUS, StatusType.DOOR_ONLY.value),
-        (Commands.GETSTATUS, StatusType.LOCK_ONLY.value),
-        (opcode, args[0]),
+    assert _commands(written) == [
+        (Commands.GETSTATUS.value, StatusType.BATTERY.value),
+        (Commands.GETSTATUS.value, StatusType.DOOR_ONLY.value),
+        (Commands.GETSTATUS.value, StatusType.LOCK_ONLY.value),
+        (opcode.value, args[0]),
     ]
     # The cycle under test publishes its state on completion, in every row.
     assert [state.lock for state in published] == [LockStatus.LOCKED]
@@ -10583,9 +10614,7 @@ async def test_keep_alive_after_an_answered_write_polls_the_lock_status() -> Non
     answers[(Commands.WRITESETTING.value, 0xB2)] = bb_frame(
         Commands.WRITESETTING.value, 0xB2, 30
     )
-    written = _answer_writes(
-        session, client, lambda command: answers.get((command[0x01], command[0x04]))
-    )
+    written = _answer_writes(session, client, _answer_by_opcode_and_byte_4(answers))
     published: list[LockState] = []
 
     # The first cycle polls the lock status, so the keep-alive's cycle has a reading.
@@ -10614,11 +10643,9 @@ async def test_keep_alive_after_an_answered_write_polls_the_lock_status() -> Non
 
     push_lock._running = False
 
-    assert [
-        (Commands(command[0x01]), command[0x04]) for command in written[first_cycle:]
-    ] == [
-        (Commands.WRITESETTING, 0xB2),
-        (Commands.GETSTATUS, StatusType.LOCK_ONLY.value),
+    assert _commands(written[first_cycle:]) == [
+        (Commands.WRITESETTING.value, 0xB2),
+        (Commands.GETSTATUS.value, StatusType.LOCK_ONLY.value),
     ]
     assert [state.lock for state in published] == [LockStatus.LOCKED]
 
@@ -10719,9 +10746,7 @@ async def test_a_unity_parameter_command_returns_the_value_in_the_reply(
     """The call returns the value the reply holds for the parameter."""
     push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:43")
     answers = {(answer[0x01], answer[0x04]): answer}
-    _answer_writes(
-        session, client, lambda command: answers.get((command[0x01], command[0x04]))
-    )
+    _answer_writes(session, client, _answer_by_opcode_and_byte_4(answers))
 
     with patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)):
         assert await getattr(push_lock, method)(*args) == returned
@@ -10751,9 +10776,7 @@ async def test_a_unity_parameter_error_byte_raises_unity_parameter_error(
     answers = {
         (opcode.value, parameter): unity_frame(opcode.value, parameter, 0, error=error)
     }
-    written = _answer_writes(
-        session, client, lambda command: answers.get((command[0x01], command[0x04]))
-    )
+    written = _answer_writes(session, client, _answer_by_opcode_and_byte_4(answers))
 
     with (
         caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
@@ -10774,9 +10797,7 @@ async def test_a_unity_parameter_error_byte_raises_unity_parameter_error(
             f"UnityParameterError: {message}",
         )
     ]
-    assert [(command[0x01], command[0x04]) for command in written] == [
-        (opcode.value, parameter)
-    ]
+    assert _commands(written) == [(opcode.value, parameter)]
 
 
 @pytest.mark.asyncio
@@ -13724,9 +13745,7 @@ async def test_an_init_door_reading_is_seen_and_not_asked_again(
         ),
     }
     lock, session, client = _lock_on_a_real_session(push_lock)
-    written = _answer_writes(
-        session, client, lambda command: answers.get((command[0x01], command[0x04]))
-    )
+    written = _answer_writes(session, client, _answer_by_opcode_and_byte_4(answers))
 
     with caplog.at_level(logging.DEBUG, logger="yalexs_ble"):
         await _run_one_cycle(push_lock, lock)
