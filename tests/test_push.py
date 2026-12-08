@@ -5529,7 +5529,7 @@ async def test_execute_lock_operation_success_stamps_complete_state(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["lock", "unlock", "securemode", "unlatch"])
 async def test_a_lock_operation_while_not_running_raises_not_running_unsent(
-    method: str,
+    method: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A lock operation on a PushLock that is not running raises NotRunningError
     and connects to nothing."""
@@ -5537,6 +5537,7 @@ async def test_a_lock_operation_while_not_running_raises_not_running_unsent(
     push_lock._running = False
 
     with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
         patch.object(
             push_lock, "_ensure_connected", new_callable=AsyncMock
         ) as ensure_connected,
@@ -5547,6 +5548,7 @@ async def test_a_lock_operation_while_not_running_raises_not_running_unsent(
         await getattr(push_lock, method)()
 
     ensure_connected.assert_not_awaited()
+    assert "Starting force_" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -6788,6 +6790,36 @@ async def test_a_jam_reported_while_a_retry_connects_ends_the_attempts() -> None
     assert attempts == 1
     assert push_lock._operation_outcome == LockStatus.UNKNOWN
     assert push_lock.lock_status == LockStatus.JAMMED
+
+
+@pytest.mark.asyncio
+async def test_a_jam_reported_during_the_reconnect_ends_the_attempts() -> None:
+    """A failed connect, then a jam reported during the next connect, sends nothing."""
+    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:c9")
+    push_lock._lock_state = _known_state(LockStatus.UNLOCKED)
+    mock_lock = MagicMock()
+    mock_lock.force_lock = AsyncMock()
+    connects = 0
+
+    async def ensure_connected() -> MagicMock:
+        nonlocal connects
+        connects += 1
+        if connects == 1:
+            raise BleakError("no link")
+        push_lock._update_any_state([LockStatus.JAMMED])
+        return mock_lock
+
+    with (
+        _patched_clock(),
+        patch.object(push_lock, "_ensure_connected", side_effect=ensure_connected),
+        patch.object(push_lock, "_async_handle_disconnected", AsyncMock()),
+        patch("yalexs_ble.push.asyncio.sleep", AsyncMock()),
+        pytest.raises(OperationIncompleteError),
+    ):
+        await push_lock.lock()
+
+    assert connects == 2
+    mock_lock.force_lock.assert_not_awaited()
 
 
 @pytest.mark.asyncio
