@@ -10458,7 +10458,7 @@ async def test_configure_accepts_known_keys_and_reports_unknown_ones() -> None:
 
     assert report.accepted == frozenset({"always_connected"})
     assert report.ignored == frozenset({"chime_volume", "keypad_backlight"})
-    assert push_lock._always_connected is True
+    assert push_lock.options["always_connected"] is True
 
 
 @pytest.mark.asyncio
@@ -10469,7 +10469,7 @@ async def test_configure_with_nothing_to_apply_reports_two_empty_sets() -> None:
     report = push_lock.configure({})
 
     assert report == ConfigureReport(frozenset(), frozenset())
-    assert push_lock._always_connected is False
+    assert push_lock.options["always_connected"] is False
 
 
 @pytest.mark.asyncio
@@ -10559,7 +10559,7 @@ async def test_configure_restores_the_default_for_none(
 
 @pytest.mark.asyncio
 async def test_configure_refuses_while_running() -> None:
-    """configure() on a running PushLock raises RuntimeError and changes nothing."""
+    """configure() on a running PushLock raises RuntimeError."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:85", always_connected=False)
     push_lock._running = True
 
@@ -10567,9 +10567,6 @@ async def test_configure_refuses_while_running() -> None:
         RuntimeError, match="configure\\(\\) must run before start\\(\\)"
     ):
         push_lock.configure({"always_connected": True})
-
-    push_lock._running = False
-    assert push_lock._always_connected is False
 
 
 @pytest.mark.asyncio
@@ -10651,19 +10648,28 @@ _RAISING_CONFIGURE_CALLS = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("options", "error", "started"), _RAISING_CONFIGURE_CALLS)
-async def test_configure_report_is_unchanged_by_a_call_that_raises(
-    options: dict[Any, Any], error: type[Exception], started: bool
+async def test_a_configure_call_that_raises_changes_nothing(
+    caplog: pytest.LogCaptureFixture,
+    options: dict[Any, Any],
+    error: type[Exception],
+    started: bool,
 ) -> None:
-    """A call that raises leaves the report of the call before it."""
+    """A call that raises leaves the report and every value, and logs no line."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:e2", always_connected=False)
-    report = push_lock.configure({"always_connected": True})
+    report = push_lock.configure(
+        {"door_sense": True, "clock": False, "keypad_backlight": 3}
+    )
+    before = push_lock.options
     if started:
         await _start(push_lock)
+    caplog.clear()
 
-    with pytest.raises(error):
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"), pytest.raises(error):
         push_lock.configure(options)
 
     assert push_lock.configure_report is report
+    assert push_lock.options == before
+    assert "Configured options" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -10709,25 +10715,6 @@ async def test_configure_logs_each_accepted_value_and_the_ignored_names(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("options", "error", "started"), _RAISING_CONFIGURE_CALLS)
-async def test_configure_logs_no_configuration_line_when_it_raises(
-    caplog: pytest.LogCaptureFixture,
-    options: dict[Any, Any],
-    error: type[Exception],
-    started: bool,
-) -> None:
-    """A call that raises logs no configuration line."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:e4", always_connected=False)
-    if started:
-        await _start(push_lock)
-
-    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"), suppress(error):
-        push_lock.configure(options)
-
-    assert "Configured options" not in caplog.text
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("always_connected", [True, False])
 async def test_options_before_any_call_holds_each_supported_key_at_its_default(
     always_connected: bool,
@@ -10755,24 +10742,6 @@ async def test_options_holds_each_given_value_and_keeps_a_key_left_out() -> None
         "door_sense": True,
         "keypad_backlight": 3,
     }
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("options", "error", "started"), _RAISING_CONFIGURE_CALLS)
-async def test_options_is_unchanged_by_a_call_that_raises(
-    options: dict[Any, Any], error: type[Exception], started: bool
-) -> None:
-    """A call that raises leaves every value the call before it set."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:e9", always_connected=False)
-    push_lock.configure({"door_sense": True, "clock": False, "keypad_backlight": 3})
-    before = push_lock.options
-    if started:
-        await _start(push_lock)
-
-    with pytest.raises(error):
-        push_lock.configure(options)
-
-    assert push_lock.options == before
 
 
 @pytest.mark.asyncio
@@ -10851,16 +10820,17 @@ async def test_a_due_battery_poll_asks_exactly_when_battery_reporting_is_true(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["battery_reporting", "door_sense"])
 @pytest.mark.parametrize(("option", "answer"), [(None, False), (True, True)])
-async def test_battery_reporting_before_the_first_update_answers_from_the_option(
-    option: bool | None, answer: bool
+async def test_the_two_answers_before_the_first_update_follow_the_option(
+    key: str, option: bool | None, answer: bool
 ) -> None:
     """With no LockInfo, the answer is the option when set and False when unset."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:55", always_connected=False)
-    push_lock.configure({"battery_reporting": option})
+    push_lock.configure({key: option})
 
     assert push_lock._lock_info is None
-    assert push_lock.battery_reporting is answer
+    assert getattr(push_lock, key) is answer
 
 
 @pytest.mark.asyncio
@@ -10907,6 +10877,7 @@ _DOOR_SENSE_ANSWERS = [
     pytest.param(None, "ASL-03", True, id="unset-unlisted"),
     pytest.param(False, "ASL-02", False, id="off-listed"),
     pytest.param(True, "ASL-02", False, id="on-listed"),
+    pytest.param(True, "ASL-02-EU", False, id="on-suffixed-listed"),
     pytest.param(None, "ASL-02", False, id="unset-listed"),
     pytest.param(True, "", True, id="on-empty-model"),
     pytest.param(None, "", False, id="unset-empty-model"),
@@ -10931,56 +10902,26 @@ async def test_an_update_cycle_asks_the_door_exactly_when_door_sense_is_true(
 
 
 @pytest.mark.asyncio
-async def test_battery_reporting_off_still_applies_a_pushed_reading() -> None:
-    """battery_reporting False turns the request off, not the receive path."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:59", always_connected=False)
-    push_lock.configure({"battery_reporting": False})
-    push_lock._lock_info = TEST_LOCK_INFO
-
-    push_lock._state_callback([BatteryState(4.0, 100)])
-
-    assert push_lock.battery == BatteryState(4.0, 100)
-
-    push_lock._cancel_disconnect_timer()
-
-
-@pytest.mark.asyncio
-async def test_door_sense_off_still_applies_a_pushed_door_status() -> None:
-    """door_sense False turns the request off, not the receive path."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:5a", always_connected=False)
-    push_lock.configure({"door_sense": False})
-    push_lock._lock_info = TEST_LOCK_INFO
-
-    push_lock._state_callback([DoorStatus.OPENED])
-
-    assert push_lock.door_status is DoorStatus.OPENED
-    assert push_lock.door_sense is False
-
-    push_lock._cancel_disconnect_timer()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("option", "resolved"), [(None, False), (True, True)])
-async def test_door_sense_before_the_first_update_answers_from_the_option(
-    option: bool | None, resolved: bool
+@pytest.mark.parametrize(
+    ("key", "state", "attribute"),
+    [
+        ("battery_reporting", BatteryState(4.0, 100), "battery"),
+        ("door_sense", DoorStatus.OPENED, "door_status"),
+    ],
+)
+async def test_an_option_off_still_applies_a_pushed_value(
+    key: str, state: BatteryState | DoorStatus, attribute: str
 ) -> None:
-    """With no LockInfo, the answer is the option when set and False when unset."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:75", always_connected=False)
-    push_lock.configure({"door_sense": option})
+    """An option off turns its request off, not the receive path."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:59", always_connected=False)
+    push_lock.configure({key: False})
+    push_lock._lock_info = TEST_LOCK_INFO
 
-    assert push_lock._lock_info is None
-    assert push_lock.door_sense is resolved
+    push_lock._state_callback([state])
 
+    assert getattr(push_lock, attribute) == state
 
-@pytest.mark.asyncio
-async def test_door_sense_matches_a_suffixed_variant_on_the_deny_list() -> None:
-    """The deny list matches a suffixed variant of a named model, such as ASL-02-EU."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:76", always_connected=False)
-    push_lock.configure({"door_sense": True})
-    push_lock._lock_info = _lock_info("ASL-02-EU")
-
-    assert push_lock.door_sense is False
-    assert push_lock._lock_info.door_sense is False
+    push_lock._cancel_disconnect_timer()
 
 
 def _on_a_device(push_lock: PushLock) -> PushLock:
