@@ -1727,7 +1727,8 @@ async def test_a_stop_in_the_eager_first_step_of_an_operation_cancels_it() -> No
         pytest.raises(ResultUnknownError, match="stopped during test_lease"),
     ):
         await push_lock.lease_lock("test_lease", operation)
-    await asyncio.wait(_PENDING_TEARDOWNS.pending(push_lock.address), timeout=1.0)
+    if teardowns := _PENDING_TEARDOWNS.pending(push_lock.address):
+        await asyncio.wait(teardowns, timeout=1.0)
 
     assert await asyncio.wait_for(cancelled.wait(), 1)
 
@@ -2038,7 +2039,8 @@ async def test_an_error_raised_after_a_stop_in_an_eager_first_step_is_logged_onc
         pytest.raises(ResultUnknownError, match="stopped during test_lease"),
     ):
         await push_lock.lease_lock("test_lease", operation)
-    await asyncio.wait(_PENDING_TEARDOWNS.pending(push_lock.address), timeout=1.0)
+    if teardowns := _PENDING_TEARDOWNS.pending(push_lock.address):
+        await asyncio.wait(teardowns, timeout=1.0)
 
     assert _operation_error_lines(caplog) == [_OPERATION_ERROR_LINE]
 
