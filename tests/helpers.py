@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from bleak.backends.scanner import AdvertisementData
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from yalexs_ble.activity_log import LogRecord
 from yalexs_ble.const import (
@@ -46,6 +47,17 @@ def checksummed(frame: bytes | bytearray) -> bytes:
     frame[0x03] = 0
     frame[0x03] = _simple_checksum(frame)
     return bytes(frame)
+
+
+def with_bad_checksum(frame: bytes) -> bytes:
+    """Return frame with the low bit of its checksum, byte 3, flipped."""
+    return bytes([*frame[:0x03], frame[0x03] ^ 0x01, *frame[0x04:]])
+
+
+def lock_decryptor(key: bytes, mode: modes.Mode) -> Callable[[bytes], bytes]:
+    """Return a function that decrypts written frames as the lock does."""
+    decryptor = Cipher(algorithms.AES(key), mode).decryptor()
+    return lambda frame: decryptor.update(frame[0x00:0x10]) + frame[0x10:]
 
 
 def unity_frame(opcode: int, parameter: int, value: int, error: int = 0) -> bytes:

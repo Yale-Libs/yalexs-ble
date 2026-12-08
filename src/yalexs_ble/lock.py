@@ -316,10 +316,17 @@ def validate_credential_type(credential_type: int) -> None:
     _validate_unsigned(credential_type, 1, "Credential type")
 
 
+def _type_error(name: str, value: object, expected: str) -> TypeError:
+    """Return the TypeError for name's value, which is not of the expected type."""
+    return TypeError(
+        f"{name} has type {type(value).__name__}, not {expected}: {value!r}"
+    )
+
+
 def _validate_int(value: object, name: str) -> int:
     """Return value, or raise TypeError for a bool or a value that is not an int."""
     if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} has type {type(value).__name__}, not int: {value!r}")
+        raise _type_error(name, value, "int")
     return value
 
 
@@ -357,10 +364,7 @@ def validate_rtc_timestamp(timestamp: int) -> None:
 def validate_rtc_offset(offset: float) -> None:
     """Raise TypeError or ValueError for an offset sync_rtc does not accept."""
     if isinstance(offset, bool) or not isinstance(offset, int | float):
-        raise TypeError(
-            f"Clock offset has type {type(offset).__name__}, not int or float: "
-            f"{offset!r}"
-        )
+        raise _type_error("Clock offset", offset, "int or float")
     if not math.isfinite(offset):
         raise ValueError(f"Clock offset is not finite: {offset}")
 
@@ -368,10 +372,7 @@ def validate_rtc_offset(offset: float) -> None:
 def validate_timezone_info(payload: bytes | bytearray) -> None:
     """Raise TypeError or ValueError for a time zone payload that is not 12 bytes."""
     if not isinstance(payload, bytes | bytearray):
-        raise TypeError(
-            f"Time zone payload has type {type(payload).__name__}, "
-            f"not bytes or bytearray: {payload!r}"
-        )
+        raise _type_error("Time zone payload", payload, "bytes or bytearray")
     if len(payload) != 12:
         raise ValueError(f"Time zone payload is not 12 bytes: {len(payload)}")
 

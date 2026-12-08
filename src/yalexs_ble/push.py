@@ -1471,9 +1471,7 @@ class PushLock:
         op_attr = operation.op_attr
         _LOGGER.debug("%s: Starting %s", self.name, op_attr)
         try:
-            lock = await self._ensure_connected()
-            self._raise_if_stopped("Lock operation")
-            self._command_may_have_reached_lock = True
+            lock = await self._connect_for("Lock operation")
             self._end_a_retry_under_precedence(self._operation_failure)
             self._cancel_future_update()
             # Opened before the write: a status handled while the write is
@@ -1686,9 +1684,7 @@ class PushLock:
         self._leased_lock = None
         # Not reconnected to resend after a stop.
         self._raise_if_stopped(name)
-        lock = await self._ensure_connected()
-        self._raise_if_stopped(name)
-        self._command_may_have_reached_lock = True
+        lock = await self._connect_for(name)
         try:
             result = await operation(lock)
         except TimeoutError as err:
@@ -1706,6 +1702,14 @@ class PushLock:
         # The lock's idle window runs from the latest frame it received.
         assert lock.session is not None  # nosec
         return now - lock.session.time_since_last_write()
+
+    async def _connect_for(self, name: str) -> Lock:
+        """Connect for an attempt at name, raising the stopped error for a stop during
+        the connect; past here its command may reach the lock."""
+        lock = await self._ensure_connected()
+        self._raise_if_stopped(name)
+        self._command_may_have_reached_lock = True
+        return lock
 
     def _raise_if_stopped(self, name: str) -> None:
         """Raise the stopped error for name when the PushLock is not running."""
