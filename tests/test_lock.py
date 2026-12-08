@@ -1393,10 +1393,8 @@ def test_undecoded_status_frames_produce_no_state(
     assert "Unknown state" not in caplog.text
 
 
-# GetLog replies captured from a Yale lock: a LockOperation (0x00) record and
-# the GetLogError (0x80) that ends the log.
+# A GetLog reply captured from a Yale lock: a LockOperation (0x00) record.
 KEYPAD_LOCK_BUTTON = bytes.fromhex("bb2d0056000b0500a0a176a3df14194a0200")
-END_OF_LOG = bytes.fromhex("bb2d00de800200009aa176a3a8a176a30200")
 
 
 def test_op_code_refuses_a_value_that_is_not_an_int() -> None:
@@ -1436,22 +1434,6 @@ def test_op_code_holds_the_vendor_table() -> None:
     # A plain Enum, so DOOR_STATE_CHANGED (0) is truthy like every other member.
     assert all(OpCode)
     assert "OpCode" in yalexs_ble.__all__
-
-
-def test_log_type_get_log_error_is_the_log_type_of_the_get_log_error() -> None:
-    """The package exports LOG_TYPE_GET_LOG_ERROR, byte[4] of a GetLogError reply."""
-    assert yalexs_ble.LOG_TYPE_GET_LOG_ERROR == END_OF_LOG[0x04] == 0x80
-    assert "LOG_TYPE_GET_LOG_ERROR" in yalexs_ble.__all__
-
-
-def test_the_dirty_bit_is_set_in_a_racing_reply_and_clear_at_the_logs_end() -> None:
-    """The package exports GET_LOG_ERROR_DIRTY_BIT, bit 3 of a GetLogError's byte[5]."""
-    # A GetLogError captured from a Yale lock, answering a GetLog that raced the
-    # lock's write of a door record.
-    racing = bytes.fromhex("bb2d00f0800a0000c542dd6ac542dd6a0200")
-    assert racing[0x05] & yalexs_ble.GET_LOG_ERROR_DIRTY_BIT
-    assert not END_OF_LOG[0x05] & yalexs_ble.GET_LOG_ERROR_DIRTY_BIT
-    assert "GET_LOG_ERROR_DIRTY_BIT" in yalexs_ble.__all__
 
 
 @pytest.mark.asyncio

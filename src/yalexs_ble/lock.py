@@ -11,7 +11,6 @@ from typing import Any, TypeVar, cast
 
 from bleak import BleakError
 from bleak_retry_connector import (
-    BLEAK_RETRY_EXCEPTIONS,
     MAX_CONNECT_ATTEMPTS,
     BleakClientWithServiceCache,
     BLEDevice,
@@ -50,6 +49,7 @@ from .session import (
     Session,
     UnityParameterError,
     YaleXSBLEError,
+    _disconnect_client,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -1185,12 +1185,9 @@ class Lock:
     async def _request_disconnect(self) -> None:
         """Request a disconnect, logging a BLEAK_RETRY_EXCEPTIONS error it raises."""
         assert self.client is not None  # nosec
-        try:
-            await self.client.disconnect()
-        except BLEAK_RETRY_EXCEPTIONS:
-            _LOGGER.debug(
-                "%s: Failed to disconnect from lock", self.name, exc_info=True
-            )
+        await _disconnect_client(
+            self.client, self.name, "Failed to disconnect from lock"
+        )
 
     def _running_failed_write_disconnects(self) -> set[asyncio.Task[None]]:
         """Return the failed-write disconnects of either session still running."""
@@ -1251,8 +1248,7 @@ class Lock:
     def is_connected(self) -> bool:
         """Return True if the lock is connected and its last connect() completed."""
         return bool(
-            self.client
-            and self.client.is_connected
+            self._link_up
             and self.session
             and self.secure_session
             and not self._disconnected
