@@ -2936,6 +2936,14 @@ async def test_a_clock_write_names_its_call_in_the_session_log(
             ValueError,
             "Status type is not an unsigned one-byte value",
         ),
+        ("get_status", (2.0,), TypeError, "Status type has type float, not int"),
+        ("get_status", (True,), TypeError, "Status type has type bool, not int"),
+        (
+            "get_status",
+            (float(0x100),),
+            TypeError,
+            "Status type has type float, not int",
+        ),
         # An offset that puts the second to write just outside four unsigned bytes.
         (
             "sync_rtc",

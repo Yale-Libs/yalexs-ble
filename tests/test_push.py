@@ -8824,6 +8824,8 @@ async def test_a_clock_write_behind_a_get_log_runs_once_the_cooldown_ends(
             ValueError,
             "Status type is not an unsigned one-byte value",
         ),
+        ("get_status", (2.0,), TypeError, "Status type has type float, not int"),
+        ("get_status", (True,), TypeError, "Status type has type bool, not int"),
         pytest.param("sync_rtc", (0.5,), TypeError, None, id="an-offset-by-position"),
         pytest.param(
             "sync_rtc",
