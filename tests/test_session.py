@@ -139,6 +139,46 @@ async def test_a_link_drop_during_the_first_prepare_raises_disconnected_at_once(
 
 
 @pytest.mark.asyncio
+async def test_a_session_stopped_during_the_first_prepare_writes_nothing() -> None:
+    """A stop while the first prepare waits refuses the write when the wait ends."""
+    session = _make_session([])
+
+    async def prepare(_command: bytearray) -> None:
+        session.mark_stopped()
+
+    async def deliver(*_args: object, **_kwargs: object) -> None:
+        session._notify(0, bytearray(READ_ACK))
+
+    session.client.write_gatt_char = AsyncMock(side_effect=deliver)
+
+    with pytest.raises(DisconnectedError, match=r"stopped$"):
+        await session.execute_timed(bytearray(18), "sync_rtc", prepare=prepare)
+    session.client.write_gatt_char.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_session_stopped_during_a_re_send_prepare_writes_nothing_more() -> None:
+    """A stop while a re-send's prepare waits refuses the re-send."""
+    session = _make_session([])
+    prepares = 0
+
+    async def prepare(_command: bytearray) -> None:
+        nonlocal prepares
+        prepares += 1
+        if prepares == 2:
+            session.mark_stopped()
+
+    async def deliver(*_args: object, **_kwargs: object) -> None:
+        session._notify(0, bytearray(CORRUPT_ANSWER))
+
+    session.client.write_gatt_char = AsyncMock(side_effect=deliver)
+
+    with pytest.raises(DisconnectedError, match=r"stopped$"):
+        await session.execute_timed(bytearray(18), "sync_rtc", prepare=prepare)
+    assert session.client.write_gatt_char.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_the_answering_frame_reaches_the_callback_before_the_wait() -> None:
     """The frame answering a command is applied before the wait it resolves.
 
