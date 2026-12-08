@@ -42,7 +42,7 @@ from .const import (
     RtcWrite,
     StatusReply,
 )
-from .lease import LEASE_MAX_TIME, LEASE_WATCHDOG, LeasedLock
+from .lease import LEASE_MAX_TIME, LEASE_WATCHDOG, LeasedLock, _require_above_zero
 from .lock import (
     KEYCODE_CREDENTIAL_ALL,
     Lock,
@@ -1616,14 +1616,8 @@ class PushLock:
         The lease is taken back after watchdog seconds with no exchange open, after
         min(max_time, LEASE_MAX_TIME) seconds, or at a stop.
         """
-        if not watchdog > 0:
-            raise ValueError(
-                f"{self.name}: watchdog must be above zero, got {watchdog}"
-            )
-        if not max_time > 0:
-            raise ValueError(
-                f"{self.name}: max_time must be above zero, got {max_time}"
-            )
+        _require_above_zero(self.name, "watchdog", watchdog)
+        _require_above_zero(self.name, "max_time", max_time)
         longest = min(max_time, LEASE_MAX_TIME)
         return await self._run_on_lock(
             name, lambda lock: self._run_lease(name, lock, operation, watchdog, longest)

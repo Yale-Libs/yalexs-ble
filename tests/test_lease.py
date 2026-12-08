@@ -267,13 +267,33 @@ async def test_a_lease_that_cannot_connect_raises_disconnected_after_every_attem
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("kwargs", "message"),
+    ("kwargs", "error", "message"),
     [
-        ({"watchdog": 0}, "watchdog must be above zero, got 0"),
-        ({"watchdog": -1.0}, "watchdog must be above zero, got -1.0"),
-        ({"watchdog": math.nan}, "watchdog must be above zero, got nan"),
-        ({"max_time": 0}, "max_time must be above zero, got 0"),
-        ({"max_time": math.nan}, "max_time must be above zero, got nan"),
+        ({"watchdog": 0}, ValueError, "watchdog must be above zero, got 0"),
+        ({"watchdog": -1.0}, ValueError, "watchdog must be above zero, got -1.0"),
+        ({"watchdog": math.nan}, ValueError, "watchdog must be above zero, got nan"),
+        ({"max_time": 0}, ValueError, "max_time must be above zero, got 0"),
+        ({"max_time": math.nan}, ValueError, "max_time must be above zero, got nan"),
+        (
+            {"watchdog": True},
+            TypeError,
+            "watchdog has type bool, not int or float: True",
+        ),
+        (
+            {"watchdog": "10"},
+            TypeError,
+            "watchdog has type str, not int or float: '10'",
+        ),
+        (
+            {"max_time": True},
+            TypeError,
+            "max_time has type bool, not int or float: True",
+        ),
+        (
+            {"max_time": "10"},
+            TypeError,
+            "max_time has type str, not int or float: '10'",
+        ),
     ],
     ids=[
         "watchdog-zero",
@@ -281,12 +301,17 @@ async def test_a_lease_that_cannot_connect_raises_disconnected_after_every_attem
         "watchdog-nan",
         "max-time-zero",
         "max-time-nan",
+        "watchdog-bool",
+        "watchdog-str",
+        "max-time-bool",
+        "max-time-str",
     ],
 )
-async def test_a_lease_with_a_limit_not_above_zero_raises_value_error(
-    kwargs: dict[str, float], message: str
+async def test_a_lease_with_a_bad_limit_is_refused_before_anything(
+    kwargs: dict[str, Any], error: type[Exception], message: str
 ) -> None:
-    """A watchdog or max_time not above zero is refused before anything."""
+    """A watchdog or max_time that is not an int or float above zero is refused
+    before anything."""
     push_lock, _ = _keycode_push_lock()
     operation = AsyncMock()
 
@@ -294,7 +319,7 @@ async def test_a_lease_with_a_limit_not_above_zero_raises_value_error(
         patch.object(
             push_lock, "_ensure_connected", new_callable=AsyncMock
         ) as ensure_connected,
-        pytest.raises(ValueError, match=message),
+        pytest.raises(error, match=message),
     ):
         await push_lock.lease_lock("test_lease", operation, **kwargs)
 
@@ -577,24 +602,45 @@ async def test_an_exchange_returns_the_first_frame_its_reply_accepts() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("command", "timeout", "message"),
+    ("command", "timeout", "error", "message"),
     [
-        (_LEASE_COMMAND[:17], 10.0, "a command is 18 bytes, got 17"),
-        (_LEASE_COMMAND + b"\x00", 10.0, "a command is 18 bytes, got 19"),
-        (_LEASE_COMMAND, 0, "timeout must be above zero, got 0"),
-        (_LEASE_COMMAND, -1.0, "timeout must be above zero, got -1.0"),
-        (_LEASE_COMMAND, math.nan, "timeout must be above zero, got nan"),
+        (_LEASE_COMMAND[:17], 10.0, ValueError, "a command is 18 bytes, got 17"),
+        (_LEASE_COMMAND + b"\x00", 10.0, ValueError, "a command is 18 bytes, got 19"),
+        (_LEASE_COMMAND, 0, ValueError, "timeout must be above zero, got 0"),
+        (_LEASE_COMMAND, -1.0, ValueError, "timeout must be above zero, got -1.0"),
+        (_LEASE_COMMAND, math.nan, ValueError, "timeout must be above zero, got nan"),
+        (
+            _LEASE_COMMAND,
+            True,
+            TypeError,
+            "timeout has type bool, not int or float: True",
+        ),
+        (
+            _LEASE_COMMAND,
+            "10",
+            TypeError,
+            "timeout has type str, not int or float: '10'",
+        ),
     ],
-    ids=["17-bytes", "19-bytes", "timeout-zero", "timeout-negative", "timeout-nan"],
+    ids=[
+        "17-bytes",
+        "19-bytes",
+        "timeout-zero",
+        "timeout-negative",
+        "timeout-nan",
+        "timeout-bool",
+        "timeout-str",
+    ],
 )
 async def test_an_exchange_of_a_bad_command_or_timeout_raises_and_writes_nothing(
-    command: bytes, timeout: float, message: str
+    command: bytes, timeout: Any, error: type[Exception], message: str
 ) -> None:
-    """A command not 18 bytes, or a timeout not above zero, is refused."""
+    """A command not 18 bytes, or a timeout that is not an int or float above zero,
+    is refused."""
     push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ee:d1")
 
     async def operation(leased: LeasedLock) -> None:
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(error, match=message):
             await leased.exchange(command, reply=_REPLY, timeout=timeout)
 
     with _connected_to(push_lock, lock):

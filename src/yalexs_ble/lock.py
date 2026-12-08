@@ -139,20 +139,25 @@ def response_matcher(
     """Return a matcher for a frame with magic at byte 0 and opcode at byte 1.
 
     offset, length and value name one field, read little-endian, that must also equal
-    value. min_length defaults to the bytes the match reads. Raises ValueError for a
+    value. min_length defaults to the bytes the match reads. Raises TypeError for a
+    bool or a non-int opcode, offset, length, value or min_length, and ValueError for a
     call formed wrongly.
     """
     magics = magic if isinstance(magic, tuple) else (magic,)
+    _validate_unsigned(opcode, 1, "Opcode")
+    _validate_int(length, "Field length")
+    if offset is not None:
+        _validate_int(offset, "Field offset")
+    if value is not None:
+        _validate_int(value, "Field value")
+    if min_length is not None:
+        _validate_int(min_length, "Least frame length")
     if (offset is None) != (value is None):
         raise ValueError(
             f"Field needs both offset and value: offset {offset}, value {value}"
         )
     if offset is None and length != 1:
         raise ValueError(f"Field length needs offset and value: length {length}")
-    if not 0 <= opcode <= 0xFF:
-        raise ValueError(
-            f"Opcode is not an unsigned one-byte value (0 to 0xFF): {opcode}"
-        )
     if not magics:
         raise ValueError(f"Magic tuple is empty: {magic}")
     if not all(isinstance(member, Magic) for member in magics):

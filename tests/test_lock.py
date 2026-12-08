@@ -1842,6 +1842,69 @@ def test_response_matcher_refuses_a_call_formed_wrongly(
     assert callable(response_matcher(**{"opcode": 0x02, **accepted}))
 
 
+@pytest.mark.parametrize(
+    ("refused", "message"),
+    [
+        pytest.param(
+            {"opcode": True}, "Opcode has type bool, not int: True", id="a-bool-opcode"
+        ),
+        pytest.param(
+            {"opcode": 2.5},
+            "Opcode has type float, not int: 2.5",
+            id="a-non-whole-float-opcode",
+        ),
+        pytest.param(
+            {"offset": True, "value": 0},
+            "Field offset has type bool, not int: True",
+            id="a-bool-offset",
+        ),
+        pytest.param(
+            {"offset": 4.0, "value": 0},
+            "Field offset has type float, not int: 4.0",
+            id="a-float-offset",
+        ),
+        pytest.param(
+            {"length": True},
+            "Field length has type bool, not int: True",
+            id="a-bool-length",
+        ),
+        pytest.param(
+            {"offset": 4, "length": 1.0, "value": 0},
+            "Field length has type float, not int: 1.0",
+            id="a-float-length",
+        ),
+        pytest.param(
+            {"offset": 4, "value": True},
+            "Field value has type bool, not int: True",
+            id="a-bool-value",
+        ),
+        pytest.param(
+            {"offset": 4, "value": 0.0},
+            "Field value has type float, not int: 0.0",
+            id="a-float-value",
+        ),
+        pytest.param(
+            {"min_length": True},
+            "Least frame length has type bool, not int: True",
+            id="a-bool-min-length",
+        ),
+        pytest.param(
+            {"min_length": 16.0},
+            "Least frame length has type float, not int: 16.0",
+            id="a-float-min-length",
+        ),
+    ],
+)
+def test_response_matcher_refuses_an_argument_that_is_not_an_int(
+    refused: dict[str, Any], message: str
+) -> None:
+    """Each case raises TypeError when the matcher is built."""
+    with pytest.raises(TypeError) as excinfo:
+        response_matcher(**{"opcode": 0x02, **refused})
+
+    assert str(excinfo.value) == message
+
+
 def test_response_matcher_with_a_field_at_byte_0_takes_a_frame_from_2_bytes() -> None:
     """With no min_length, a field at byte 0 leaves the least length at 2."""
     matches = response_matcher(0x02, offset=0, value=0xBB)
