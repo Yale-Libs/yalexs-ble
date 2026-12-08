@@ -8204,6 +8204,91 @@ async def test_a_failure_over_a_position_admitted_after_a_jam_is_not_retried() -
 
 
 @pytest.mark.asyncio
+async def test_a_failure_under_a_jam_is_not_retried_through_a_reconnect() -> None:
+    """A failure under a reported jam ends the call without a reconnect."""
+    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:8e")
+    push_lock._lock_state = _known_state(LockStatus.UNLOCKED)
+    attempts = 0
+
+    async def force_lock(write_success_callback, result_callback):
+        nonlocal attempts
+        attempts += 1
+        write_success_callback()
+        raise DisconnectedError("dropped after the write")
+
+    mock_lock = MagicMock()
+    mock_lock.force_lock = force_lock
+    ensure_connected = AsyncMock(
+        side_effect=[
+            mock_lock,
+            *[DisconnectedError("reconnect failed")] * (DEFAULT_ATTEMPTS - 1),
+        ]
+    )
+
+    with (
+        _patched_clock() as clock,
+        patch.object(push_lock, "_ensure_connected", ensure_connected),
+        patch("yalexs_ble.push.asyncio.sleep", AsyncMock()),
+    ):
+        start = clock[0]
+        push_lock._update_any_state([LockStatus.JAMMED])
+        clock[0] = start + 3.0
+        with pytest.raises(OperationIncompleteError):
+            await push_lock.lock()
+
+    ensure_connected.assert_awaited_once()
+    assert attempts == 1
+    assert push_lock.lock_status is LockStatus.JAMMED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "jam_in_backoff", [True, False], ids=["during-the-backoff", "during-the-reconnect"]
+)
+async def test_a_jam_reported_between_attempts_keeps_the_command_from_a_retry(
+    jam_in_backoff: bool,
+) -> None:
+    """A jam reported between attempts keeps the command from being written again."""
+    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:8f")
+    push_lock._lock_state = _known_state(LockStatus.UNLOCKED)
+    attempts = 0
+    connects = 0
+
+    async def force_lock(write_success_callback, result_callback):
+        nonlocal attempts
+        attempts += 1
+        write_success_callback()
+        raise DisconnectedError("dropped after the write")
+
+    mock_lock = MagicMock()
+    mock_lock.force_lock = force_lock
+
+    def report_a_jam(*_: Any) -> None:
+        push_lock._update_any_state([LockStatus.JAMMED])
+
+    async def connect() -> MagicMock:
+        nonlocal connects
+        connects += 1
+        if connects == 2 and not jam_in_backoff:
+            report_a_jam()
+        return mock_lock
+
+    with (
+        patch.object(push_lock, "_ensure_connected", connect),
+        patch(
+            "yalexs_ble.push.asyncio.sleep",
+            AsyncMock(side_effect=report_a_jam if jam_in_backoff else None),
+        ),
+        pytest.raises(OperationIncompleteError),
+    ):
+        await push_lock.lock()
+
+    assert connects == 2
+    assert attempts == 1
+    assert push_lock.lock_status is LockStatus.JAMMED
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("issued_after", "displayed", "hold_stands"),
     [(3.0, LockStatus.JAMMED, True), (6.0, LockStatus.LOCKED, False)],
@@ -11972,6 +12057,29 @@ async def test_a_canceled_close_whose_caller_was_canceled_logs_nothing(
     assert all(task.cancelled() for task in left_running)
     assert loop_errors == []
     assert [r for r in caplog.records if r.levelno > logging.DEBUG] == []
+
+
+@pytest.mark.asyncio
+async def test_a_close_canceled_while_its_caller_waits_ends_the_caller_canceled() -> (
+    None
+):
+    """A close canceled while its caller waits on it ends the caller canceled."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EF:19", always_connected=False)
+    entered = asyncio.Event()
+
+    async def disconnect() -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    push_lock._client = MagicMock(spec=Lock, disconnect=disconnect)
+    caller = asyncio.create_task(push_lock._close_client())
+    await asyncio.wait_for(entered.wait(), 1)
+    [close] = _PENDING_CLOSES.pending(push_lock.address)
+    close.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(caller, 1)
+    assert close.cancelled()
 
 
 @pytest.mark.asyncio
