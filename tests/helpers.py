@@ -34,8 +34,7 @@ def unity_frame(opcode: int, parameter: int, value: int, error: int = 0) -> byte
     frame[0x00] = 0xBB
     frame[0x01] = opcode
     frame[0x04:0x07] = bytes((parameter, value, error))
-    frame[0x03] = _simple_checksum(frame)
-    return bytes(frame)
+    return checksummed(frame)
 
 
 def with_checksum(hex_str: str) -> bytes:
