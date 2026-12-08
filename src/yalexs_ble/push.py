@@ -67,6 +67,7 @@ from .session import (
 )
 from .util import (
     _exc_cause,
+    _exc_type_and_cause,
     asyncio_timeout,
     encode_keycode_pin,
     is_disconnected_error,
@@ -213,7 +214,8 @@ ACTIVITY_LOG_POLL_FAILURE_THRESHOLD = 3
 # How long the count poll stands down once the threshold is reached (24 hours).
 ACTIVITY_LOG_POLL_FAILURE_BACKOFF = 86400
 
-# Failed drains in a row before the drain backs off for FAILURE_BACKOFF seconds.
+# Failed drains in a row before the drain backs off for
+# ACTIVITY_DRAIN_FAILURE_BACKOFF seconds.
 ACTIVITY_DRAIN_FAILURE_THRESHOLD = 3
 ACTIVITY_DRAIN_FAILURE_BACKOFF = 3600
 # GetLog reads allowed without a clean GetLogError, counted from the last one;
@@ -495,9 +497,34 @@ def _securing_display(state: LockState) -> _Display:
     return _Display(LockStatus.LOCKING, LockStatus.LOCKING)
 
 
-def _session_write_failed(lock: Lock) -> bool:
-    """Return whether a write on the lock's session has failed."""
-    return lock.session is not None and lock.session.write_failed
+class _RequestHold:
+    """The end time before which a request is not sent again."""
+
+    def __init__(self, cooldown: float) -> None:
+        self._cooldown = cooldown
+        self.until = NEVER_TIME
+
+    def skips(self, now: float, name: str, what: str) -> bool:
+        """Return True while the hold runs, logging the skip at debug."""
+        if now >= self.until:
+            return False
+        _LOGGER.debug(
+            "%s: Skipping %s request; not asking again for %d seconds",
+            name,
+            what,
+            self.until - now,
+        )
+        return True
+
+    def hold(self, now: float, name: str, what: str) -> None:
+        """Hold the request off for the cooldown from now, logged at info."""
+        _LOGGER.info(
+            "%s: %s request timed out; not asking again for %d seconds",
+            name,
+            what.capitalize(),
+            self._cooldown,
+        )
+        self.until = now + self._cooldown
 
 
 @dataclass(frozen=True)
@@ -616,10 +643,8 @@ class PushLock:
         self._init_options(always_connected)
         self._configure_report: ConfigureReport | None = None
         self._slow_params_set = False
-        # Earliest next battery poll attempt (cooldown)
-        self._earliest_battery_attempt_time = NEVER_TIME
-        # Earliest next door status request after a timeout (cooldown).
-        self._earliest_door_status_attempt_time = NEVER_TIME
+        self._battery_hold = _RequestHold(BATTERY_TIMEOUT_COOLDOWN)
+        self._door_status_hold = _RequestHold(DOOR_STATUS_TIMEOUT_COOLDOWN)
         # Scheduled battery refresh time (in always_connected mode)
         self._next_battery_refresh_time = NEVER_TIME
         # Earliest next combined lock and door status poll.
@@ -1106,26 +1131,22 @@ class PushLock:
         """Close the link of the Lock held in _client, if one is held."""
         client = self._client
         self._client = None
-        if client:
-            _LOGGER.debug("%s: Disconnecting", self.name)
-            await self._close(client)
-            _LOGGER.debug("%s: Disconnect ended", self.name)
-
-    async def _close(self, lock: Lock) -> None:
-        """Disconnect lock on its own task, which a canceled caller leaves running."""
-        close = self.loop.create_task(self._close_or_give_up(lock))
+        if not client:
+            return
+        _LOGGER.debug("%s: Disconnecting", self.name)
+        # The close runs on its own task, which a canceled caller leaves running.
+        close = self.loop.create_task(self._close_or_give_up(client))
         _PENDING_CLOSES.record(self.address, close)
         caller = asyncio.current_task()
         assert caller is not None  # nosec
-        if caller.cancelling():
-            close.add_done_callback(self._log_close_error)
-            raise asyncio.CancelledError
         try:
-            await asyncio.wait((close,))
+            if caller.cancelling():
+                raise asyncio.CancelledError  # noqa: TRY301
+            await asyncio.shield(close)
         except asyncio.CancelledError:
             close.add_done_callback(self._log_close_error)
             raise
-        close.result()
+        _LOGGER.debug("%s: Disconnect ended", self.name)
 
     async def _close_or_give_up(self, lock: Lock) -> None:
         """Disconnect lock, giving up after CLOSE_LIMIT seconds."""
@@ -1155,11 +1176,11 @@ class PushLock:
         if not close.cancelled() and (exc := close.exception()) is not None:
             _LOGGER.error("%s: Disconnect raised", self.name, exc_info=exc)
 
-    async def _wait_for_closes(self) -> None:
-        """Wait for every running link close of the address."""
-        if pending := _PENDING_CLOSES.pending(self.address):
+    async def _wait_for(self, tasks: _PendingTasks, what: str) -> None:
+        """Wait for every running task of the address in tasks to end."""
+        if pending := tasks.pending(self.address):
             _LOGGER.debug(
-                "%s: Waiting for the running link closes of the address", self.name
+                "%s: Waiting for the running %s of the address", self.name, what
             )
             await asyncio.wait(pending)
 
@@ -1189,7 +1210,7 @@ class PushLock:
                 self._reset_disconnect_timer()
                 return self._client
             await self._close_client()
-            await self._wait_for_closes()
+            await self._wait_for(_PENDING_CLOSES, "link closes")
             self._client = self._get_lock_instance()
             max_attempts = 1 if self._first_update_future else MAX_CONNECT_ATTEMPTS
             try:
@@ -1564,7 +1585,7 @@ class PushLock:
         validate_rtc_timestamp(timestamp)
         return await self._run_on_lock("set_rtc", lambda lock: lock.set_rtc(timestamp))
 
-    async def set_timezone_info(self, payload: bytes) -> bytes:
+    async def set_timezone_info(self, payload: bytes | bytearray) -> bytes:
         """Send the lock's time zone and return the lock's reply.
 
         payload is bytes 4 to 15 of the TimeZone_Info frame, passed through.
@@ -1619,9 +1640,8 @@ class PushLock:
                     f"{self.name}: lock did not answer {name}"
                 ) from outcome
         except Exception as err:
-            detail = f": {err}" if str(err) else ""
             _LOGGER.debug(
-                "%s: %s failed: %s%s", self.name, name, type(err).__name__, detail
+                "%s: %s failed: %s", self.name, name, _exc_type_and_cause(err)
             )
             raise
         return outcome
@@ -1720,9 +1740,7 @@ class PushLock:
                 # A refused reading must not suppress the next battery poll,
                 # which waits out the cooldown while battery_reporting is True.
                 self._seen_this_session.discard(BatteryState)
-                self._earliest_battery_attempt_time = (
-                    time.monotonic() + BATTERY_TIMEOUT_COOLDOWN
-                )
+                self._battery_hold.until = time.monotonic() + BATTERY_TIMEOUT_COOLDOWN
                 _LOGGER.warning(
                     "%s: Battery voltage is impossible: %s",
                     self.name,
@@ -1790,12 +1808,11 @@ class PushLock:
     async def validate(self) -> None:
         """Validate the lock credentials by running an update."""
         _LOGGER.debug("%s: Starting validate", self.name)
-        await self._wait_for_teardowns()
+        await self._wait_for(_PENDING_TEARDOWNS, "teardowns")
         try:
             await self._update()
         finally:
             if not self._running:
-                self._cancel_disconnect_timer()
                 await self._execute_disconnect_logging_errors()
         self._clear_reconnect_backoff()
         _LOGGER.debug("%s: Finished validate", self.name)
@@ -1823,12 +1840,7 @@ class PushLock:
         now = time.monotonic()
         # Skip while in cooldown, after a read the lock did not answer or a
         # reading that was thrown away.
-        if now < self._earliest_battery_attempt_time:
-            _LOGGER.debug(
-                "%s: Skipping battery request; not asking again for %d seconds",
-                self.name,
-                self._earliest_battery_attempt_time - now,
-            )
+        if self._battery_hold.skips(now, self.name, "battery"):
             return False
 
         # Periodic refresh: evict BatteryState once its deadline has passed.
@@ -1848,14 +1860,9 @@ class PushLock:
         except TimeoutError:
             # The hold is for a request the lock received and did not answer, and a
             # write that did not return ends the link, so its timeout is raised.
-            if _session_write_failed(lock):
+            if lock._session_write_failed:
                 raise
-            _LOGGER.info(
-                "%s: Battery request timed out; not asking again for %d seconds",
-                self.name,
-                BATTERY_TIMEOUT_COOLDOWN,
-            )
-            self._earliest_battery_attempt_time = now + BATTERY_TIMEOUT_COOLDOWN
+            self._battery_hold.hold(now, self.name, "battery")
             return False
         except BleakError as err:
             _LOGGER.debug(
@@ -1914,26 +1921,16 @@ class PushLock:
         ):
             return False
         now = time.monotonic()
-        if now < self._earliest_door_status_attempt_time:
-            _LOGGER.debug(
-                "%s: Skipping door status request; not asking again for %d seconds",
-                self.name,
-                self._earliest_door_status_attempt_time - now,
-            )
+        if self._door_status_hold.skips(now, self.name, "door status"):
             return False
         try:
             await lock.door_status()
         except TimeoutError:
             # The hold is for a request the lock received and did not answer, and a
             # write that did not return ends the link, so its timeout is raised.
-            if _session_write_failed(lock):
+            if lock._session_write_failed:
                 raise
-            _LOGGER.info(
-                "%s: Door status request timed out; not asking again for %d seconds",
-                self.name,
-                DOOR_STATUS_TIMEOUT_COOLDOWN,
-            )
-            self._earliest_door_status_attempt_time = now + DOOR_STATUS_TIMEOUT_COOLDOWN
+            self._door_status_hold.hold(now, self.name, "door status")
             return False
         self._record_auth_success()
         return True
@@ -1984,7 +1981,7 @@ class PushLock:
             )
             raise
         except RETRYABLE_EXCEPTIONS as err:
-            if isinstance(err, TimeoutError) and not _session_write_failed(lock):
+            if isinstance(err, TimeoutError) and not lock._session_write_failed:
                 self._activity_log_poll_failed("timed out", now)
                 return False
             # Not counted, since activity_count is opt-in and a lock whose link fails on
@@ -2046,11 +2043,11 @@ class PushLock:
             await lock.lock_status()
             self._record_auth_success()
             return
-        link_was_up = lock.is_connected and not _session_write_failed(lock)
+        link_was_up = lock.is_connected and not lock._session_write_failed
         try:
             await lock.lock_and_door_status()
         except TimeoutError:
-            if _session_write_failed(lock):
+            if lock._session_write_failed:
                 # A write that does not return ends the link, so the poll counts as
                 # a drop, with no lock-only poll.
                 self._count_unanswered_combined_status_poll()
@@ -2066,13 +2063,11 @@ class PushLock:
             _LOGGER.debug(
                 "%s: Combined status poll failed with %s",
                 self.name,
-                type(err).__name__,
+                _exc_type_and_cause(err),
             )
             # A poll on a link already down, or one the session refuses after a
             # failed write, says nothing about the combined subtype.
-            if link_was_up and (
-                isinstance(err, DisconnectedError) or is_disconnected_error(err)
-            ):
+            if link_was_up and isinstance(err, DisconnectedError):
                 self._count_unanswered_combined_status_poll()
             raise
         else:
@@ -2181,10 +2176,6 @@ class PushLock:
             and time.monotonic() >= self._earliest_activity_drain_time
         )
 
-    def _activity_drain_window_open(self, started: float) -> bool:
-        """True for a read started before the drain window's end."""
-        return started < self._activity_drain_window_end
-
     def _owe_activity_drain(self) -> None:
         """Mark the activity log for a drain and start the drain task if one is due."""
         self._activity_drain_pending = True
@@ -2275,14 +2266,11 @@ class PushLock:
             if isinstance(first, int):
                 _LOGGER.info("%s: Activity log unread count: %d", self.name, first)
                 self._backlog_remaining = first
-                ended = await self._deliver_activity_log(
-                    await self._read_for_activity_drain(_get_log),
-                    first + ACTIVITY_DRAIN_MARGIN,
-                )
+                budget = first + ACTIVITY_DRAIN_MARGIN
+                delivered = await self._read_for_activity_drain(_get_log)
             else:
-                ended = await self._deliver_activity_log(
-                    (first, started), ACTIVITY_DRAIN_MARGIN
-                )
+                budget, delivered = ACTIVITY_DRAIN_MARGIN, (first, started)
+            ended = await self._deliver_activity_log(delivered, budget)
         except _ActivityDrainReadError:
             return False
         finally:
@@ -2350,7 +2338,7 @@ class PushLock:
                 finally:
                     warning.cancel()
             if end:
-                if not self._activity_drain_window_open(started):
+                if started >= self._activity_drain_window_end:
                     return True
                 budget, replies = ACTIVITY_DRAIN_MARGIN, 0
             elif replies == budget:
@@ -2587,7 +2575,7 @@ class PushLock:
 
     async def start(self) -> Callable[[], None]:
         """Start watching for updates once the address's running teardowns end."""
-        await self._wait_for_teardowns()
+        await self._wait_for(_PENDING_TEARDOWNS, "teardowns")
         _LOGGER.debug("Waiting for advertisement callbacks for %s", self.name)
         if self._running:
             raise RuntimeError("Already running")
@@ -2599,14 +2587,6 @@ class PushLock:
             self._schedule_future_update_with_debounce(ADV_UPDATE_COALESCE_SECONDS)
 
         return self._cancel
-
-    async def _wait_for_teardowns(self) -> None:
-        """Wait for every running teardown of the address to end."""
-        if teardowns := _PENDING_TEARDOWNS.pending(self.address):
-            _LOGGER.debug(
-                "%s: Waiting for the running teardowns of the address", self.name
-            )
-            await asyncio.wait(teardowns)
 
     def _cancel(self) -> None:
         self._running = False
