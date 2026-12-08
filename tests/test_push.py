@@ -7883,9 +7883,7 @@ async def test_a_unity_parameter_command_returns_the_value_in_the_reply(
     """The call returns the value the reply holds for the parameter."""
     push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:43")
     answers = {(answer[0x01], answer[0x04]): answer}
-    _answer_writes(
-        session, client, lambda command: answers.get((command[0x01], command[0x04]))
-    )
+    _answer_writes(session, client, _answer_by_opcode_and_byte_4(answers))
 
     with patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)):
         assert await getattr(push_lock, method)(*args) == returned
@@ -7915,9 +7913,7 @@ async def test_a_unity_parameter_error_byte_raises_unity_parameter_error(
     answers = {
         (opcode.value, parameter): unity_frame(opcode.value, parameter, 0, error=error)
     }
-    written = _answer_writes(
-        session, client, lambda command: answers.get((command[0x01], command[0x04]))
-    )
+    written = _answer_writes(session, client, _answer_by_opcode_and_byte_4(answers))
 
     with (
         caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
