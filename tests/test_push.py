@@ -8830,9 +8830,7 @@ async def test_update_sends_no_settings_command(
     assert push_lock.lock_status is LockStatus.LOCKED
 
 
-def _status_answer(command: bytes) -> bytes | None:
-    """Return the _STATUS_ANSWERS frame for command's bytes 1 and 4."""
-    return _STATUS_ANSWERS.get((command[0x01], command[0x04]))
+_status_answer = _answer_by_opcode_and_byte_4(_STATUS_ANSWERS)
 
 
 _CLOCK_TIME_BYTE_4 = CLOCK_WRITE_TIME & 0xFF
