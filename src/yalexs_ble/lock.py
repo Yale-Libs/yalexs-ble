@@ -927,9 +927,13 @@ class Lock:
         """
         validate_parameter_id(parameter)
         _LOGGER.debug("%s: Reading Unity parameter 0x%02X", self.name, parameter)
-        assert self.session is not None  # nosec
-        command = self.session.build_operation_command(Commands.GETUNITY, parameter)
-        value = await self._send_unity_command(command, "get_unity_parameter")
+        response = await self._execute_command(
+            Commands.GETUNITY,
+            parameter,
+            "get_unity_parameter",
+            _parameter_response_matcher(Commands.GETUNITY.value, parameter),
+        )
+        value = self._unity_reply_value(response, "get_unity_parameter", parameter)
         _LOGGER.debug(
             "%s: Unity parameter 0x%02X reads 0x%02X", self.name, parameter, value
         )
@@ -949,7 +953,12 @@ class Lock:
         assert self.session is not None  # nosec
         command = self.session.build_operation_command(Commands.SETUNITY, parameter)
         command[0x05] = value
-        answered = await self._send_unity_command(command, "set_unity_parameter")
+        response = await self.session.execute(
+            command,
+            "set_unity_parameter",
+            _parameter_response_matcher(Commands.SETUNITY.value, parameter),
+        )
+        answered = self._unity_reply_value(response, "set_unity_parameter", parameter)
         _LOGGER.debug(
             "%s: Unity parameter 0x%02X write answered with 0x%02X",
             self.name,
@@ -958,15 +967,10 @@ class Lock:
         )
         return answered
 
-    async def _send_unity_command(self, command: bytearray, command_name: str) -> int:
-        """Send a GetUnity or SetUnity command for entry 0; return the reply's value."""
-        assert self.session is not None  # nosec
-        parameter = command[0x04]
-        response = await self.session.execute(
-            command,
-            command_name,
-            _parameter_response_matcher(command[0x01], parameter),
-        )
+    def _unity_reply_value(
+        self, response: bytes, command_name: str, parameter: int
+    ) -> int:
+        """Return the value in a Unity reply's entry 0, or raise on its error byte."""
         if error := response[0x06]:
             raise UnityParameterError(command_name, parameter, error)
         return response[0x05]

@@ -17,11 +17,15 @@ from bleak_retry_connector import BleakNotFoundError
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 import yalexs_ble
-from tests.helpers import PARAMETER_BAD_ARGUMENTS, bb_frame
+from tests.helpers import (
+    PARAMETER_BAD_ARGUMENTS,
+    UNITY_PARAMETER_BAD_ARGUMENTS,
+    bb_frame,
+    unity_frame,
+)
 from yalexs_ble.activity_log import LogRecord
 from yalexs_ble.const import (
     ASSA_ABLOY_MFR_ID,
-    RESPONSE_FRAME_LEN,
     YALE_MFR_ID,
     AuthState,
     BatteryState,
@@ -7426,16 +7430,6 @@ async def test_an_op_response_the_lock_parses_holds_the_next_read_off():
     assert push_lock._earliest_update_time >= before + LOCK_STALE_STATE_DEBOUNCE_DELAY
 
 
-def _unity_answer(opcode: int, parameter: int, value: int, error: int = 0) -> bytes:
-    """Build a 0xBB Unity reply with entry 0 set and entries 1 to 3 zero."""
-    frame = bytearray(RESPONSE_FRAME_LEN)
-    frame[0x00] = 0xBB
-    frame[0x01] = opcode
-    frame[0x04:0x07] = bytes((parameter, value, error))
-    frame[0x03] = _simple_checksum(frame)
-    return bytes(frame)
-
-
 # The battery answer holds 5.241 V, above the 3.0 V floor in _update_any_state.
 _STATUS_ANSWERS = {
     (Commands.GETSTATUS.value, subtype.value): bb_frame(
@@ -7510,7 +7504,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
             for opcode in (Commands.READSETTING.value, Commands.WRITESETTING.value)
         },
         **{
-            (opcode, 0x0D): _unity_answer(opcode, 0x0D, 0xFF)
+            (opcode, 0x0D): unity_frame(opcode, 0x0D, 0xFF)
             for opcode in (Commands.GETUNITY.value, Commands.SETUNITY.value)
         },
     }
@@ -7564,7 +7558,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
             "set_unity_parameter",
             (0x0D, 0xFF),
             Commands.SETUNITY,
-            _unity_answer(Commands.SETUNITY.value, 0x0D, 0xFF),
+            unity_frame(Commands.SETUNITY.value, 0x0D, 0xFF),
             0xFF,
             id="answered-unity-write",
         ),
@@ -7580,7 +7574,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
             "get_unity_parameter",
             (0x0D,),
             Commands.GETUNITY,
-            _unity_answer(Commands.GETUNITY.value, 0x0D, 0xFF),
+            unity_frame(Commands.GETUNITY.value, 0x0D, 0xFF),
             0xFF,
             id="answered-unity-read",
         ),
@@ -7698,8 +7692,8 @@ async def test_keep_alive_after_an_answered_write_polls_the_lock_status() -> Non
             "set_unity_parameter",
             (0x0D, 0xFF),
             (0x0D, 0x00),
-            _unity_answer(Commands.SETUNITY.value, 0x0D, 0xFF),
-            _unity_answer(Commands.SETUNITY.value, 0x0D, 0x00),
+            unity_frame(Commands.SETUNITY.value, 0x0D, 0xFF),
+            unity_frame(Commands.SETUNITY.value, 0x0D, 0x00),
             0xFF,
             id="unity-write",
         ),
@@ -7707,8 +7701,8 @@ async def test_keep_alive_after_an_answered_write_polls_the_lock_status() -> Non
             "get_unity_parameter",
             (0x01,),
             (0x01,),
-            _unity_answer(Commands.GETUNITY.value, 0x01, 2),
-            _unity_answer(Commands.GETUNITY.value, 0x01, 3),
+            unity_frame(Commands.GETUNITY.value, 0x01, 2),
+            unity_frame(Commands.GETUNITY.value, 0x01, 3),
             2,
             id="unity-read",
         ),
@@ -7751,69 +7745,7 @@ async def test_push_parameter_late_answer_is_taken_by_the_next_command_it_matche
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("name", "args", "error", "match"),
-    [
-        *PARAMETER_BAD_ARGUMENTS,
-        (
-            "get_unity_parameter",
-            (0x100,),
-            ValueError,
-            "Parameter id is not an unsigned one-byte",
-        ),
-        (
-            "set_unity_parameter",
-            (-1, 2),
-            ValueError,
-            "Parameter id is not an unsigned one-byte",
-        ),
-        (
-            "set_unity_parameter",
-            (0x01, 0x100),
-            ValueError,
-            "value is not an unsigned one-byte",
-        ),
-        (
-            "set_unity_parameter",
-            (0x01, -1),
-            ValueError,
-            "value is not an unsigned one-byte",
-        ),
-        (
-            "get_unity_parameter",
-            (float(0x01),),
-            TypeError,
-            "Parameter id has type float, not int",
-        ),
-        (
-            "get_unity_parameter",
-            (True,),
-            TypeError,
-            "Parameter id has type bool, not int",
-        ),
-        (
-            "set_unity_parameter",
-            (float(0x01), 2),
-            TypeError,
-            "Parameter id has type float, not int",
-        ),
-        (
-            "set_unity_parameter",
-            (True, 2),
-            TypeError,
-            "Parameter id has type bool, not int",
-        ),
-        (
-            "set_unity_parameter",
-            (0x01, 2.0),
-            TypeError,
-            "Unity parameter value has type float, not int",
-        ),
-        (
-            "set_unity_parameter",
-            (0x01, True),
-            TypeError,
-            "Unity parameter value has type bool, not int",
-        ),
-    ],
+    [*PARAMETER_BAD_ARGUMENTS, *UNITY_PARAMETER_BAD_ARGUMENTS],
 )
 async def test_push_commands_refuse_a_bad_argument(
     name: str,
@@ -7840,23 +7772,19 @@ async def test_push_commands_refuse_a_bad_argument(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("method", "args", "answer", "command", "returned"),
+    ("method", "args", "answer", "returned"),
     [
         pytest.param(
             "get_unity_parameter",
             (0x01,),
-            _unity_answer(Commands.GETUNITY.value, 0x01, 2),
-            # Constructed GetUnity: id 0x01 in entry 0, entries 1 to 3 zero.
-            "ee3500da0100000000000000000000000200",
+            unity_frame(Commands.GETUNITY.value, 0x01, 2),
             2,
             id="read",
         ),
         pytest.param(
             "set_unity_parameter",
             (0x0D, 0xFF),
-            _unity_answer(Commands.SETUNITY.value, 0x0D, 0xFF),
-            # Constructed SetUnity: id 0x0D and value 0xFF in entry 0.
-            "ee3400d00dff000000000000000000000200",
+            unity_frame(Commands.SETUNITY.value, 0x0D, 0xFF),
             0xFF,
             id="write",
         ),
@@ -7866,13 +7794,12 @@ async def test_a_unity_parameter_command_returns_the_value_in_the_reply(
     method: str,
     args: tuple[int, ...],
     answer: bytes,
-    command: str,
     returned: int,
 ) -> None:
-    """The call sends one entry and returns the value the reply holds for it."""
+    """The call returns the value the reply holds for the parameter."""
     push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:43")
     answers = {(answer[0x01], answer[0x04]): answer}
-    written = _answer_writes(
+    _answer_writes(
         session, client, lambda command: answers.get((command[0x01], command[0x04]))
     )
 
@@ -7880,7 +7807,6 @@ async def test_a_unity_parameter_command_returns_the_value_in_the_reply(
         assert await getattr(push_lock, method)(*args) == returned
 
     push_lock._running = False
-    assert written == [bytes.fromhex(command)]
 
 
 @pytest.mark.asyncio
@@ -7903,9 +7829,7 @@ async def test_a_unity_parameter_error_byte_raises_unity_parameter_error(
     push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:44")
     parameter = args[0]
     answers = {
-        (opcode.value, parameter): _unity_answer(
-            opcode.value, parameter, 0, error=error
-        )
+        (opcode.value, parameter): unity_frame(opcode.value, parameter, 0, error=error)
     }
     written = _answer_writes(
         session, client, lambda command: answers.get((command[0x01], command[0x04]))
@@ -7923,7 +7847,6 @@ async def test_a_unity_parameter_error_byte_raises_unity_parameter_error(
     assert raised.value.parameter == parameter
     assert raised.value.error == error
     message = f"Lock reported error 0x{error:02X} for Unity parameter 0x{parameter:02X}"
-    assert str(raised.value) == message
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert warnings == [
         f"Test Lock: {method} 0x{parameter:02X} failed: UnityParameterError: {message}"

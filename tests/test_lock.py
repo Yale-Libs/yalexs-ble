@@ -10,7 +10,12 @@ from bleak_retry_connector import BLEDevice
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 import yalexs_ble
-from tests.helpers import PARAMETER_BAD_ARGUMENTS, bb_frame
+from tests.helpers import (
+    PARAMETER_BAD_ARGUMENTS,
+    UNITY_PARAMETER_BAD_ARGUMENTS,
+    bb_frame,
+    unity_frame,
+)
 from yalexs_ble import util
 from yalexs_ble.const import (
     FIRMWARE_REVISION_CHARACTERISTIC,
@@ -1773,16 +1778,6 @@ def test_op_response_callback_fires_on_op_responses_not_acks() -> None:
     assert op_calls == [1, 1]
 
 
-def _unity_frame(opcode: int, parameter: int, value: int) -> bytes:
-    """Build the 0xBB Unity reply with entry 0 set and entries 1 to 3 zero."""
-    frame = bytearray(RESPONSE_FRAME_LEN)
-    frame[0x00] = 0xBB
-    frame[0x01] = opcode
-    frame[0x04:0x07] = bytes((parameter, value, 0))
-    frame[0x03] = _simple_checksum(frame)
-    return bytes(frame)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("method", "args", "frames", "value", "states"),
@@ -1860,7 +1855,7 @@ def _unity_frame(opcode: int, parameter: int, value: int) -> bytes:
         pytest.param(
             "get_unity_parameter",
             (0x01,),
-            [_unity_frame(Commands.GETUNITY.value, 0x01, value=2)],
+            [unity_frame(Commands.GETUNITY.value, 0x01, value=2)],
             2,
             [],
             id="unity-read-lone-answer",
@@ -1868,7 +1863,7 @@ def _unity_frame(opcode: int, parameter: int, value: int) -> bytes:
         pytest.param(
             "get_unity_parameter",
             (0x01,),
-            [UNITY_READ_ACK, _unity_frame(Commands.GETUNITY.value, 0x01, value=2)],
+            [UNITY_READ_ACK, unity_frame(Commands.GETUNITY.value, 0x01, value=2)],
             2,
             [],
             id="unity-read-ack-then-answer",
@@ -1878,7 +1873,7 @@ def _unity_frame(opcode: int, parameter: int, value: int) -> bytes:
             (0x01, 0x02),
             [
                 UNITY_WRITE_ACK,
-                _unity_frame(Commands.SETUNITY.value, 0x01, value=5),
+                unity_frame(Commands.SETUNITY.value, 0x01, value=5),
             ],
             5,
             [],
@@ -1888,8 +1883,8 @@ def _unity_frame(opcode: int, parameter: int, value: int) -> bytes:
             "get_unity_parameter",
             (0x01,),
             [
-                _unity_frame(Commands.GETUNITY.value, 0x08, value=1),
-                _unity_frame(Commands.GETUNITY.value, 0x01, value=2),
+                unity_frame(Commands.GETUNITY.value, 0x08, value=1),
+                unity_frame(Commands.GETUNITY.value, 0x01, value=2),
             ],
             2,
             [],
@@ -1899,8 +1894,8 @@ def _unity_frame(opcode: int, parameter: int, value: int) -> bytes:
             "get_unity_parameter",
             (0x01,),
             [
-                _unity_frame(Commands.SETUNITY.value, 0x01, value=5),
-                _unity_frame(Commands.GETUNITY.value, 0x01, value=2),
+                unity_frame(Commands.SETUNITY.value, 0x01, value=5),
+                unity_frame(Commands.GETUNITY.value, 0x01, value=2),
             ],
             2,
             [],
@@ -1909,7 +1904,7 @@ def _unity_frame(opcode: int, parameter: int, value: int) -> bytes:
         pytest.param(
             "set_unity_parameter",
             (0x0D, 0xFF),
-            [_unity_frame(Commands.SETUNITY.value, 0x0D, value=0xFF)],
+            [unity_frame(Commands.SETUNITY.value, 0x0D, value=0xFF)],
             0xFF,
             [],
             id="unity-write-lone-answer",
@@ -1966,88 +1961,45 @@ async def test_set_parameter_writes_the_value_little_endian_and_returns_the_answ
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("method", "args", "error", "match"),
+    ("method", "args", "answer", "command"),
     [
-        *PARAMETER_BAD_ARGUMENTS,
-        (
+        pytest.param(
             "get_unity_parameter",
-            (-1,),
-            ValueError,
-            "Parameter id is not an unsigned one-byte",
+            (0x01,),
+            unity_frame(Commands.GETUNITY.value, 0x01, 2),
+            # Constructed GetUnity: id 0x01 in entry 0, entries 1 to 3 zero.
+            "ee3500da0100000000000000000000000200",
+            id="read",
         ),
-        (
-            "get_unity_parameter",
-            (0x100,),
-            ValueError,
-            "Parameter id is not an unsigned one-byte",
-        ),
-        (
+        pytest.param(
             "set_unity_parameter",
-            (-1, 2),
-            ValueError,
-            "Parameter id is not an unsigned one-byte",
-        ),
-        (
-            "set_unity_parameter",
-            (0x100, 2),
-            ValueError,
-            "Parameter id is not an unsigned one-byte",
-        ),
-        (
-            "set_unity_parameter",
-            (0x01, -1),
-            ValueError,
-            "value is not an unsigned one-byte",
-        ),
-        (
-            "set_unity_parameter",
-            (0x01, 0x100),
-            ValueError,
-            "value is not an unsigned one-byte",
-        ),
-        (
-            "get_unity_parameter",
-            (float(0x01),),
-            TypeError,
-            "Parameter id has type float, not int",
-        ),
-        (
-            "get_unity_parameter",
-            (True,),
-            TypeError,
-            "Parameter id has type bool, not int",
-        ),
-        (
-            "set_unity_parameter",
-            (float(0x01), 2),
-            TypeError,
-            "Parameter id has type float, not int",
-        ),
-        (
-            "set_unity_parameter",
-            (True, 2),
-            TypeError,
-            "Parameter id has type bool, not int",
-        ),
-        (
-            "set_unity_parameter",
-            (0x01, 2.0),
-            TypeError,
-            "Unity parameter value has type float, not int",
-        ),
-        (
-            "set_unity_parameter",
-            (0x01, True),
-            TypeError,
-            "Unity parameter value has type bool, not int",
-        ),
-        (
-            "set_unity_parameter",
-            (0x01, float(0x100)),
-            TypeError,
-            "Unity parameter value has type float, not int",
+            (0x0D, 0xFF),
+            unity_frame(Commands.SETUNITY.value, 0x0D, 0xFF),
+            # Constructed SetUnity: id 0x0D and value 0xFF in entry 0.
+            "ee3400d00dff000000000000000000000200",
+            id="write",
         ),
     ],
+)
+async def test_a_unity_parameter_command_writes_one_entry(
+    method: str, args: tuple[int, ...], answer: bytes, command: str
+) -> None:
+    """The frame holds the id, and on a write the value, in entry 0."""
+    lock, session = _connected_lock()
+    session.client.write_gatt_char = _answered_by(session, answer)
+
+    await getattr(lock, method)(*args)
+
+    (written,) = (
+        call.args[1] for call in session.client.write_gatt_char.await_args_list
+    )
+    assert written == bytes.fromhex(command)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "args", "error", "match"),
+    [*PARAMETER_BAD_ARGUMENTS, *UNITY_PARAMETER_BAD_ARGUMENTS],
 )
 async def test_commands_refuse_a_bad_argument_and_write_nothing(
     method: str,
