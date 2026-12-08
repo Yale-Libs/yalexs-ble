@@ -104,6 +104,48 @@ async def test_execute_without_matcher_takes_first_valid_frame() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_first_prepare_runs_with_the_write_lock_held() -> None:
+    """The first prepare of execute_timed runs with the session's write lock held."""
+    session = _make_session([])
+    lock_held: list[bool] = []
+
+    async def prepare(_command: bytearray) -> None:
+        lock_held.append(session._lock.locked())
+
+    async def deliver(*_args: object, **_kwargs: object) -> None:
+        session._notify(0, bytearray(READ_ACK))
+
+    session.client.write_gatt_char = AsyncMock(side_effect=deliver)
+    await session.execute_timed(bytearray(18), "sync_rtc", prepare=prepare)
+
+    assert lock_held == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_link_drop_during_the_first_prepare_raises_disconnected_at_once() -> (
+    None
+):
+    """A link drop during the first prepare raises DisconnectedError, unwritten."""
+    session = _make_session([])
+    session.client.write_gatt_char = AsyncMock()
+    preparing = asyncio.Event()
+
+    async def prepare(_command: bytearray) -> None:
+        preparing.set()
+        await asyncio.Event().wait()
+
+    call = asyncio.create_task(
+        session.execute_timed(bytearray(18), "sync_rtc", prepare=prepare)
+    )
+    await preparing.wait()
+    _fire_disconnect(session)
+
+    with pytest.raises(DisconnectedError):
+        await asyncio.wait_for(call, 1)
+    session.client.write_gatt_char.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_the_answering_frame_reaches_the_callback_before_the_wait() -> None:
     """The frame answering a command is applied before the wait it resolves.
 

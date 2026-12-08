@@ -2745,6 +2745,35 @@ async def test_a_reply_before_the_re_send_is_written_completes_the_sync_rtc(
 
 
 @pytest.mark.asyncio
+async def test_a_reply_during_the_first_wait_for_the_moment_does_not_answer_the_write(
+    host_clock: HostClock,
+) -> None:
+    """A SetRTC reply arriving before the first write does not answer that write."""
+    lock, session = _connected_lock()
+    host_clock.now = 1000.3
+    host_clock.due.append(
+        (1000.6, lambda: session._notify(0, bytearray(CLOCK_WRITE_ACK)))
+    )
+    writes: list[float] = []
+
+    async def write_gatt_char(_char: object, _frame: bytes, _response: bool) -> None:
+        writes.append(host_clock.now)
+        host_clock.advance(0.35)
+        session._notify(0, bytearray(CLOCK_WRITE_ACK))
+
+    session.client.write_gatt_char = write_gatt_char
+
+    rtc_write = await lock.sync_rtc()
+
+    assert writes == [pytest.approx(1001.0)]
+    assert rtc_write.second == 1001
+    assert (
+        rtc_write.times.request_written,
+        rtc_write.times.reply_received,
+    ) == pytest.approx((1001.0, 1001.35))
+
+
+@pytest.mark.asyncio
 async def test_an_attempt_ended_during_its_wait_for_the_moment_writes_nothing(
     host_clock: HostClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:

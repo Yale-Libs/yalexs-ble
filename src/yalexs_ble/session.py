@@ -410,6 +410,8 @@ class Session:
         frame = command
         if prepare is None:
             self._encrypt_command(command, command_name)
+        else:
+            await prepare(command)
 
         future: asyncio.Future[bytes] | None = None
         try:
@@ -430,6 +432,7 @@ class Session:
                                 # A copy is encrypted, so the command keeps the
                                 # unencrypted bytes that a re-send's prepare starts
                                 # from and the caller reads.
+                                self._write_checksum(command)
                                 frame = bytearray(command)
                                 self._encrypt_command(frame, command_name)
                             _LOGGER.debug(
@@ -659,7 +662,6 @@ class Session:
         if answer.done():
             return
         prepared.result()
-        self._write_checksum(filled)
         command[:] = filled
 
     def _raise_for_bleak_error(self, err: BleakError) -> None:
@@ -672,19 +674,9 @@ class Session:
             raise DisconnectedError(f"{self.name}: {err}") from err
 
     @contextlib.asynccontextmanager
-    async def _command_scope(
-        self,
-        command: bytearray,
-        *,
-        prepare: Callable[[bytearray], Awaitable[None]] | None = None,
-    ) -> AsyncIterator[None]:
-        """Wait out the cooldown, run prepare, and write the checksum.
-
-        The exchange that follows is guarded against a disconnect.
-        """
+    async def _command_scope(self, command: bytearray) -> AsyncIterator[None]:
+        """Prepare a command and guard its exchange against a disconnect."""
         await self._wait_for_cooldown()
-        if prepare is not None:
-            await prepare(command)
         assert self.cipher_encrypt is not None, "Cipher not set"  # nosec
         self._write_checksum(command)
         disconnected_future = asyncio.get_running_loop().create_future()
@@ -728,13 +720,11 @@ class Session:
         prepare, when given, is awaited with the command after the cooldown and
         before its checksum is written, and with a copy of the command before each
         re-send. A command given a prepare is left holding the unencrypted bytes of
-        its last write. The first prepare runs before the session's write lock is
-        taken, so a command holding the write lock at that moment delays the frame
-        past the moment prepare chose. For a command written more than once,
-        request_written is of the last write before the reply.
+        its last write. For a command written more than once, request_written is of
+        the last write before the reply.
         """
         try:
-            async with self._command_scope(command, prepare=prepare):
+            async with self._command_scope(command):
                 return await self._write(
                     command, command_name, response_matcher, prepare
                 )
