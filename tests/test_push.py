@@ -1685,12 +1685,8 @@ async def test_a_failed_attempt_of_a_retried_call_logs_its_cleanup_then_disconne
     """A retried call's failed attempt logs the cleanup line, then disconnects."""
     push_lock, lock = _keycode_push_lock()
     lock.get_keycode = AsyncMock(side_effect=[ResponseError("bad frame"), "135790"])
-    logged_at_the_disconnect: list[tuple[str, int, str]] = []
-    lock.disconnect = AsyncMock(
-        side_effect=lambda: logged_at_the_disconnect.extend(caplog.record_tuples)
-    )
+    lock.disconnect = AsyncMock()
     lock.connect = AsyncMock()
-    push_lock._client = lock
 
     with (
         caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
@@ -1698,12 +1694,16 @@ async def test_a_failed_attempt_of_a_retried_call_logs_its_cleanup_then_disconne
     ):
         assert await push_lock.get_keycode(200) == "135790"
 
-    lock.disconnect.assert_awaited_once()
     assert (
         "yalexs_ble.push",
         logging.DEBUG,
         "Test Lock: Cleaning up after bad frame",
-    ) in logged_at_the_disconnect
+    ) in caplog.record_tuples
+    lock.disconnect.assert_awaited_once()
+    messages = [m for *_, m in caplog.record_tuples]
+    assert messages.index("Test Lock: Cleaning up after bad frame") < messages.index(
+        "Test Lock: Disconnecting"
+    )
 
 
 @pytest.mark.asyncio
@@ -1722,15 +1722,14 @@ async def test_ensure_connected_logs_a_held_connect_lock_then_connects(
         async with push_lock._connect_lock:
             connecting = asyncio.create_task(push_lock._ensure_connected())
             await asyncio.sleep(0)
-            logged_while_held = caplog.record_tuples
+            assert (
+                "yalexs_ble.push",
+                logging.DEBUG,
+                "Test Lock: Connect lock held",
+            ) in caplog.record_tuples
             lock.connect.assert_not_awaited()
         assert await connecting is lock
 
-    assert (
-        "yalexs_ble.push",
-        logging.DEBUG,
-        "Test Lock: Connect lock held",
-    ) in logged_while_held
     lock.connect.assert_awaited_once()
 
 
@@ -8534,6 +8533,7 @@ async def test_a_first_update_whose_retry_connects_logs_nothing_above_debug(
     failing = push_lock._get_lock_instance()
     link = _auto_lock_update_lock(push_lock, AsyncMock())
     link.lock_info = AsyncMock(return_value=TEST_LOCK_INFO)
+    link.disconnect = AsyncMock()
     error = BleakConnectionError("Failed to connect after 1 attempt(s): Disconnected")
     establish = AsyncMock(side_effect=error)
 
@@ -8543,12 +8543,15 @@ async def test_a_first_update_whose_retry_connects_logs_nothing_above_debug(
         patch.object(push_lock, "_get_lock_instance", side_effect=[failing, link]),
         patch("yalexs_ble.push.get_device", AsyncMock(return_value=device)),
     ):
-        await push_lock.start()
+        cancel = await push_lock.start()
         await push_lock.wait_for_first_update(1)
+    cancel()
+    await asyncio.gather(*push_lock._background_tasks)
 
     establish.assert_awaited_once()
     assert establish.await_args_list[0].kwargs["max_attempts"] == 1
     link.connect.assert_awaited_once()
+    link.disconnect.assert_awaited_once()
     assert (
         "yalexs_ble.lock",
         logging.DEBUG,
