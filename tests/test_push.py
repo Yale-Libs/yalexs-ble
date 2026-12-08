@@ -23,6 +23,7 @@ from tests.helpers import (
     CLOCK_TIMESTAMP_BAD_ARGUMENTS,
     CLOCK_WRITE_ACK,
     CLOCK_WRITE_TIME,
+    RTC_FRAME,
     STATUS_TYPE_BAD_ARGUMENTS,
     ZONE_ACK,
     ZONE_PAYLOAD,
@@ -3609,8 +3610,15 @@ async def test_push_lock_keycode_error_propagates_without_retry() -> None:
 
 
 @pytest.mark.asyncio
-async def test_push_lock_keycode_requires_running(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("get_keycode", (1,)),
+        ("get_status", (StatusType.RTC,)),
+    ],
+)
+async def test_push_lock_commands_require_running(
+    method: str, args: tuple[object, ...], caplog: pytest.LogCaptureFixture
 ) -> None:
     push_lock, _ = _keycode_push_lock()
     push_lock._running = False
@@ -3621,7 +3629,7 @@ async def test_push_lock_keycode_requires_running(
         ) as ensure_connected,
         pytest.raises(RuntimeError, match="not running"),
     ):
-        await push_lock.get_keycode(1)
+        await getattr(push_lock, method)(*args)
     ensure_connected.assert_not_awaited()
     assert not caplog.records
 
@@ -3676,7 +3684,17 @@ def _latch_reauth(address: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_push_lock_keycode_timeout_keeps_the_connection(
+@pytest.mark.parametrize(
+    ("method", "args", "name"),
+    [
+        ("set_keycode", (1, "135790"), "set_keycode"),
+        ("get_status", (StatusType.RTC,), "get_status 0x0A"),
+    ],
+)
+async def test_push_lock_command_timeout_keeps_the_connection(
+    method: str,
+    args: tuple[object, ...],
+    name: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     push_lock, lock, _session, client = _keycode_real_session(
@@ -3699,10 +3717,10 @@ async def test_push_lock_keycode_timeout_keeps_the_connection(
             wraps=push_lock._disconnect_with_timer,
         ) as idle_timer,
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.3)),
-        pytest.raises(TimeoutError, match="did not answer set_keycode") as raised,
+        pytest.raises(TimeoutError, match=f"did not answer {name}$") as raised,
     ):
         push_lock._reset_disconnect_timer()
-        await push_lock.set_keycode(1, "135790")
+        await getattr(push_lock, method)(*args)
 
     assert isinstance(raised.value.__cause__, TimeoutError)
     assert push_lock.auth is None
@@ -3713,9 +3731,8 @@ async def test_push_lock_keycode_timeout_keeps_the_connection(
     assert client.write_gatt_char.await_count == 1
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
-    assert (
-        "set_keycode failed: TimeoutError: Test Lock: lock did not answer"
-        in warnings[0].getMessage()
+    assert warnings[0].getMessage() == (
+        f"Test Lock: {name} failed: TimeoutError: Test Lock: lock did not answer {name}"
     )
 
 
@@ -4027,6 +4044,26 @@ def _activity_push_lock(
     return push_lock, mock_lock, received
 
 
+def _answer_writes(
+    session: Session, client: MagicMock, answer: Callable[[bytes], bytes | None]
+) -> list[bytes]:
+    """Keep each written command and notify the frames answer gives for it.
+
+    An answer of several frames is given as their concatenation.
+    """
+    session.cipher_encrypt = MagicMock(update=bytes)
+    written: list[bytes] = []
+
+    async def write(_char: object, command: bytearray, _response: bool) -> None:
+        written.append(bytes(command))
+        frames = answer(bytes(command)) or b""
+        for start in range(0, len(frames), RESPONSE_FRAME_LEN):
+            session._notify(0, bytearray(frames[start : start + RESPONSE_FRAME_LEN]))
+
+    client.write_gatt_char = AsyncMock(side_effect=write)
+    return written
+
+
 def _drain_on_a_real_session(
     push_lock: PushLock, replies: list[bytes]
 ) -> tuple[Lock, list[bytes]]:
@@ -4036,15 +4073,8 @@ def _drain_on_a_real_session(
     """
     _ready_to_drain(push_lock)
     lock, session, client = _lock_on_a_real_session(push_lock)
-    session.cipher_encrypt = MagicMock(update=bytes)
     answers = iter(replies)
-    written: list[bytes] = []
-
-    async def answer(_char: object, command: bytearray, _response: bool) -> None:
-        written.append(bytes(command))
-        session._notify(0, bytearray(next(answers)))
-
-    client.write_gatt_char = AsyncMock(side_effect=answer)
+    written = _answer_writes(session, client, lambda _command: next(answers))
     return lock, written
 
 
@@ -8533,33 +8563,10 @@ _CLOCK_TIME_BYTE_4 = CLOCK_WRITE_TIME & 0xFF
 _HOST_TIME = CLOCK_WRITE_TIME - 0.5
 
 
-def _record_and_answer(
-    session: Session, client: MagicMock, answers: dict[tuple[int, int], bytes]
-) -> list[bytes]:
-    """Record each command written to client and answer it by its bytes 1 and 4.
-
-    An answer of several frames is given as their concatenation.
-    """
-    # Pass-through encryption, so write_gatt_char receives each command unencrypted
-    # and can read its bytes 1 and 4.
-    session.cipher_encrypt = MagicMock(update=bytes)
-    written: list[bytes] = []
-
-    async def write_gatt_char(_char: Any, command: bytearray, _response: bool) -> None:
-        written.append(bytes(command))
-        answer = answers.get((command[0x01], command[0x04]), b"")
-        for start in range(0, len(answer), RESPONSE_FRAME_LEN):
-            session._notify(0, bytearray(answer[start : start + RESPONSE_FRAME_LEN]))
-
-    client.write_gatt_char = AsyncMock(side_effect=write_gatt_char)
-    return written
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("method", "args", "name"),
     [
-        ("get_status", (0x0A,), "get_status 0x0A"),
         ("sync_rtc", (), "sync_rtc"),
         ("set_rtc", (CLOCK_WRITE_TIME,), "set_rtc"),
         ("set_timezone_info", (ZONE_PAYLOAD,), "set_timezone_info"),
@@ -8608,16 +8615,13 @@ async def test_push_answers_without_lock_state_publish_no_state(
     push_lock._lock_state = before
     published: list[LockState] = []
     push_lock.register_callback(lambda state, info, conn: published.append(state))
-    _record_and_answer(
-        session,
-        client,
-        {
-            (Commands.GETSTATUS.value, StatusType.RTC.value): bb_frame(
-                Commands.GETSTATUS.value, StatusType.RTC.value, 1793448000
-            ),
-            (Commands.SETRTC.value, _CLOCK_TIME_BYTE_4): CLOCK_WRITE_ACK,
-            (Commands.TIMEZONE_INFO.value, ZONE_PAYLOAD[0]): ZONE_ACK + ZONE_REPLY,
-        },
+    answers = {
+        (Commands.GETSTATUS.value, StatusType.RTC.value): RTC_FRAME,
+        (Commands.SETRTC.value, _CLOCK_TIME_BYTE_4): CLOCK_WRITE_ACK,
+        (Commands.TIMEZONE_INFO.value, ZONE_PAYLOAD[0]): ZONE_ACK + ZONE_REPLY,
+    }
+    _answer_writes(
+        session, client, lambda command: answers.get((command[0x01], command[0x04]))
     )
 
     with (
@@ -8643,7 +8647,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
             "get_status",
             (StatusType.RTC.value,),
             (Commands.GETSTATUS, StatusType.RTC.value),
-            bb_frame(Commands.GETSTATUS.value, StatusType.RTC.value, 1793448000),
+            RTC_FRAME,
             StatusReply(1793448000, ExchangeTimes(_HOST_TIME, _HOST_TIME)),
             id="status-poll-during-a-cycle",
         ),
@@ -8698,7 +8702,9 @@ async def test_the_cycle_after_a_command_that_moves_no_motor_writes_no_command(
     lock, session, client = _lock_on_a_real_session(push_lock)
     answers = dict(_STATUS_ANSWERS)
     answers[(sent[0].value, sent[1])] = answer
-    written = _record_and_answer(session, client, answers)
+    written = _answer_writes(
+        session, client, lambda command: answers.get((command[0x01], command[0x04]))
+    )
     published: list[LockState] = []
     cycle_connecting = asyncio.Event()
     cycle_released = asyncio.Event()
@@ -8838,13 +8844,19 @@ async def test_push_commands_refuse_a_bad_argument(
     args: tuple[object, ...] | dict[str, object],
     error: type[Exception],
     match: str | None,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A bad argument raises without taking the operation lock."""
-    push_lock, _lock, _session, _client = _keycode_real_session("aa:bb:cc:dd:ee:42")
+    """A bad argument raises before connecting and logs nothing."""
+    push_lock, lock = _keycode_push_lock()
 
-    with pytest.raises(error, match=match):
-        # Held, so a command that took the operation lock would time out here.
-        async with push_lock._operation_lock, asyncio.timeout(1):
-            await call_method(push_lock, name, args)
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+        patch.object(
+            push_lock, "_ensure_connected", AsyncMock(return_value=lock)
+        ) as ensure_connected,
+        pytest.raises(error, match=match),
+    ):
+        await call_method(push_lock, name, args)
 
-    push_lock._running = False
+    ensure_connected.assert_not_awaited()
+    assert not caplog.records

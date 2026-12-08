@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from yalexs_ble.const import RESPONSE_FRAME_LEN
+from yalexs_ble.const import RESPONSE_FRAME_LEN, Commands, StatusType
 from yalexs_ble.util import _simple_checksum
 
 
@@ -19,6 +19,10 @@ def bb_frame(opcode: int, byte_4: int, value: int) -> bytes:
     frame[0x08:0x0C] = value.to_bytes(4, "little")
     frame[0x03] = _simple_checksum(frame)
     return bytes(frame)
+
+
+# Built: an RTC answer holding 2026-10-31 12:00 UTC, 1793448000 s, at byte[8:12].
+RTC_FRAME = bb_frame(Commands.GETSTATUS.value, StatusType.RTC.value, 1793448000)
 
 
 def with_checksum(hex_str: str) -> bytes:
