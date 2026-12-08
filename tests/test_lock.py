@@ -1899,23 +1899,72 @@ async def test_set_parameter_writes_the_value_little_endian_and_returns_the_answ
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("method", "args", "match"),
+    ("method", "args", "error", "match"),
     [
-        ("get_parameter", (-1,), "not an unsigned one-byte value"),
-        ("get_parameter", (0x100,), "not an unsigned one-byte value"),
-        ("set_parameter", (0x100, 30), "not an unsigned one-byte value"),
-        ("set_parameter", (0xB2, -1), "not an unsigned four-byte value"),
-        ("set_parameter", (0xB2, 0x100000000), "not an unsigned four-byte value"),
+        ("get_parameter", (-1,), ValueError, "not an unsigned one-byte value"),
+        ("get_parameter", (0x100,), ValueError, "not an unsigned one-byte value"),
+        ("set_parameter", (0x100, 30), ValueError, "not an unsigned one-byte value"),
+        ("set_parameter", (0xB2, -1), ValueError, "not an unsigned four-byte value"),
+        (
+            "set_parameter",
+            (0xB2, 0x100000000),
+            ValueError,
+            "not an unsigned four-byte value",
+        ),
+        (
+            "get_parameter",
+            (float(0xB2),),
+            TypeError,
+            "Parameter id has type float, not int",
+        ),
+        ("get_parameter", (True,), TypeError, "Parameter id has type bool, not int"),
+        (
+            "set_parameter",
+            (float(0xB2), 30),
+            TypeError,
+            "Parameter id has type float, not int",
+        ),
+        (
+            "set_parameter",
+            (True, 30),
+            TypeError,
+            "Parameter id has type bool, not int",
+        ),
+        (
+            "set_parameter",
+            (0xB2, 30.0),
+            TypeError,
+            "Parameter value has type float, not int",
+        ),
+        (
+            "set_parameter",
+            (0xB2, True),
+            TypeError,
+            "Parameter value has type bool, not int",
+        ),
+        (
+            "get_parameter",
+            (float(0x100),),
+            TypeError,
+            "Parameter id has type float, not int",
+        ),
+        (
+            "set_parameter",
+            (0xB2, float(0x100000000)),
+            TypeError,
+            "Parameter value has type float, not int",
+        ),
     ],
 )
 async def test_parameter_commands_reject_an_argument_the_frame_cannot_hold(
-    method: str, args: tuple[int, ...], match: str
+    method: str, args: tuple[object, ...], error: type[Exception], match: str
 ) -> None:
-    """An argument outside its field raises ValueError and nothing is written."""
+    """An argument the frame cannot hold raises TypeError or ValueError and nothing
+    is written."""
     lock, session = _connected_lock()
     session.client.write_gatt_char = AsyncMock()
 
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(error, match=match):
         await getattr(lock, method)(*args)
 
     session.client.write_gatt_char.assert_not_awaited()
