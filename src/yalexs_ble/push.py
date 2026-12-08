@@ -67,6 +67,7 @@ from .session import (
 )
 from .util import (
     _exc_cause,
+    _exc_type_and_cause,
     asyncio_timeout,
     encode_keycode_pin,
     is_disconnected_error,
@@ -477,9 +478,34 @@ def _securing_display(state: LockState) -> _Display:
     return _Display(LockStatus.LOCKING, LockStatus.LOCKING)
 
 
-def _session_write_failed(lock: Lock) -> bool:
-    """Return whether a write on the lock's session has failed."""
-    return lock.session is not None and lock.session.write_failed
+class _RequestHold:
+    """The end time before which a request is not sent again."""
+
+    def __init__(self, cooldown: float) -> None:
+        self._cooldown = cooldown
+        self.until = NEVER_TIME
+
+    def skips(self, now: float, name: str, what: str) -> bool:
+        """Return True while the hold runs, logging the skip at debug."""
+        if now >= self.until:
+            return False
+        _LOGGER.debug(
+            "%s: Skipping %s request; not asking again for %d seconds",
+            name,
+            what,
+            self.until - now,
+        )
+        return True
+
+    def hold(self, now: float, name: str, what: str) -> None:
+        """Hold the request off for the cooldown from now, logged at info."""
+        _LOGGER.info(
+            "%s: %s request timed out; not asking again for %d seconds",
+            name,
+            what.capitalize(),
+            self._cooldown,
+        )
+        self.until = now + self._cooldown
 
 
 @dataclass(frozen=True)
@@ -598,10 +624,8 @@ class PushLock:
         self._init_options(always_connected)
         self._configure_report: ConfigureReport | None = None
         self._slow_params_set = False
-        # Earliest next battery poll attempt (cooldown)
-        self._earliest_battery_attempt_time = NEVER_TIME
-        # Earliest next door status request after a timeout (cooldown).
-        self._earliest_door_status_attempt_time = NEVER_TIME
+        self._battery_hold = _RequestHold(BATTERY_TIMEOUT_COOLDOWN)
+        self._door_status_hold = _RequestHold(DOOR_STATUS_TIMEOUT_COOLDOWN)
         # Scheduled battery refresh time (in always_connected mode)
         self._next_battery_refresh_time = NEVER_TIME
         # Earliest next combined lock and door status poll.
@@ -1578,9 +1602,8 @@ class PushLock:
                     f"{self.name}: lock did not answer {name}"
                 ) from outcome
         except Exception as err:
-            detail = f": {err}" if str(err) else ""
             _LOGGER.debug(
-                "%s: %s failed: %s%s", self.name, name, type(err).__name__, detail
+                "%s: %s failed: %s", self.name, name, _exc_type_and_cause(err)
             )
             raise
         return outcome
@@ -1679,9 +1702,7 @@ class PushLock:
                 # A refused reading must not suppress the next battery poll,
                 # which waits out the cooldown while battery_reporting is True.
                 self._seen_this_session.discard(BatteryState)
-                self._earliest_battery_attempt_time = (
-                    time.monotonic() + BATTERY_TIMEOUT_COOLDOWN
-                )
+                self._battery_hold.until = time.monotonic() + BATTERY_TIMEOUT_COOLDOWN
                 _LOGGER.warning(
                     "%s: Battery voltage is impossible: %s",
                     self.name,
@@ -1773,12 +1794,7 @@ class PushLock:
         now = time.monotonic()
         # Skip while in cooldown, after a read the lock did not answer or a
         # reading that was thrown away.
-        if now < self._earliest_battery_attempt_time:
-            _LOGGER.debug(
-                "%s: Skipping battery request; not asking again for %d seconds",
-                self.name,
-                self._earliest_battery_attempt_time - now,
-            )
+        if self._battery_hold.skips(now, self.name, "battery"):
             return False
 
         # Periodic refresh: evict BatteryState once its deadline has passed.
@@ -1798,14 +1814,9 @@ class PushLock:
         except TimeoutError:
             # The hold is for a request the lock received and did not answer, and a
             # write that did not return ends the link, so its timeout is raised.
-            if _session_write_failed(lock):
+            if lock._session_write_failed:
                 raise
-            _LOGGER.info(
-                "%s: Battery request timed out; not asking again for %d seconds",
-                self.name,
-                BATTERY_TIMEOUT_COOLDOWN,
-            )
-            self._earliest_battery_attempt_time = now + BATTERY_TIMEOUT_COOLDOWN
+            self._battery_hold.hold(now, self.name, "battery")
             return False
         except BleakError as err:
             _LOGGER.debug(
@@ -1864,26 +1875,16 @@ class PushLock:
         ):
             return False
         now = time.monotonic()
-        if now < self._earliest_door_status_attempt_time:
-            _LOGGER.debug(
-                "%s: Skipping door status request; not asking again for %d seconds",
-                self.name,
-                self._earliest_door_status_attempt_time - now,
-            )
+        if self._door_status_hold.skips(now, self.name, "door status"):
             return False
         try:
             await lock.door_status()
         except TimeoutError:
             # The hold is for a request the lock received and did not answer, and a
             # write that did not return ends the link, so its timeout is raised.
-            if _session_write_failed(lock):
+            if lock._session_write_failed:
                 raise
-            _LOGGER.info(
-                "%s: Door status request timed out; not asking again for %d seconds",
-                self.name,
-                DOOR_STATUS_TIMEOUT_COOLDOWN,
-            )
-            self._earliest_door_status_attempt_time = now + DOOR_STATUS_TIMEOUT_COOLDOWN
+            self._door_status_hold.hold(now, self.name, "door status")
             return False
         self._record_auth_success()
         return True
@@ -1931,11 +1932,11 @@ class PushLock:
             await lock.lock_status()
             self._record_auth_success()
             return
-        link_was_up = lock.is_connected and not _session_write_failed(lock)
+        link_was_up = lock.is_connected and not lock._session_write_failed
         try:
             await lock.lock_and_door_status()
         except TimeoutError:
-            if _session_write_failed(lock):
+            if lock._session_write_failed:
                 # A write that does not return ends the link, so the poll counts as
                 # a drop, with no lock-only poll.
                 self._count_unanswered_combined_status_poll()
@@ -1951,13 +1952,11 @@ class PushLock:
             _LOGGER.debug(
                 "%s: Combined status poll failed with %s",
                 self.name,
-                type(err).__name__,
+                _exc_type_and_cause(err),
             )
             # A poll on a link already down, or one the session refuses after a
             # failed write, says nothing about the combined subtype.
-            if link_was_up and (
-                isinstance(err, DisconnectedError) or is_disconnected_error(err)
-            ):
+            if link_was_up and isinstance(err, DisconnectedError):
                 self._count_unanswered_combined_status_poll()
             raise
         else:
