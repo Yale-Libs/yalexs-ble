@@ -216,21 +216,32 @@ def validate_keycode_slot(slot: int) -> None:
         raise ValueError(f"Keycode slot out of range (1-{KEYCODE_MAX_SLOT}): {slot}")
 
 
-def validate_parameter_id(parameter: int) -> None:
-    """Raise ValueError for a parameter id that does not fit one unsigned byte."""
-    if not 0 <= parameter <= 0xFF:
+def _validate_int(value: object, name: str) -> int:
+    """Return value, or raise TypeError for a bool or a value that is not an int."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} has type {type(value).__name__}, not int: {value!r}")
+    return value
+
+
+def _validate_unsigned(value: object, length: int, name: str) -> None:
+    """Raise TypeError for a bool or a non-int, and ValueError for a value outside
+    length unsigned bytes."""
+    maximum = (1 << 8 * length) - 1
+    if not 0 <= _validate_int(value, name) <= maximum:
+        word = {1: "one", 4: "four"}[length]
         raise ValueError(
-            f"Parameter id is not an unsigned one-byte value (0 to 0xFF): {parameter}"
+            f"{name} is not an unsigned {word}-byte value (0 to 0x{maximum:X}): {value}"
         )
+
+
+def validate_parameter_id(parameter: int) -> None:
+    """Raise TypeError or ValueError for a parameter id the frame cannot hold."""
+    _validate_unsigned(parameter, 1, "Parameter id")
 
 
 def validate_parameter_value(value: int) -> None:
-    """Raise ValueError for a parameter value that does not fit four unsigned bytes."""
-    if not 0 <= value <= 0xFFFFFFFF:
-        raise ValueError(
-            "Parameter value is not an unsigned four-byte value "
-            f"(0 to 0xFFFFFFFF): {value}"
-        )
+    """Raise TypeError or ValueError for a parameter value the frame cannot hold."""
+    _validate_unsigned(value, 4, "Parameter value")
 
 
 def validate_unity_parameter_value(value: int) -> None:

@@ -7853,26 +7853,84 @@ async def test_push_parameter_late_answer_is_taken_by_the_next_command_it_matche
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("name", "args", "match"),
+    ("name", "args", "error", "match"),
     [
-        ("get_parameter", (0x100,), "not an unsigned one-byte value"),
-        ("set_parameter", (0x100, 30), "not an unsigned one-byte value"),
-        ("set_parameter", (0xB2, 0x100000000), "not an unsigned four-byte value"),
-        ("get_unity_parameter", (0x100,), "Parameter id is not an unsigned one-byte"),
-        ("set_unity_parameter", (-1, 2), "Parameter id is not an unsigned one-byte"),
-        ("set_unity_parameter", (0x01, 0x100), "value is not an unsigned one-byte"),
-        ("set_unity_parameter", (0x01, -1), "value is not an unsigned one-byte"),
+        ("get_parameter", (0x100,), ValueError, "not an unsigned one-byte value"),
+        ("set_parameter", (0x100, 30), ValueError, "not an unsigned one-byte value"),
+        (
+            "set_parameter",
+            (0xB2, 0x100000000),
+            ValueError,
+            "not an unsigned four-byte value",
+        ),
+        (
+            "get_parameter",
+            (float(0xB2),),
+            TypeError,
+            "Parameter id has type float, not int",
+        ),
+        ("get_parameter", (True,), TypeError, "Parameter id has type bool, not int"),
+        (
+            "set_parameter",
+            (float(0xB2), 30),
+            TypeError,
+            "Parameter id has type float, not int",
+        ),
+        (
+            "set_parameter",
+            (True, 30),
+            TypeError,
+            "Parameter id has type bool, not int",
+        ),
+        (
+            "set_parameter",
+            (0xB2, 30.0),
+            TypeError,
+            "Parameter value has type float, not int",
+        ),
+        (
+            "set_parameter",
+            (0xB2, True),
+            TypeError,
+            "Parameter value has type bool, not int",
+        ),
+        (
+            "get_unity_parameter",
+            (0x100,),
+            ValueError,
+            "Parameter id is not an unsigned one-byte",
+        ),
+        (
+            "set_unity_parameter",
+            (-1, 2),
+            ValueError,
+            "Parameter id is not an unsigned one-byte",
+        ),
+        (
+            "set_unity_parameter",
+            (0x01, 0x100),
+            ValueError,
+            "value is not an unsigned one-byte",
+        ),
+        (
+            "set_unity_parameter",
+            (0x01, -1),
+            ValueError,
+            "value is not an unsigned one-byte",
+        ),
     ],
 )
 async def test_push_parameter_commands_refuse_a_bad_argument_without_connecting(
     name: str,
-    args: tuple[int, ...],
+    args: tuple[object, ...],
+    error: type[Exception],
     match: str,
 ) -> None:
-    """A bad argument raises ValueError without taking the operation lock."""
+    """A bad argument raises TypeError or ValueError without taking the operation
+    lock."""
     push_lock, _lock, _session, _client = _keycode_real_session("aa:bb:cc:dd:ee:42")
 
-    with pytest.raises(ValueError, match=match):
+    with pytest.raises(error, match=match):
         # Held, so a command that took the operation lock would time out here.
         async with push_lock._operation_lock, asyncio.timeout(1):
             await getattr(push_lock, name)(*args)
