@@ -17,10 +17,10 @@ from bleak_retry_connector import BleakNotFoundError
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 import yalexs_ble
+from tests.helpers import PARAMETER_BAD_ARGUMENTS, bb_frame
 from yalexs_ble.activity_log import LogRecord
 from yalexs_ble.const import (
     ASSA_ABLOY_MFR_ID,
-    RESPONSE_FRAME_LEN,
     YALE_MFR_ID,
     AuthState,
     BatteryState,
@@ -2538,8 +2538,16 @@ async def test_push_lock_keycode_error_propagates_without_retry() -> None:
 
 
 @pytest.mark.asyncio
-async def test_push_lock_keycode_requires_running(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        ("get_keycode", (1,)),
+        ("get_parameter", (0xB2,)),
+        ("set_parameter", (0xB2, 30)),
+    ],
+)
+async def test_push_lock_commands_require_running(
+    method: str, args: tuple[object, ...], caplog: pytest.LogCaptureFixture
 ) -> None:
     push_lock, _ = _keycode_push_lock()
     push_lock._running = False
@@ -2550,7 +2558,7 @@ async def test_push_lock_keycode_requires_running(
         ) as ensure_connected,
         pytest.raises(RuntimeError, match="not running"),
     ):
-        await push_lock.get_keycode(1)
+        await getattr(push_lock, method)(*args)
     ensure_connected.assert_not_awaited()
     assert not caplog.records
 
@@ -2605,7 +2613,18 @@ def _latch_reauth(address: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_push_lock_keycode_timeout_keeps_the_connection(
+@pytest.mark.parametrize(
+    ("method", "args", "name"),
+    [
+        ("set_keycode", (1, "135790"), "set_keycode"),
+        ("get_parameter", (0xB2,), "get_parameter 0xB2"),
+        ("set_parameter", (0xB2, 30), "set_parameter 0xB2"),
+    ],
+)
+async def test_push_lock_command_timeout_keeps_the_connection(
+    method: str,
+    args: tuple[object, ...],
+    name: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     push_lock, lock, _session, client = _keycode_real_session(
@@ -2628,10 +2647,10 @@ async def test_push_lock_keycode_timeout_keeps_the_connection(
             wraps=push_lock._disconnect_with_timer,
         ) as idle_timer,
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.3)),
-        pytest.raises(TimeoutError, match="did not answer set_keycode") as raised,
+        pytest.raises(TimeoutError, match=f"did not answer {name}$") as raised,
     ):
         push_lock._reset_disconnect_timer()
-        await push_lock.set_keycode(1, "135790")
+        await getattr(push_lock, method)(*args)
 
     assert isinstance(raised.value.__cause__, TimeoutError)
     assert push_lock.auth is None
@@ -2642,9 +2661,8 @@ async def test_push_lock_keycode_timeout_keeps_the_connection(
     assert client.write_gatt_char.await_count == 1
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
-    assert (
-        "set_keycode failed: TimeoutError: Test Lock: lock did not answer"
-        in warnings[0].getMessage()
+    assert warnings[0].getMessage() == (
+        f"Test Lock: {name} failed: TimeoutError: Test Lock: lock did not answer {name}"
     )
 
 
@@ -7402,25 +7420,9 @@ async def test_an_op_response_the_lock_parses_holds_the_next_read_off():
     assert push_lock._earliest_update_time >= before + LOCK_STALE_STATE_DEBOUNCE_DELAY
 
 
-def _answer_frame(opcode: int, byte_4: int, value: int) -> bytes:
-    """Build a 0xBB frame with the opcode, byte 4, and the value at bytes 8 to 11."""
-    frame = bytearray(RESPONSE_FRAME_LEN)
-    frame[0x00] = 0xBB
-    frame[0x01] = opcode
-    frame[0x04] = byte_4
-    frame[0x08:0x0C] = value.to_bytes(4, "little")
-    frame[0x03] = _simple_checksum(frame)
-    return bytes(frame)
-
-
-def _parameter_answer(opcode: int, parameter: int, value: int) -> bytes:
-    """Build a 0xBB parameter answer with the opcode, the id, and the value."""
-    return _answer_frame(opcode, parameter, value)
-
-
 # The battery answer holds 5.241 V, above the 3.0 V floor in _update_any_state.
 _STATUS_ANSWERS = {
-    (Commands.GETSTATUS.value, subtype.value): _answer_frame(
+    (Commands.GETSTATUS.value, subtype.value): bb_frame(
         Commands.GETSTATUS.value, subtype.value, value
     )
     for subtype, value in (
@@ -7471,40 +7473,10 @@ async def test_update_sends_no_settings_command(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "args", "name"),
-    [
-        ("get_parameter", (0xB2,), "get_parameter 0xB2"),
-        ("set_parameter", (0xB2, 30), "set_parameter 0xB2"),
-    ],
-)
-async def test_push_parameter_commands_warn_once_on_no_answer(
-    method: str,
-    args: tuple[int, ...],
-    name: str,
+async def test_push_answers_without_lock_state_publish_no_state(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """One warning names the command, without a value, and says it was not answered."""
-    push_lock, lock, _session, client = _keycode_real_session("aa:bb:cc:dd:ee:37")
-    client.write_gatt_char = AsyncMock()
-
-    with (
-        caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
-        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
-        patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.01)),
-        pytest.raises(TimeoutError) as raised,
-    ):
-        await getattr(push_lock, method)(*args)
-
-    error = f"Test Lock: lock did not answer {name}"
-    assert str(raised.value) == error
-    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
-    assert warnings == [f"Test Lock: {name} failed: TimeoutError: {error}"]
-
-
-@pytest.mark.asyncio
-async def test_push_parameter_commands_publish_no_state() -> None:
-    """A parameter answer publishes nothing and leaves the lock state as it was."""
+    """An answer without a lock state publishes nothing and keeps lock_state."""
     push_lock = _operational_push_lock("aa:bb:cc:dd:ee:39")
     lock, session, client = _lock_on_a_real_session(push_lock)
     before = LockState(
@@ -7517,19 +7489,23 @@ async def test_push_parameter_commands_publish_no_state() -> None:
     published: list[LockState] = []
     push_lock.register_callback(lambda state, info, conn: published.append(state))
     answers = {
-        (opcode, 0xB2): _parameter_answer(opcode, 0xB2, 30)
+        (opcode, 0xB2): bb_frame(opcode, 0xB2, 30)
         for opcode in (Commands.READSETTING.value, Commands.WRITESETTING.value)
     }
     _answer_writes(
         session, client, lambda command: answers.get((command[0x01], command[0x04]))
     )
 
-    with patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)):
+    with (
+        caplog.at_level(logging.INFO, logger="yalexs_ble.lock"),
+        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+    ):
         assert await push_lock.get_parameter(0xB2) == 30
         assert await push_lock.set_parameter(0xB2, 30) == 30
 
     assert published == []
     assert push_lock.lock_state == before
+    assert "Unknown state" not in caplog.text
 
 
 @pytest.mark.asyncio
@@ -7564,7 +7540,7 @@ async def test_a_parameter_command_does_not_make_the_next_cycle_poll_the_lock_st
     push_lock._client = lock
     answers = dict(_STATUS_ANSWERS)
     if answer is not None:
-        answers[(opcode.value, 0xB2)] = _parameter_answer(opcode.value, 0xB2, answer)
+        answers[(opcode.value, 0xB2)] = bb_frame(opcode.value, 0xB2, answer)
     written = _answer_writes(
         session, client, lambda command: answers.get((command[0x01], command[0x04]))
     )
@@ -7602,7 +7578,7 @@ async def test_keep_alive_after_an_answered_write_polls_the_lock_status() -> Non
     push_lock._client = lock
     client.set_connection_params = AsyncMock()
     answers = dict(_STATUS_ANSWERS)
-    answers[(Commands.WRITESETTING.value, 0xB2)] = _parameter_answer(
+    answers[(Commands.WRITESETTING.value, 0xB2)] = bb_frame(
         Commands.WRITESETTING.value, 0xB2, 30
     )
     written = _answer_writes(
@@ -7649,8 +7625,8 @@ async def test_keep_alive_after_an_answered_write_polls_the_lock_status() -> Non
 async def test_push_parameter_late_answer_is_taken_by_the_next_write() -> None:
     """Known limit: a write of an id takes a late answer that arrives while it waits."""
     push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:36")
-    late = _parameter_answer(Commands.WRITESETTING.value, 0xB2, 30)
-    own = _parameter_answer(Commands.WRITESETTING.value, 0xB2, 3)
+    late = bb_frame(Commands.WRITESETTING.value, 0xB2, 30)
+    own = bb_frame(Commands.WRITESETTING.value, 0xB2, 3)
     writes = 0
 
     async def write_gatt_char(*_: object) -> None:
@@ -7676,61 +7652,26 @@ async def test_push_parameter_late_answer_is_taken_by_the_next_write() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("name", "args", "error", "match"),
-    [
-        ("get_parameter", (0x100,), ValueError, "not an unsigned one-byte value"),
-        ("set_parameter", (0x100, 30), ValueError, "not an unsigned one-byte value"),
-        (
-            "set_parameter",
-            (0xB2, 0x100000000),
-            ValueError,
-            "not an unsigned four-byte value",
-        ),
-        (
-            "get_parameter",
-            (float(0xB2),),
-            TypeError,
-            "Parameter id has type float, not int",
-        ),
-        ("get_parameter", (True,), TypeError, "Parameter id has type bool, not int"),
-        (
-            "set_parameter",
-            (float(0xB2), 30),
-            TypeError,
-            "Parameter id has type float, not int",
-        ),
-        (
-            "set_parameter",
-            (True, 30),
-            TypeError,
-            "Parameter id has type bool, not int",
-        ),
-        (
-            "set_parameter",
-            (0xB2, 30.0),
-            TypeError,
-            "Parameter value has type float, not int",
-        ),
-        (
-            "set_parameter",
-            (0xB2, True),
-            TypeError,
-            "Parameter value has type bool, not int",
-        ),
-    ],
+    [*PARAMETER_BAD_ARGUMENTS],
 )
-async def test_push_parameter_commands_refuse_a_bad_argument_without_connecting(
+async def test_push_commands_refuse_a_bad_argument(
     name: str,
     args: tuple[object, ...],
     error: type[Exception],
     match: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A bad argument raises TypeError or ValueError without taking the operation
-    lock."""
-    push_lock, _lock, _session, _client = _keycode_real_session("aa:bb:cc:dd:ee:42")
+    """A bad argument raises before connecting and logs nothing."""
+    push_lock, lock = _keycode_push_lock()
 
-    with pytest.raises(error, match=match):
-        # Held, so a command that took the operation lock would time out here.
-        async with push_lock._operation_lock, asyncio.timeout(1):
-            await getattr(push_lock, name)(*args)
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+        patch.object(
+            push_lock, "_ensure_connected", AsyncMock(return_value=lock)
+        ) as ensure_connected,
+        pytest.raises(error, match=match),
+    ):
+        await getattr(push_lock, name)(*args)
 
-    push_lock._running = False
+    ensure_connected.assert_not_awaited()
+    assert not caplog.records
