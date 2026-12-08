@@ -5,7 +5,7 @@ from typing import Any
 
 import pytest
 
-from yalexs_ble.const import RESPONSE_FRAME_LEN
+from yalexs_ble.const import RESPONSE_FRAME_LEN, Commands, StatusType
 from yalexs_ble.util import _simple_checksum
 
 
@@ -45,6 +45,60 @@ def call_method(
     if isinstance(args, dict):
         return getattr(target, method)(**args)
     return getattr(target, method)(*args)
+
+
+def no_message_and_message(
+    error_type: type[Exception], message: str
+) -> pytest.MarkDecorator:
+    """Parametrize error and cause: error_type without a message, then with one."""
+    return pytest.mark.parametrize(
+        ("error", "cause"),
+        [(error_type(), error_type.__name__), (error_type(message), message)],
+        ids=["no-message", "message"],
+    )
+
+
+# Built: an RTC answer holding 2026-10-31 12:00 UTC, 1793448000 s, at byte[8:12].
+RTC_FRAME = bb_frame(Commands.GETSTATUS.value, StatusType.RTC.value, 1793448000)
+# get_status status types that are not an int from 0 to 0xFF, refused by Lock and
+# PushLock.
+STATUS_TYPE_BAD_ARGUMENTS = [
+    pytest.param(
+        "get_status",
+        (-1,),
+        ValueError,
+        "Status type is not an unsigned one-byte value",
+        id="a-status-type-below-zero",
+    ),
+    pytest.param(
+        "get_status",
+        (0x100,),
+        ValueError,
+        "Status type is not an unsigned one-byte value",
+        id="a-status-type-past-one-byte",
+    ),
+    pytest.param(
+        "get_status",
+        (2.0,),
+        TypeError,
+        "Status type has type float, not int",
+        id="a-status-type-that-is-a-float",
+    ),
+    pytest.param(
+        "get_status",
+        (True,),
+        TypeError,
+        "Status type has type bool, not int",
+        id="a-status-type-that-is-a-bool",
+    ),
+    pytest.param(
+        "get_status",
+        (float(0x100),),
+        TypeError,
+        "Status type has type float, not int",
+        id="a-float-status-type-past-one-byte",
+    ),
+]
 
 
 # A SetRTC acknowledgment captured on 2026-11-04 from a Yale lock.

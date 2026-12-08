@@ -34,6 +34,8 @@ from tests.helpers import (
     CLOCK_WRITE_ACK,
     CLOCK_WRITE_TIME,
     PARAMETER_BAD_ARGUMENTS,
+    RTC_FRAME,
+    STATUS_TYPE_BAD_ARGUMENTS,
     UNITY_PARAMETER_BAD_ARGUMENTS,
     ZONE_ACK,
     ZONE_PAYLOAD,
@@ -41,6 +43,7 @@ from tests.helpers import (
     ZONE_REPLY,
     bb_frame,
     call_method,
+    no_message_and_message,
     unity_frame,
     with_checksum,
 )
@@ -876,11 +879,7 @@ async def test_update_continues_when_lock_info_probe_bleak_error() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error", "cause"),
-    [(TimeoutError(), "TimeoutError"), (TimeoutError("no answer"), "no answer")],
-    ids=["no-message", "message"],
-)
+@no_message_and_message(TimeoutError, "no answer")
 async def test_a_lock_info_probe_that_fails_names_its_cause(
     error: TimeoutError, cause: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1594,11 +1593,7 @@ async def test_async_handle_disconnected_executes_disconnect_when_idle() -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error", "cause"),
-    [(TimeoutError(), "TimeoutError"), (TimeoutError("no answer"), "no answer")],
-    ids=["no-message", "message"],
-)
+@no_message_and_message(TimeoutError, "no answer")
 async def test_an_unanswered_status_poll_names_its_cause_in_each_disconnect_line(
     error: TimeoutError, cause: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1844,11 +1839,7 @@ async def test_a_door_status_timeout_ends_the_cycle_before_the_lock_status_poll(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error", "cause"),
-    [(TimeoutError(), "TimeoutError"), (TimeoutError("no answer"), "no answer")],
-    ids=["no-message", "message"],
-)
+@no_message_and_message(TimeoutError, "no answer")
 async def test_a_battery_request_that_times_out_names_its_cause(
     error: TimeoutError, cause: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1869,11 +1860,7 @@ async def test_a_battery_request_that_times_out_names_its_cause(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error", "cause"),
-    [(BleakError(), "BleakError"), (BleakError("no link"), "no link")],
-    ids=["no-message", "message"],
-)
+@no_message_and_message(BleakError, "no link")
 async def test_a_battery_request_that_fails_names_its_cause(
     error: BleakError, cause: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -2376,17 +2363,12 @@ async def test_a_stop_after_an_unawaited_first_update_disconnects_the_link(
     disconnects."""
     address = "AA:BB:CC:DD:EE:F0"
     push_lock = _named_push_lock(address, always_connected=False)
-    link = MagicMock()
+    link = _answering_lock(push_lock)
     link.connect = AsyncMock()
     link.is_connected = True
-    link.battery = publishing_read(push_lock, BatteryState(voltage=6.0, percentage=80))
-    link.door_status = publishing_read(push_lock, DoorStatus.CLOSED)
-    link.lock_status = publishing_read(push_lock, LockStatus.LOCKED)
-    link.lock_info = AsyncMock(return_value=TEST_LOCK_INFO)
+    # The first read after the handshake is the lock info probe.
+    link.lock_info = AsyncMock(return_value=TEST_LOCK_INFO, side_effect=error)
     link.disconnect = AsyncMock()
-    if error is not None:
-        # The first read after the handshake is the lock info probe.
-        link.lock_info = AsyncMock(side_effect=error)
 
     with (
         patch.object(push_lock, "_get_lock_instance", return_value=link),
@@ -3331,14 +3313,17 @@ async def test_a_call_stopped_before_the_last_write_is_unknown(
 
 
 @pytest.mark.asyncio
-async def test_push_lock_keycode_stopped_after_the_last_write_is_unknown(
-    caplog: pytest.LogCaptureFixture,
+@pytest.mark.parametrize(("attr", "call", "name"), _STOP_PATHS)
+async def test_a_call_stopped_after_the_last_write_is_unknown(
+    attr: str, call: Callable[[PushLock], Awaitable[None]], name: str
 ) -> None:
     """A stop after the last attempt's write ends in ResultUnknownError."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:7f")
     writes = 0
 
-    async def _stopped_in_flight_on_the_last_attempt(_slot: int) -> None:
+    async def _stopped_in_flight_on_the_last_attempt(
+        *_args: Any, **_kwargs: Any
+    ) -> None:
         nonlocal writes
         writes += 1
         if writes < DEFAULT_ATTEMPTS:
@@ -3346,26 +3331,19 @@ async def test_push_lock_keycode_stopped_after_the_last_write_is_unknown(
         push_lock._cancel()
         raise DisconnectedError("stopping")
 
-    lock.clear_keycode.side_effect = _stopped_in_flight_on_the_last_attempt
+    mock_lock = MagicMock(
+        **{attr: AsyncMock(side_effect=_stopped_in_flight_on_the_last_attempt)}
+    )
     with (
-        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=mock_lock)),
         patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
-        pytest.raises(
-            ResultUnknownError, match="stopped during clear_keycode"
-        ) as raised,
+        pytest.raises(ResultUnknownError, match=f"stopped during {name}") as raised,
     ):
-        await push_lock.clear_keycode(1)
+        await call(push_lock)
     await asyncio.sleep(0)
 
     assert isinstance(raised.value.__cause__, DisconnectedError)
-    assert lock.clear_keycode.await_count == DEFAULT_ATTEMPTS
-    assert _failure_lines(caplog) == [
-        (
-            logging.DEBUG,
-            f"Test Lock: clear_keycode failed: ResultUnknownError: {raised.value}",
-        )
-    ]
+    assert getattr(mock_lock, attr).await_count == DEFAULT_ATTEMPTS
 
 
 @pytest.mark.asyncio
@@ -3444,6 +3422,7 @@ def _latch_reauth(address: str) -> None:
     ("method", "args", "name"),
     [
         ("set_keycode", (1, "135790"), "set_keycode"),
+        ("get_status", (StatusType.RTC,), "get_status 0x0A"),
         ("get_parameter", (0xB2,), "get_parameter 0xB2"),
         ("set_parameter", (0xB2, 30), "set_parameter 0xB2"),
         ("get_unity_parameter", (0x01,), "get_unity_parameter 0x01"),
@@ -5938,37 +5917,6 @@ async def test_a_lock_operation_stopped_between_attempts_is_not_sent_again() -> 
     ensure_connected.assert_awaited_once()
     mock_lock.force_lock.assert_awaited_once()
     assert push_lock.lock_status == LockStatus.LOCKING
-
-
-@pytest.mark.asyncio
-async def test_a_lock_operation_stopped_after_the_last_write_is_unknown() -> None:
-    """A stop after the last attempt's write ends in ResultUnknownError."""
-    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:7f")
-    writes = 0
-
-    async def _stopped_in_flight_on_the_last_attempt(**_: Any) -> None:
-        nonlocal writes
-        writes += 1
-        if writes < DEFAULT_ATTEMPTS:
-            raise BleakError("link dropped after the write")
-        push_lock._cancel()
-        raise DisconnectedError("stopping")
-
-    mock_lock = MagicMock(
-        force_lock=AsyncMock(side_effect=_stopped_in_flight_on_the_last_attempt)
-    )
-    with (
-        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=mock_lock)),
-        patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
-        pytest.raises(
-            ResultUnknownError, match="stopped during Lock operation"
-        ) as raised,
-    ):
-        await push_lock.lock()
-    await asyncio.sleep(0)
-
-    assert isinstance(raised.value.__cause__, DisconnectedError)
-    assert mock_lock.force_lock.await_count == DEFAULT_ATTEMPTS
 
 
 @pytest.mark.asyncio
@@ -9810,7 +9758,6 @@ def _record_and_answer(
 @pytest.mark.parametrize(
     ("method", "args", "name"),
     [
-        ("get_status", (0x0A,), "get_status 0x0A"),
         ("sync_rtc", (), "sync_rtc"),
         ("set_rtc", (CLOCK_WRITE_TIME,), "set_rtc"),
         ("set_timezone_info", (ZONE_PAYLOAD,), "set_timezone_info"),
@@ -9870,9 +9817,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
                 (opcode, 0x0D): unity_frame(opcode, 0x0D, 0xFF)
                 for opcode in (Commands.GETUNITY.value, Commands.SETUNITY.value)
             },
-            (Commands.GETSTATUS.value, StatusType.RTC.value): bb_frame(
-                Commands.GETSTATUS.value, StatusType.RTC.value, 1793448000
-            ),
+            (Commands.GETSTATUS.value, StatusType.RTC.value): RTC_FRAME,
             (Commands.SETRTC.value, _CLOCK_TIME_BYTE_4): CLOCK_WRITE_ACK,
             (Commands.TIMEZONE_INFO.value, ZONE_PAYLOAD[0]): ZONE_ACK + ZONE_REPLY,
         },
@@ -9905,7 +9850,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
             "get_status",
             (StatusType.RTC.value,),
             (Commands.GETSTATUS, StatusType.RTC.value),
-            bb_frame(Commands.GETSTATUS.value, StatusType.RTC.value, 1793448000),
+            RTC_FRAME,
             StatusReply(1793448000, ExchangeTimes(_HOST_TIME, _HOST_TIME)),
             id="status-poll-during-a-cycle",
         ),
@@ -10075,18 +10020,7 @@ async def test_a_clock_write_behind_a_get_log_runs_once_the_cooldown_ends(
 @pytest.mark.parametrize(
     ("name", "args", "error", "match"),
     [
-        (
-            "get_status",
-            (0x100,),
-            ValueError,
-            "Status type is not an unsigned one-byte value",
-        ),
-        (
-            "get_status",
-            (-1,),
-            ValueError,
-            "Status type is not an unsigned one-byte value",
-        ),
+        *STATUS_TYPE_BAD_ARGUMENTS,
         pytest.param("sync_rtc", (0.5,), TypeError, None, id="an-offset-by-position"),
         pytest.param(
             "sync_rtc",

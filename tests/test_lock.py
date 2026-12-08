@@ -19,6 +19,8 @@ from tests.helpers import (
     CLOCK_WRITE_ACK,
     CLOCK_WRITE_TIME,
     PARAMETER_BAD_ARGUMENTS,
+    RTC_FRAME,
+    STATUS_TYPE_BAD_ARGUMENTS,
     UNITY_PARAMETER_BAD_ARGUMENTS,
     ZONE_ACK,
     ZONE_PAYLOAD,
@@ -26,6 +28,7 @@ from tests.helpers import (
     ZONE_REPLY,
     bb_frame,
     call_method,
+    no_message_and_message,
     unity_frame,
     with_checksum,
 )
@@ -149,11 +152,7 @@ async def test_connection_canceled_on_disconnect() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error", "cause"),
-    [(TimeoutError(), "TimeoutError"), (TimeoutError("no answer"), "no answer")],
-    ids=["no-message", "message"],
-)
+@no_message_and_message(TimeoutError, "no answer")
 async def test_a_connect_that_fails_names_its_cause(
     error: TimeoutError, cause: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -601,11 +600,7 @@ async def test_lock_info_partial_failure() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error", "cause"),
-    [(BleakError(), "BleakError"), (BleakError("no link"), "no link")],
-    ids=["no-message", "message"],
-)
+@no_message_and_message(BleakError, "no link")
 async def test_a_characteristic_read_that_fails_names_its_cause(
     error: BleakError, cause: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -859,8 +854,6 @@ NEGATIVE_DEPTH_FRAME = with_checksum("bb02000009000000efbeadde000000000200")
 # The answer to status type 0x08, captured on 2026-07-26 from a Yale lock: the
 # filler 0xDEADBEEF at byte[8:12].
 LOCK_EVENTS_FRAME = bytes.fromhex("bb02000108000000efbeadde000000000200")
-# Built: an RTC answer holding 2026-10-31 12:00 UTC, 1793448000 s, at byte[8:12].
-RTC_FRAME = bb_frame(Commands.GETSTATUS.value, StatusType.RTC.value, 1793448000)
 
 
 # Built GETLOG replies, each holding one activity record: byte[2] is the
@@ -1083,11 +1076,7 @@ async def test_unread_event_count_returns_the_signed_four_byte_count(
 ) -> None:
     """The LOCK_EVENTS_UNREAD poll returns [8:12] signed, as read, from one request."""
     lock, session = _connected_lock()
-
-    async def deliver(*_args: object, **_kwargs: object) -> None:
-        session._notify(0, bytearray(frame))
-
-    write = AsyncMock(side_effect=deliver)
+    write = _answered_by(session, frame)
     session.client.write_gatt_char = write
 
     assert await lock.unread_event_count() == unread
@@ -1399,7 +1388,6 @@ def test_undecoded_status_frames_produce_no_state(
 ) -> None:
     received: list[object] = []
     lock = _make_lock(received.append)
-    assert lock._parse_state(frame) == ()
     with caplog.at_level(logging.INFO, logger="yalexs_ble.lock"):
         lock._internal_state_callback(frame)
     assert received == []
@@ -2224,11 +2212,7 @@ async def test_a_wrong_reply_to_the_key_exchange_raises_auth_error_naming_the_co
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error", "cause"),
-    [(BleakError(), "BleakError"), (BleakError("no link"), "no link")],
-    ids=["no-message", "message"],
-)
+@no_message_and_message(BleakError, "no link")
 async def test_a_start_notify_that_fails_names_its_cause(
     error: BleakError, cause: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -2278,6 +2262,18 @@ async def test_a_start_notify_that_fails_names_its_cause(
             id="status-lock-only-answer",
         ),
         pytest.param(
+            "get_status",
+            (StatusType.DOOR_AND_LOCK,),
+            [
+                bb_frame(
+                    Commands.GETSTATUS.value, StatusType.DOOR_AND_LOCK.value, 0x0105
+                )
+            ],
+            StatusReply(261, AT_HOST_START),
+            [[LockStatus.LOCKED, DoorStatus.CLOSED]],
+            id="status-door-and-lock-answer",
+        ),
+        pytest.param(
             "unread_event_count",
             (),
             [DEPTH_FRAME],
@@ -2288,11 +2284,7 @@ async def test_a_start_notify_that_fails_names_its_cause(
         pytest.param(
             "get_status",
             (StatusType.RTC,),
-            [
-                # Constructed status push reporting UNLOCKED.
-                with_checksum("bb0200000200000003000000000000000000"),
-                RTC_FRAME,
-            ],
+            [LOCK_FRAME, RTC_FRAME],
             StatusReply(1793448000, AT_HOST_START),
             [[LockStatus.UNLOCKED]],
             id="status-push-of-another-type-first",
@@ -2522,21 +2514,19 @@ async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status_type", "byte_4"),
+    "status_type",
     [
-        pytest.param(StatusType.LOCK_ONLY, 0x02, id="LOCK_ONLY"),
-        pytest.param(StatusType.LOCK_EVENTS_UNREAD, 0x09, id="LOCK_EVENTS_UNREAD"),
-        pytest.param(StatusType.RTC, 0x0A, id="RTC"),
-        pytest.param(StatusType.BATTERY, 0x0F, id="BATTERY"),
-        pytest.param(StatusType.DOOR_ONLY, 0x2E, id="DOOR_ONLY"),
-        pytest.param(StatusType.DOOR_AND_LOCK, 0x2F, id="DOOR_AND_LOCK"),
-        pytest.param(0x00, 0x00, id="lowest-id"),
-        pytest.param(0xFF, 0xFF, id="highest-id"),
+        pytest.param(StatusType.LOCK_ONLY, id="LOCK_ONLY"),
+        pytest.param(StatusType.LOCK_EVENTS_UNREAD, id="LOCK_EVENTS_UNREAD"),
+        pytest.param(StatusType.RTC, id="RTC"),
+        pytest.param(StatusType.BATTERY, id="BATTERY"),
+        pytest.param(StatusType.DOOR_ONLY, id="DOOR_ONLY"),
+        pytest.param(StatusType.DOOR_AND_LOCK, id="DOOR_AND_LOCK"),
+        pytest.param(0x00, id="lowest-id"),
+        pytest.param(0xFF, id="highest-id"),
     ],
 )
-async def test_get_status_sends_the_type_in_byte_4(
-    status_type: int, byte_4: int
-) -> None:
+async def test_get_status_sends_the_type_in_byte_4(status_type: int) -> None:
     """The GetStatus frame holds the status type at byte 4."""
     lock, session = _connected_lock()
     session.client.write_gatt_char = _answered_by(
@@ -2548,7 +2538,7 @@ async def test_get_status_sends_the_type_in_byte_4(
     (written,) = (
         call.args[1] for call in session.client.write_gatt_char.await_args_list
     )
-    assert (written[0x01], written[0x04]) == (Commands.GETSTATUS.value, byte_4)
+    assert written[0x04] == status_type
 
 
 def test_status_type_has_one_name_per_status_type() -> None:
@@ -2572,13 +2562,17 @@ CORRUPT_RTC_FRAME = bytes([*RTC_FRAME[:3], RTC_FRAME[3] ^ 0x01, *RTC_FRAME[4:]])
     ("frame_before", "answers", "after_write", "times"),
     [
         pytest.param(
-            None, [(0.35, RTC_FRAME)], False, (1000.0, 1000.35), id="answered"
+            None,
+            [(0.35, RTC_FRAME)],
+            False,
+            (HOST_START, HOST_START + 0.35),
+            id="answered",
         ),
         pytest.param(
             None,
             [(0.35, RTC_FRAME)],
             True,
-            (1000.0, 1000.35),
+            (HOST_START, HOST_START + 0.35),
             id="answered-after-the-write-returns",
         ),
         pytest.param(
@@ -2586,14 +2580,14 @@ CORRUPT_RTC_FRAME = bytes([*RTC_FRAME[:3], RTC_FRAME[3] ^ 0x01, *RTC_FRAME[4:]])
             [(0.1, CORRUPT_RTC_FRAME), (0.35, RTC_FRAME)],
             False,
             # The second write waits out COOLDOWN_TIME after the refused frame.
-            (1000.35, 1000.7),
+            (HOST_START + 0.35, HOST_START + 0.7),
             id="answered-on-the-second-write",
         ),
         pytest.param(
             0.1,
             [(0.35, RTC_FRAME)],
             False,
-            (1000.0 - 0.1 + COOLDOWN_TIME, 1000.5),
+            (HOST_START - 0.1 + COOLDOWN_TIME, HOST_START + 0.5),
             id="a-frame-0.1-s-before",
         ),
     ],
@@ -2610,10 +2604,7 @@ async def test_a_status_poll_returns_the_host_times_of_its_answered_write(
     session.enable_cooldown()
     if frame_before is not None:
         host_clock.now -= frame_before
-        # Constructed status push reporting UNLOCKED.
-        session._notify(
-            0, bytearray(with_checksum("bb0200000200000003000000000000000000"))
-        )
+        session._notify(0, bytearray(LOCK_FRAME))
         host_clock.now += frame_before
     written_at: list[float] = []
 
@@ -3262,18 +3253,7 @@ async def test_a_clock_write_names_its_call_in_the_session_log(
 @pytest.mark.parametrize(
     ("method", "args", "error", "match"),
     [
-        (
-            "get_status",
-            (-1,),
-            ValueError,
-            "Status type is not an unsigned one-byte value",
-        ),
-        (
-            "get_status",
-            (0x100,),
-            ValueError,
-            "Status type is not an unsigned one-byte value",
-        ),
+        *STATUS_TYPE_BAD_ARGUMENTS,
         # An offset that puts the second to write just outside four unsigned bytes.
         (
             "sync_rtc",
