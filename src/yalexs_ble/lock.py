@@ -226,7 +226,10 @@ _KEYCODE_RESULT_OPCODES = frozenset(
 )
 # set_keycode_schedule's reply must also return the slot at bytes 14 and 15; neither
 # of the vendor's apps compares the credential type at byte 13.
-_KEYCODE_SCHEDULE_REPLY_FIELDS = (slice(0x04, 0x0D), slice(0x0E, 0x10))
+_KEYCODE_SCHEDULE_REPLY_FIELDS = (
+    *_KEYCODE_REPLY_FIELDS[Commands.KEYCODE_ACCESS.value],
+    slice(0x0E, 0x10),
+)
 
 
 def _keycode_digits(key: bytes | bytearray) -> str:
@@ -234,14 +237,13 @@ def _keycode_digits(key: bytes | bytearray) -> str:
     return "".join(takewhile(str.isdigit, key.hex()))
 
 
-def _keycode_reply_matcher(
+def _keycode_fields_match(
     command: bytearray, fields: tuple[slice, ...] | None = None
 ) -> Callable[[bytes], bool]:
-    """Match a keycode command's 0xBB reply on the fields in _KEYCODE_REPLY_FIELDS.
+    """Compare a keycode reply's fields with the command's, by _KEYCODE_REPLY_FIELDS.
 
     fields replaces the opcode's entry.
     """
-    matches_reply = _operation_response_matcher(command[0x01])
     if fields is None:
         fields = _KEYCODE_REPLY_FIELDS[command[0x01]]
     value: Callable[[bytes | bytearray], object] = (
@@ -249,9 +251,7 @@ def _keycode_reply_matcher(
     )
 
     def matches(data: bytes) -> bool:
-        return matches_reply(data) and all(
-            value(data[field]) == value(command[field]) for field in fields
-        )
+        return all(value(data[field]) == value(command[field]) for field in fields)
 
     return matches
 
@@ -805,16 +805,17 @@ class Lock:
         """
         assert self.session is not None  # nosec
         opcode = Commands(command[0x01])
-        matches = _keycode_reply_matcher(command, fields)
         has_opcode = _operation_response_matcher(command[0x01])
+        has_fields = _keycode_fields_match(command, fields)
         other_fields = False
 
         def matcher(data: bytes) -> bool:
             nonlocal other_fields
-            if matches(data):
+            if not has_opcode(data):
+                return False
+            if has_fields(data):
                 return True
-            if has_opcode(data):
-                other_fields = True
+            other_fields = True
             return False
 
         try:
@@ -838,6 +839,14 @@ class Lock:
         cmd[0x0B] = slot & 0xFF
         cmd[0x0C] = KEYCODE_CREDENTIAL_PIN
         cmd[0x0D] = slot >> 8
+        return cmd
+
+    def _keycode_access_command(self, credential_type: int) -> bytearray:
+        """Build the KeyCode_Access frame: the always schedule and credential_type."""
+        assert self.session is not None  # nosec
+        cmd = self.session.build_command(Commands.KEYCODE_ACCESS)
+        cmd[0x0C] = KEYCODE_ACCESS_ALWAYS
+        cmd[0x0D] = credential_type
         return cmd
 
     @raise_if_not_connected
@@ -877,10 +886,7 @@ class Lock:
         cmd[0x0C] = KEYCODE_CREDENTIAL_PIN
         await self._send_keycode(cmd)
 
-        cmd = self.session.build_command(Commands.KEYCODE_ACCESS)
-        cmd[0x0C] = KEYCODE_ACCESS_ALWAYS
-        cmd[0x0D] = KEYCODE_CREDENTIAL_PIN
-        await self._send_keycode(cmd)
+        await self._send_keycode(self._keycode_access_command(KEYCODE_CREDENTIAL_PIN))
 
         cmd = self._keycode_slot_command(Commands.KEYCODE_COMMIT, encoded, slot)
         await self._send_keycode(cmd)
@@ -895,10 +901,7 @@ class Lock:
         """
         validate_keycode_slot(slot)
         validate_credential_type(credential_type)
-        assert self.session is not None  # nosec
-        cmd = self.session.build_command(Commands.KEYCODE_ACCESS)
-        cmd[0x0C] = KEYCODE_ACCESS_ALWAYS
-        cmd[0x0D] = credential_type
+        cmd = self._keycode_access_command(credential_type)
         cmd[0x0E:0x10] = util._int_to_bytes(slot, 2)
         await self._send_keycode(cmd, _KEYCODE_SCHEDULE_REPLY_FIELDS)
 
