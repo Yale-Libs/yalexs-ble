@@ -30,6 +30,7 @@ from .const import (
     BatteryState,
     Commands,
     DoorStatus,
+    ExchangeTimes,
     LockInfo,
     LockStateValue,
     LockStatus,
@@ -222,12 +223,27 @@ def validate_keycode_slot(slot: int) -> None:
         raise ValueError(f"Keycode slot out of range (1-{KEYCODE_MAX_SLOT}): {slot}")
 
 
-def validate_status_type(status_type: int) -> None:
-    """Raise ValueError for a status type that does not fit one unsigned byte."""
-    if not 0 <= status_type <= 0xFF:
+def _validate_int(value: object, name: str) -> int:
+    """Return value, or raise TypeError for a bool or a value that is not an int."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} has type {type(value).__name__}, not int: {value!r}")
+    return value
+
+
+def _validate_unsigned(value: object, length: int, name: str) -> None:
+    """Raise TypeError for a bool or a non-int, and ValueError for a value outside
+    length unsigned bytes."""
+    maximum = (1 << 8 * length) - 1
+    if not 0 <= _validate_int(value, name) <= maximum:
+        word = {1: "one", 4: "four"}[length]
         raise ValueError(
-            f"Status type is not an unsigned one-byte value (0 to 0xFF): {status_type}"
+            f"{name} is not an unsigned {word}-byte value (0 to 0x{maximum:X}): {value}"
         )
+
+
+def validate_status_type(status_type: int) -> None:
+    """Raise TypeError or ValueError for a status type the frame cannot hold."""
+    _validate_unsigned(status_type, 1, "Status type")
 
 
 def _ack_matcher(opcode: int, operation_byte: int) -> Callable[[bytes], bool]:
@@ -824,7 +840,7 @@ class Lock:
         cmd_byte: int,
         command_name: str,
         response_matcher: Callable[[bytes], bool] | None = None,
-    ) -> bytes:
+    ) -> tuple[bytes, ExchangeTimes]:
         # The matcher is passed in rather than built here from opcode and
         # cmd_byte, because auto_lock_status uses this method too and has to
         # stay untyped: it completes on its acknowledgment so that a lock with
@@ -834,11 +850,13 @@ class Lock:
         assert self.session is not None  # nosec
         command = self.session.build_operation_command(opcode, cmd_byte)
         _LOGGER.debug("%s: send: [%s] [%s]", self.name, command.hex(), hex(cmd_byte))
-        response = await self.session.execute(command, command_name, response_matcher)
+        response, times = await self.session.execute_timed(
+            command, command_name, response_matcher
+        )
         _LOGGER.debug(
             "%s: response: [%s] [%s]", self.name, response.hex(), hex(cmd_byte)
         )
-        return response
+        return response, times
 
     def _parse_lock_and_door_state(
         self, response: bytes
@@ -924,7 +942,7 @@ class Lock:
     async def _poll_status(self, status_type: StatusType, name: str) -> bytes:
         """Send a GetStatus for status_type and return the reply of that subtype."""
         _LOGGER.debug("%s: Executing %s", self.name, name)
-        response = await self._execute_command(
+        response, _ = await self._execute_command(
             Commands.GETSTATUS,
             status_type,
             name,
@@ -956,13 +974,9 @@ class Lock:
     async def get_status(self, status_type: int) -> StatusReply:
         """Send a status poll and return its unsigned 32-bit value and its times."""
         validate_status_type(status_type)
-        _LOGGER.debug(
-            "%s: Sending a status poll for status type 0x%02X", self.name, status_type
-        )
-        assert self.session is not None  # nosec
-        command = self.session.build_operation_command(Commands.GETSTATUS, status_type)
-        response, times = await self.session.execute_timed(
-            command,
+        response, times = await self._execute_command(
+            Commands.GETSTATUS,
+            status_type,
             "get_status",
             _poll_response_matcher(Commands.GETSTATUS.value, status_type),
         )
