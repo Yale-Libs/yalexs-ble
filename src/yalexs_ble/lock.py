@@ -201,7 +201,6 @@ KEYCODE_ACCESS_ALWAYS = 0x80
 KEYCODE_CREDENTIAL_PIN = 0x00
 # The value of LockCred.ALL, the credential type set_keycode_schedule sends by default.
 KEYCODE_CREDENTIAL_ALL = 0xFF
-KEYCODE_MAX_SLOT = 0xFFFF
 # Result code of a 0xBB op-response or keycode result.
 RESULT_BYTE = 0x0F
 
@@ -257,20 +256,13 @@ def _keycode_fields_match(
 
 
 def validate_keycode_slot(slot: int) -> None:
-    """Raise ValueError for a slot that does not fit in two bytes (0 to 0xFFFF)."""
-    if not 0 <= slot <= KEYCODE_MAX_SLOT:
-        raise ValueError(
-            f"Keycode slot out of range (0 to 0x{KEYCODE_MAX_SLOT:X}): {slot}"
-        )
+    """Raise TypeError or ValueError for a keycode slot the frame cannot hold."""
+    _validate_unsigned(slot, 2, "Keycode slot")
 
 
 def validate_credential_type(credential_type: int) -> None:
-    """Raise ValueError for a credential type that does not fit one unsigned byte."""
-    if not 0 <= credential_type <= 0xFF:
-        raise ValueError(
-            "Credential type is not an unsigned one-byte value (0 to 0xFF): "
-            f"{credential_type}"
-        )
+    """Raise TypeError or ValueError for a credential type the frame cannot hold."""
+    _validate_unsigned(credential_type, 1, "Credential type")
 
 
 def _validate_int(value: object, name: str) -> int:
@@ -285,7 +277,7 @@ def _validate_unsigned(value: object, length: int, name: str) -> None:
     length unsigned bytes."""
     maximum = (1 << 8 * length) - 1
     if not 0 <= _validate_int(value, name) <= maximum:
-        word = {1: "one", 4: "four"}[length]
+        word = {1: "one", 2: "two", 4: "four"}[length]
         raise ValueError(
             f"{name} is not an unsigned {word}-byte value (0 to 0x{maximum:X}): {value}"
         )
