@@ -1,10 +1,12 @@
 """Frames and helpers shared by the lock and push tests."""
 
 import math
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from yalexs_ble.const import RESPONSE_FRAME_LEN, Commands, StatusType
 from yalexs_ble.util import _simple_checksum
@@ -26,6 +28,17 @@ def checksummed(frame: bytes | bytearray) -> bytes:
     frame[0x03] = 0
     frame[0x03] = _simple_checksum(frame)
     return bytes(frame)
+
+
+def with_bad_checksum(frame: bytes) -> bytes:
+    """Return frame with the low bit of its checksum, byte 3, flipped."""
+    return bytes([*frame[:0x03], frame[0x03] ^ 0x01, *frame[0x04:]])
+
+
+def lock_decryptor(key: bytes, mode: modes.Mode) -> Callable[[bytes], bytes]:
+    """Return a function that decrypts written frames as the lock does."""
+    decryptor = Cipher(algorithms.AES(key), mode).decryptor()
+    return lambda frame: decryptor.update(frame[0x00:0x10]) + frame[0x10:]
 
 
 def unity_frame(opcode: int, parameter: int, value: int, error: int = 0) -> bytes:
