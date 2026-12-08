@@ -10072,9 +10072,7 @@ _STATUS_ANSWERS = {
 }
 
 
-def _status_answer(command: bytes) -> bytes | None:
-    """Return the _STATUS_ANSWERS frame for command's bytes 1 and 4."""
-    return _STATUS_ANSWERS.get((command[0x01], command[0x04]))
+_status_answer = _answer_by_opcode_and_byte_4(_STATUS_ANSWERS)
 
 
 _CLOCK_TIME_BYTE_4 = CLOCK_WRITE_TIME & 0xFF
@@ -13617,9 +13615,7 @@ async def test_an_init_door_reading_is_seen_and_not_asked_again(
         ),
     }
     lock, session, client = _lock_on_a_real_session(push_lock)
-    written = _answer_writes(
-        session, client, lambda command: answers.get((command[0x01], command[0x04]))
-    )
+    written = _answer_writes(session, client, _answer_by_opcode_and_byte_4(answers))
 
     with caplog.at_level(logging.DEBUG, logger="yalexs_ble"):
         await _run_one_cycle(push_lock, lock)
