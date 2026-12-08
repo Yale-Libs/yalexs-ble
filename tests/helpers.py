@@ -56,6 +56,20 @@ def unity_frame(opcode: int, parameter: int, value: int, error: int = 0) -> byte
     return checksummed(frame)
 
 
+def keycode_reply(command: bytes | bytearray, error: int | None = None) -> bytes:
+    """Build a 0xBB reply holding a keycode command's bytes 4 to 15.
+
+    A given error replaces byte 15.
+    """
+    frame = bytearray(RESPONSE_FRAME_LEN)
+    frame[0x00] = 0xBB
+    frame[0x01] = command[0x01]
+    frame[0x04:0x10] = command[0x04:0x10]
+    if error is not None:
+        frame[0x0F] = error
+    return checksummed(frame)
+
+
 def with_checksum(hex_str: str) -> bytes:
     """Build a frame from hex with a valid simple checksum in byte 3."""
     return checksummed(bytes.fromhex(hex_str))
@@ -695,5 +709,219 @@ CLOCK_TIMESTAMP_BAD_ARGUMENTS = [
         r"Clock timestamp is not an unsigned four-byte value \(0 to 0xFFFFFFFF\): "
         r"4294967296$",
         id="a-timestamp-past-four-bytes",
+    ),
+]
+# Keycode calls whose slot, PIN or credential type the frame cannot hold, refused by
+# Lock and PushLock.
+KEYCODE_BAD_ARGUMENTS = [
+    pytest.param(
+        "get_keycode",
+        (-1,),
+        ValueError,
+        r"Keycode slot is not an unsigned two-byte value \(0 to 0xFFFF\): -1$",
+        id="get-keycode-a-slot-below-zero",
+    ),
+    pytest.param(
+        "get_keycode",
+        (0x10000,),
+        ValueError,
+        r"Keycode slot is not an unsigned two-byte value \(0 to 0xFFFF\): 65536$",
+        id="get-keycode-a-slot-past-two-bytes",
+    ),
+    pytest.param(
+        "clear_keycode",
+        (-1,),
+        ValueError,
+        r"Keycode slot is not an unsigned two-byte value \(0 to 0xFFFF\): -1$",
+        id="clear-keycode-a-slot-below-zero",
+    ),
+    pytest.param(
+        "clear_keycode",
+        (0x10000,),
+        ValueError,
+        r"Keycode slot is not an unsigned two-byte value \(0 to 0xFFFF\): 65536$",
+        id="clear-keycode-a-slot-past-two-bytes",
+    ),
+    pytest.param(
+        "set_keycode",
+        (-1, "135790"),
+        ValueError,
+        r"Keycode slot is not an unsigned two-byte value \(0 to 0xFFFF\): -1$",
+        id="set-keycode-a-slot-below-zero",
+    ),
+    pytest.param(
+        "set_keycode",
+        (0x10000, "135790"),
+        ValueError,
+        r"Keycode slot is not an unsigned two-byte value \(0 to 0xFFFF\): 65536$",
+        id="set-keycode-a-slot-past-two-bytes",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        (-1,),
+        ValueError,
+        r"Keycode slot is not an unsigned two-byte value \(0 to 0xFFFF\): -1$",
+        id="set-keycode-schedule-a-slot-below-zero",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        (0x10000,),
+        ValueError,
+        r"Keycode slot is not an unsigned two-byte value \(0 to 0xFFFF\): 65536$",
+        id="set-keycode-schedule-a-slot-past-two-bytes",
+    ),
+    pytest.param(
+        "get_keycode",
+        (1.0,),
+        TypeError,
+        "Keycode slot has type float, not int",
+        id="get-keycode-a-float-slot",
+    ),
+    pytest.param(
+        "get_keycode",
+        (True,),
+        TypeError,
+        "Keycode slot has type bool, not int",
+        id="get-keycode-a-bool-slot",
+    ),
+    pytest.param(
+        "clear_keycode",
+        (1.0,),
+        TypeError,
+        "Keycode slot has type float, not int",
+        id="clear-keycode-a-float-slot",
+    ),
+    pytest.param(
+        "clear_keycode",
+        (True,),
+        TypeError,
+        "Keycode slot has type bool, not int",
+        id="clear-keycode-a-bool-slot",
+    ),
+    pytest.param(
+        "set_keycode",
+        (1.0, "135790"),
+        TypeError,
+        "Keycode slot has type float, not int",
+        id="set-keycode-a-float-slot",
+    ),
+    pytest.param(
+        "set_keycode",
+        (True, "135790"),
+        TypeError,
+        "Keycode slot has type bool, not int",
+        id="set-keycode-a-bool-slot",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        (1.0,),
+        TypeError,
+        "Keycode slot has type float, not int",
+        id="set-keycode-schedule-a-float-slot",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        (True,),
+        TypeError,
+        "Keycode slot has type bool, not int",
+        id="set-keycode-schedule-a-bool-slot",
+    ),
+    pytest.param(
+        "set_keycode",
+        (1, ""),
+        ValueError,
+        "PIN must be",
+        id="set-keycode-an-empty-pin",
+    ),
+    pytest.param(
+        "set_keycode",
+        (1, "12a4"),
+        ValueError,
+        "PIN must be",
+        id="set-keycode-a-pin-with-a-letter",
+    ),
+    pytest.param(
+        "set_keycode",
+        (1, "1" * 15),
+        ValueError,
+        "PIN must be",
+        id="set-keycode-a-pin-past-14-digits",
+    ),
+    pytest.param(
+        "set_keycode",
+        (1, "12 4"),
+        ValueError,
+        "PIN must be",
+        id="set-keycode-a-pin-with-a-space",
+    ),
+    pytest.param(
+        "set_keycode",
+        (1, "١٢٣٤"),
+        ValueError,
+        "PIN must be",
+        id="set-keycode-a-pin-of-arabic-digits",
+    ),
+    pytest.param(
+        "clear_keycode",
+        (1, ""),
+        ValueError,
+        "PIN must be",
+        id="clear-keycode-an-empty-pin",
+    ),
+    pytest.param(
+        "clear_keycode",
+        (1, "12a4"),
+        ValueError,
+        "PIN must be",
+        id="clear-keycode-a-pin-with-a-letter",
+    ),
+    pytest.param(
+        "clear_keycode",
+        (1, "1" * 15),
+        ValueError,
+        "PIN must be",
+        id="clear-keycode-a-pin-past-14-digits",
+    ),
+    pytest.param(
+        "clear_keycode",
+        (1, "12 4"),
+        ValueError,
+        "PIN must be",
+        id="clear-keycode-a-pin-with-a-space",
+    ),
+    pytest.param(
+        "clear_keycode",
+        (1, "١٢٣٤"),
+        ValueError,
+        "PIN must be",
+        id="clear-keycode-a-pin-of-arabic-digits",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        (1, -1),
+        ValueError,
+        r"Credential type is not an unsigned one-byte value \(0 to 0xFF\): -1$",
+        id="a-credential-type-below-zero",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        (1, 0x100),
+        ValueError,
+        r"Credential type is not an unsigned one-byte value \(0 to 0xFF\): 256$",
+        id="a-credential-type-past-one-byte",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        (1, 1.0),
+        TypeError,
+        "Credential type has type float, not int",
+        id="a-float-credential-type",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        (1, True),
+        TypeError,
+        "Credential type has type bool, not int",
+        id="a-bool-credential-type",
     ),
 ]

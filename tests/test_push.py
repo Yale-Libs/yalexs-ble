@@ -35,6 +35,7 @@ from tests.helpers import (
     CLOCK_TIMESTAMP_BAD_ARGUMENTS,
     CLOCK_WRITE_ACK,
     CLOCK_WRITE_TIME,
+    KEYCODE_BAD_ARGUMENTS,
     PARAMETER_BAD_ARGUMENTS,
     RTC_FRAME,
     STATUS_TYPE_BAD_ARGUMENTS,
@@ -60,6 +61,7 @@ from tests.helpers import (
     _write_returning_first,
     bb_frame,
     call_method,
+    keycode_reply,
     no_message_and_message,
     unity_frame,
     with_checksum,
@@ -3433,11 +3435,6 @@ async def test_push_lock_keycode_write_that_hangs_ends_the_link() -> None:
     client.disconnect.assert_awaited_once()
 
 
-def _keycode_reply(command: bytes) -> bytes:
-    """A keycode reply holding the command's bytes 4 to 14 and COMM_SUCCESS."""
-    return with_checksum(f"bb{command[0x01]:02x}0000{command[0x04:0x0F].hex()}000000")
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("opcode", "other"),
@@ -3469,7 +3466,7 @@ async def test_push_lock_keycode_timeout_after_a_reply_with_other_fields(
         if command[0x01] == opcode:
             session._notify(0, bytearray(with_checksum(other)))
         else:
-            session._notify(0, bytearray(_keycode_reply(command)))
+            session._notify(0, bytearray(keycode_reply(command)))
 
     client.write_gatt_char = AsyncMock(side_effect=answer)
 
@@ -3575,77 +3572,6 @@ async def test_push_lock_keycode_leaves_a_scheduled_update_armed() -> None:
     assert scheduled is not None
     assert push_lock._cancel_deferred_update is scheduled
     assert not scheduled.cancelled()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("slot", [-1, 0x10000])
-@pytest.mark.parametrize(
-    ("name", "args"),
-    [
-        ("get_keycode", ()),
-        ("set_keycode", ("135790",)),
-        ("clear_keycode", ()),
-        ("set_keycode_schedule", ()),
-    ],
-)
-async def test_push_lock_keycode_refuses_a_bad_slot_without_connecting(
-    name: str, args: tuple[str, ...], slot: int, caplog: pytest.LogCaptureFixture
-) -> None:
-    push_lock, lock = _keycode_push_lock()
-
-    with (
-        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-        patch.object(
-            push_lock, "_ensure_connected", AsyncMock(return_value=lock)
-        ) as ensure_connected,
-        pytest.raises(ValueError, match="slot out of range"),
-    ):
-        await getattr(push_lock, name)(slot, *args)
-
-    ensure_connected.assert_not_awaited()
-    assert not caplog.records
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("pin", ["", "12a4", "1" * 15])
-@pytest.mark.parametrize("name", ["set_keycode", "clear_keycode"])
-async def test_push_lock_keycode_refuses_a_bad_pin_without_connecting(
-    name: str, pin: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    push_lock, lock = _keycode_push_lock()
-
-    with (
-        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-        patch.object(
-            push_lock, "_ensure_connected", AsyncMock(return_value=lock)
-        ) as ensure_connected,
-        pytest.raises(ValueError, match="PIN must be"),
-    ):
-        await getattr(push_lock, name)(1, pin)
-
-    ensure_connected.assert_not_awaited()
-    getattr(lock, name).assert_not_awaited()
-    assert not caplog.records
-
-
-@pytest.mark.asyncio
-async def test_push_lock_keycode_refuses_a_bad_credential_type_without_connecting(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    push_lock, lock = _keycode_push_lock()
-
-    with (
-        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-        patch.object(
-            push_lock, "_ensure_connected", AsyncMock(return_value=lock)
-        ) as ensure_connected,
-        pytest.raises(ValueError, match="Credential type"),
-    ):
-        await push_lock.set_keycode_schedule(1, credential_type=0x100)
-
-    ensure_connected.assert_not_awaited()
-    lock.set_keycode_schedule.assert_not_awaited()
-    assert not caplog.records
 
 
 @pytest.mark.asyncio
@@ -9988,6 +9914,7 @@ async def test_a_clock_write_behind_a_get_log_runs_once_the_cooldown_ends(
         *ZONE_PAYLOAD_BAD_ARGUMENTS,
         *PARAMETER_BAD_ARGUMENTS,
         *UNITY_PARAMETER_BAD_ARGUMENTS,
+        *KEYCODE_BAD_ARGUMENTS,
     ],
 )
 async def test_push_commands_refuse_a_bad_argument(
