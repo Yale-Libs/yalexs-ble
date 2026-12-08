@@ -3590,6 +3590,12 @@ def _latch_reauth(address: str) -> None:
             "set_keycode_schedule",
             ": no KEYCODE_ACCESS reply",
         ),
+        (
+            "clear_all_keycodes",
+            (),
+            "clear_all_keycodes",
+            ": no KEYCODE_CLEAR_ALL reply",
+        ),
         ("get_parameter", (0xB2,), "get_parameter 0xB2", ""),
         ("set_parameter", (0xB2, 30), "set_parameter 0xB2", ""),
         ("get_unity_parameter", (0x01,), "get_unity_parameter 0x01", ""),
