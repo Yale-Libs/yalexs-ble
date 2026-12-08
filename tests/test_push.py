@@ -17,6 +17,7 @@ from bleak_retry_connector import BleakNotFoundError
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 import yalexs_ble
+from tests.helpers import PARAMETER_BAD_ARGUMENTS, bb_frame
 from yalexs_ble.activity_log import LogRecord
 from yalexs_ble.const import (
     ASSA_ABLOY_MFR_ID,
@@ -462,15 +463,8 @@ async def test_update_continues_after_battery_timeout():
     push_lock._name = "Test Lock"
 
     # Mock lock that times out on battery()
-    mock_lock = MagicMock()
-    mock_lock.lock_info = AsyncMock(return_value=TEST_LOCK_INFO)
-
-    # Battery times out
+    mock_lock = _answering_lock(push_lock)
     mock_lock.battery = AsyncMock(side_effect=TimeoutError("Battery timeout"))
-
-    # But other calls succeed
-    mock_lock.door_status = publishing_read(push_lock, DoorStatus.CLOSED)
-    mock_lock.lock_status = publishing_read(push_lock, LockStatus.LOCKED)
 
     push_lock._lock_info = TEST_LOCK_INFO
     push_lock._running = True
@@ -486,23 +480,22 @@ async def test_update_continues_after_battery_timeout():
         tx_power=0,
     )
 
-    with patch.object(push_lock, "_ensure_connected", return_value=mock_lock):
-        # Should NOT raise exception
-        await push_lock._update()
+    # Should NOT raise exception
+    await _run_update(push_lock, mock_lock)
 
-        # Battery call was attempted
-        mock_lock.battery.assert_called_once()
+    # Battery call was attempted
+    mock_lock.battery.assert_called_once()
 
-        # Other status calls still happened
-        mock_lock.door_status.assert_called_once()
-        mock_lock.lock_status.assert_called_once()
+    # Other status calls still happened
+    mock_lock.door_status.assert_called_once()
+    mock_lock.lock_status.assert_called_once()
 
-        # The display has valid lock/door (from the successful calls)
-        assert push_lock.lock_status == LockStatus.LOCKED
-        assert push_lock.door_status == DoorStatus.CLOSED
+    # The display has valid lock/door (from the successful calls)
+    assert push_lock.lock_status == LockStatus.LOCKED
+    assert push_lock.door_status == DoorStatus.CLOSED
 
-        # Battery should be None since it timed out
-        assert push_lock.battery is None
+    # Battery should be None since it timed out
+    assert push_lock.battery is None
 
 
 @pytest.mark.asyncio
@@ -724,13 +717,8 @@ async def test_update_continues_when_lock_info_probe_fails() -> None:
     push_lock._name = "Test Lock"
     push_lock._running = True
 
-    mock_lock = MagicMock()
+    mock_lock = _answering_lock(push_lock)
     mock_lock.lock_info = AsyncMock(side_effect=TimeoutError("probe timed out"))
-    mock_lock.battery = publishing_read(
-        push_lock, BatteryState(voltage=6.0, percentage=80)
-    )
-    mock_lock.door_status = publishing_read(push_lock, DoorStatus.CLOSED)
-    mock_lock.lock_status = publishing_read(push_lock, LockStatus.LOCKED)
 
     push_lock._advertisement_data = AdvertisementData(
         local_name="Test Lock",
@@ -742,8 +730,7 @@ async def test_update_continues_when_lock_info_probe_fails() -> None:
         tx_power=0,
     )
 
-    with patch.object(push_lock, "_ensure_connected", return_value=mock_lock):
-        await push_lock._update()
+    await _run_update(push_lock, mock_lock)
 
     # lock_info was attempted
     mock_lock.lock_info.assert_called_once()
@@ -774,15 +761,10 @@ async def test_update_continues_when_lock_info_probe_bleak_error() -> None:
     push_lock._name = "Test Lock"
     push_lock._running = True
 
-    mock_lock = MagicMock()
+    mock_lock = _answering_lock(push_lock)
     mock_lock.lock_info = AsyncMock(
         side_effect=BleakError("connection dropped during probe")
     )
-    mock_lock.battery = publishing_read(
-        push_lock, BatteryState(voltage=6.0, percentage=80)
-    )
-    mock_lock.door_status = publishing_read(push_lock, DoorStatus.CLOSED)
-    mock_lock.lock_status = publishing_read(push_lock, LockStatus.LOCKED)
 
     push_lock._advertisement_data = AdvertisementData(
         local_name="Test Lock",
@@ -794,8 +776,7 @@ async def test_update_continues_when_lock_info_probe_bleak_error() -> None:
         tx_power=0,
     )
 
-    with patch.object(push_lock, "_ensure_connected", return_value=mock_lock):
-        await push_lock._update()
+    await _run_update(push_lock, mock_lock)
 
     assert push_lock.lock_status == LockStatus.LOCKED
     assert push_lock._lock_info is not None
@@ -819,13 +800,8 @@ async def test_update_sets_slow_connection_params_when_always_connected():
     mock_client = MagicMock()
     mock_client.set_connection_params = AsyncMock()
 
-    mock_lock = MagicMock()
+    mock_lock = _answering_lock(push_lock)
     mock_lock.client = mock_client
-    mock_lock.battery = publishing_read(
-        push_lock, BatteryState(voltage=5.5, percentage=95)
-    )
-    mock_lock.door_status = publishing_read(push_lock, DoorStatus.CLOSED)
-    mock_lock.lock_status = publishing_read(push_lock, LockStatus.LOCKED)
 
     push_lock._lock_info = TEST_LOCK_INFO
     push_lock._advertisement_data = AdvertisementData(
@@ -838,8 +814,7 @@ async def test_update_sets_slow_connection_params_when_always_connected():
         tx_power=0,
     )
 
-    with patch.object(push_lock, "_ensure_connected", return_value=mock_lock):
-        await push_lock._update()
+    await _run_update(push_lock, mock_lock)
 
     mock_client.set_connection_params.assert_called_once_with(
         SLOW_MIN_INTERVAL, SLOW_MAX_INTERVAL, SLOW_LATENCY, SLOW_TIMEOUT
@@ -878,13 +853,8 @@ async def test_update_does_not_set_connection_params_when_not_always_connected()
     mock_client = MagicMock()
     mock_client.set_connection_params = AsyncMock()
 
-    mock_lock = MagicMock()
+    mock_lock = _answering_lock(push_lock)
     mock_lock.client = mock_client
-    mock_lock.battery = publishing_read(
-        push_lock, BatteryState(voltage=5.5, percentage=95)
-    )
-    mock_lock.door_status = publishing_read(push_lock, DoorStatus.CLOSED)
-    mock_lock.lock_status = publishing_read(push_lock, LockStatus.LOCKED)
 
     push_lock._lock_info = TEST_LOCK_INFO
     push_lock._advertisement_data = AdvertisementData(
@@ -897,8 +867,7 @@ async def test_update_does_not_set_connection_params_when_not_always_connected()
         tx_power=0,
     )
 
-    with patch.object(push_lock, "_ensure_connected", return_value=mock_lock):
-        await push_lock._update()
+    await _run_update(push_lock, mock_lock)
 
     mock_client.set_connection_params.assert_not_called()
 
@@ -920,13 +889,8 @@ async def test_update_handles_connection_params_failure():
         side_effect=BleakError("Failed to set params")
     )
 
-    mock_lock = MagicMock()
+    mock_lock = _answering_lock(push_lock)
     mock_lock.client = mock_client
-    mock_lock.battery = publishing_read(
-        push_lock, BatteryState(voltage=5.5, percentage=95)
-    )
-    mock_lock.door_status = publishing_read(push_lock, DoorStatus.CLOSED)
-    mock_lock.lock_status = publishing_read(push_lock, LockStatus.LOCKED)
 
     push_lock._lock_info = TEST_LOCK_INFO
     push_lock._advertisement_data = AdvertisementData(
@@ -939,9 +903,8 @@ async def test_update_handles_connection_params_failure():
         tx_power=0,
     )
 
-    with patch.object(push_lock, "_ensure_connected", return_value=mock_lock):
-        # Should NOT raise even though set_connection_params failed
-        await push_lock._update()
+    # Should NOT raise even though set_connection_params failed
+    await _run_update(push_lock, mock_lock)
 
     assert push_lock.lock_status == LockStatus.LOCKED
     mock_client.set_connection_params.assert_called_once()
@@ -987,8 +950,7 @@ async def test_battery_refresh_clears_seen_and_repoll_when_due():
     push_lock._next_battery_refresh_time = time.monotonic() - 1.0
     before_update = time.monotonic()
 
-    with patch.object(push_lock, "_ensure_connected", return_value=mock_lock):
-        await push_lock._update()
+    await _run_update(push_lock, mock_lock)
 
     # Battery should have been re-polled
     mock_lock.battery.assert_called_once()
@@ -1036,8 +998,7 @@ async def test_battery_refresh_not_due_skips_repoll():
     # Set the refresh deadline in the future — not yet due
     push_lock._next_battery_refresh_time = time.monotonic() + BATTERY_REFRESH_INTERVAL
 
-    with patch.object(push_lock, "_ensure_connected", return_value=mock_lock):
-        await push_lock._update()
+    await _run_update(push_lock, mock_lock)
 
     # Battery should NOT have been re-polled
     mock_lock.battery.assert_not_called()
@@ -1080,8 +1041,7 @@ async def test_battery_refresh_does_not_fire_when_not_always_connected():
     refresh_deadline = time.monotonic() - 1.0
     push_lock._next_battery_refresh_time = refresh_deadline
 
-    with patch.object(push_lock, "_ensure_connected", return_value=mock_lock):
-        await push_lock._update()
+    await _run_update(push_lock, mock_lock)
 
     # Refresh block should not have fired — battery skipped because it is
     # in _seen_this_session and always_connected is False
@@ -1699,11 +1659,8 @@ async def test_a_door_status_timeout_ends_the_cycle_before_the_lock_status_poll(
     mock_lock = _answering_lock(push_lock)
     mock_lock.door_status = AsyncMock(side_effect=TimeoutError)
 
-    with (
-        patch.object(push_lock, "_ensure_connected", return_value=mock_lock),
-        pytest.raises(TimeoutError),
-    ):
-        await push_lock._update()
+    with pytest.raises(TimeoutError):
+        await _run_update(push_lock, mock_lock)
 
     mock_lock.lock_status.assert_not_awaited()
 
@@ -2587,14 +2544,14 @@ async def test_push_lock_keycode_error_propagates_without_retry() -> None:
     ("method", "args"),
     [
         ("get_keycode", (1,)),
+        ("get_parameter", (0xB2,)),
+        ("set_parameter", (0xB2, 30)),
         ("get_unity_parameter", (0x01,)),
         ("set_unity_parameter", (0x0D, 0xFF)),
     ],
 )
 async def test_push_lock_commands_require_running(
-    method: str,
-    args: tuple[int, ...],
-    caplog: pytest.LogCaptureFixture,
+    method: str, args: tuple[object, ...], caplog: pytest.LogCaptureFixture
 ) -> None:
     push_lock, _ = _keycode_push_lock()
     push_lock._running = False
@@ -2664,6 +2621,8 @@ def _latch_reauth(address: str) -> None:
     ("method", "args", "name"),
     [
         ("set_keycode", (1, "135790"), "set_keycode"),
+        ("get_parameter", (0xB2,), "get_parameter 0xB2"),
+        ("set_parameter", (0xB2, 30), "set_parameter 0xB2"),
         ("get_unity_parameter", (0x01,), "get_unity_parameter 0x01"),
         ("set_unity_parameter", (0x0D, 0xFF), "set_unity_parameter 0x0D"),
     ],
@@ -3021,6 +2980,22 @@ def _activity_push_lock(
     return push_lock, mock_lock, received
 
 
+def _answer_writes(
+    session: Session, client: MagicMock, answer: Callable[[bytes], bytes | None]
+) -> list[bytes]:
+    """Keep each written command and notify the frame answer gives for it."""
+    session.cipher_encrypt = MagicMock(update=bytes)
+    written: list[bytes] = []
+
+    async def write(_char: object, command: bytearray, _response: bool) -> None:
+        written.append(bytes(command))
+        if (frame := answer(bytes(command))) is not None:
+            session._notify(0, bytearray(frame))
+
+    client.write_gatt_char = AsyncMock(side_effect=write)
+    return written
+
+
 def _drain_on_a_real_session(
     push_lock: PushLock, replies: list[bytes]
 ) -> tuple[Lock, list[bytes]]:
@@ -3030,15 +3005,8 @@ def _drain_on_a_real_session(
     """
     _ready_to_drain(push_lock)
     lock, session, client = _lock_on_a_real_session(push_lock)
-    session.cipher_encrypt = MagicMock(update=bytes)
     answers = iter(replies)
-    written: list[bytes] = []
-
-    async def answer(_char: object, command: bytearray, _response: bool) -> None:
-        written.append(bytes(command))
-        session._notify(0, bytearray(next(answers)))
-
-    client.write_gatt_char = AsyncMock(side_effect=answer)
+    written = _answer_writes(session, client, lambda _command: next(answers))
     return lock, written
 
 
@@ -6446,10 +6414,7 @@ async def test_failed_operation_leaves_the_status_poll_armed() -> None:
     assert push_lock.lock_status == LockStatus.UNKNOWN
     assert LockStatus not in push_lock._seen_this_session
 
-    with patch.object(
-        push_lock, "_ensure_connected", AsyncMock(return_value=mock_lock)
-    ):
-        await push_lock._update()
+    await _run_update(push_lock, mock_lock)
 
     mock_lock.lock_status.assert_awaited_once()
     # Read _lock_state: mypy narrowed lock_status from the earlier assert.
@@ -6945,10 +6910,7 @@ async def test_force_lock_status_poll_reads_past_seen_this_session() -> None:
     push_lock._force_lock_status_poll = True
     mock_lock = _answering_lock(push_lock)
 
-    with patch.object(
-        push_lock, "_ensure_connected", AsyncMock(return_value=mock_lock)
-    ):
-        await push_lock._update()
+    await _run_update(push_lock, mock_lock)
 
     mock_lock.lock_status.assert_awaited_once()
     assert push_lock.lock_status == LockStatus.LOCKED
@@ -7464,22 +7426,6 @@ async def test_an_op_response_the_lock_parses_holds_the_next_read_off():
     assert push_lock._earliest_update_time >= before + LOCK_STALE_STATE_DEBOUNCE_DELAY
 
 
-def _answer_frame(opcode: int, byte_4: int, payload: bytes) -> bytes:
-    """Build a 0xBB frame with the opcode, byte 4, and the payload from byte 8."""
-    frame = bytearray(RESPONSE_FRAME_LEN)
-    frame[0x00] = 0xBB
-    frame[0x01] = opcode
-    frame[0x04] = byte_4
-    frame[0x08 : 0x08 + len(payload)] = payload
-    frame[0x03] = _simple_checksum(frame)
-    return bytes(frame)
-
-
-def _parameter_answer(opcode: int, parameter: int, value: int) -> bytes:
-    """Build a 0xBB parameter answer with the opcode, the id, and the value."""
-    return _answer_frame(opcode, parameter, value.to_bytes(4, "little"))
-
-
 def _unity_answer(opcode: int, parameter: int, value: int, error: int = 0) -> bytes:
     """Build a 0xBB Unity reply with entry 0 set and entries 1 to 3 zero."""
     frame = bytearray(RESPONSE_FRAME_LEN)
@@ -7492,33 +7438,15 @@ def _unity_answer(opcode: int, parameter: int, value: int, error: int = 0) -> by
 
 # The battery answer holds 5.241 V, above the 3.0 V floor in _update_any_state.
 _STATUS_ANSWERS = {
-    (Commands.GETSTATUS.value, subtype.value): _answer_frame(
-        Commands.GETSTATUS.value, subtype.value, payload
+    (Commands.GETSTATUS.value, subtype.value): bb_frame(
+        Commands.GETSTATUS.value, subtype.value, value
     )
-    for subtype, payload in (
-        (StatusType.BATTERY, bytes.fromhex("7914")),
-        (StatusType.DOOR_ONLY, bytes([DoorStatus.CLOSED.value])),
-        (StatusType.LOCK_ONLY, bytes([LockStatus.LOCKED.value])),
+    for subtype, value in (
+        (StatusType.BATTERY, 0x1479),
+        (StatusType.DOOR_ONLY, DoorStatus.CLOSED.value),
+        (StatusType.LOCK_ONLY, LockStatus.LOCKED.value),
     )
 }
-
-
-def _record_and_answer(
-    session: Session, client: MagicMock, answers: dict[tuple[int, int], bytes]
-) -> list[bytes]:
-    """Record each command written to client and answer it by its bytes 1 and 4."""
-    # Pass-through encryption, so write_gatt_char receives each command unencrypted
-    # and can read its bytes 1 and 4.
-    session.cipher_encrypt = MagicMock(update=bytes)
-    written: list[bytes] = []
-
-    async def write_gatt_char(_char: Any, command: bytearray, _response: bool) -> None:
-        written.append(bytes(command))
-        if (answer := answers.get((command[0x01], command[0x04]))) is not None:
-            session._notify(0, bytearray(answer))
-
-    client.write_gatt_char = AsyncMock(side_effect=write_gatt_char)
-    return written
 
 
 @pytest.mark.asyncio
@@ -7540,65 +7468,31 @@ async def test_update_sends_no_settings_command(
     lock, session, client = _lock_on_a_real_session(push_lock)
     client.set_connection_params = AsyncMock()
     # Captured at the client, so a command from any poll site is seen.
-    written = _record_and_answer(session, client, _STATUS_ANSWERS)
+    written = _answer_writes(
+        session,
+        client,
+        lambda command: _STATUS_ANSWERS.get((command[0x01], command[0x04])),
+    )
 
-    with patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)):
-        await push_lock._update()
-        second_cycle_start = len(written)
-        await push_lock._update()
+    await _run_update(push_lock, lock)
+    await _run_update(push_lock, lock)
 
     push_lock._running = False
 
-    # The cycles wrote commands, so the check below is over real traffic.
-    assert written
-    settings_opcodes = {Commands.READSETTING.value, Commands.WRITESETTING.value}
-    assert [command for command in written if command[0x01] in settings_opcodes] == []
-    # The first cycle polls the battery, door, and lock status, so a
-    # second-cycle poll can only be the lock status poll that keeps an
-    # always-connected lock's connection alive.
-    assert [
-        (command[0x01], command[0x04]) for command in written[second_cycle_start:]
-    ] == second_cycle
+    first_cycle = [
+        (Commands.GETSTATUS.value, StatusType.BATTERY.value),
+        (Commands.GETSTATUS.value, StatusType.DOOR_ONLY.value),
+        (Commands.GETSTATUS.value, StatusType.LOCK_ONLY.value),
+    ]
+    assert [(c[0x01], c[0x04]) for c in written] == first_cycle + second_cycle
     assert push_lock.lock_status is LockStatus.LOCKED
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "args", "name"),
-    [
-        ("get_parameter", (0xB2,), "get_parameter 0xB2"),
-        ("set_parameter", (0xB2, 30), "set_parameter 0xB2"),
-    ],
-)
-async def test_push_parameter_commands_warn_once_on_no_answer(
-    method: str,
-    args: tuple[int, ...],
-    name: str,
+async def test_push_answers_without_lock_state_publish_no_state(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """One warning names the command, without a value, and says it was not answered."""
-    push_lock, lock, _session, client = _keycode_real_session("aa:bb:cc:dd:ee:37")
-    client.write_gatt_char = AsyncMock()
-
-    with (
-        caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
-        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
-        patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.01)),
-        pytest.raises(TimeoutError) as raised,
-    ):
-        await getattr(push_lock, method)(*args)
-
-    error = f"Test Lock: lock did not answer {name}"
-    assert str(raised.value) == error
-    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
-    assert warnings == [f"Test Lock: {name} failed: TimeoutError: {error}"]
-
-
-@pytest.mark.asyncio
-async def test_push_parameter_commands_publish_no_state(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A parameter answer publishes nothing and leaves the lock state as it was."""
+    """An answer without a lock state publishes nothing and keeps lock_state."""
     push_lock = _operational_push_lock("aa:bb:cc:dd:ee:39")
     lock, session, client = _lock_on_a_real_session(push_lock)
     before = LockState(
@@ -7610,19 +7504,18 @@ async def test_push_parameter_commands_publish_no_state(
     push_lock._lock_state = before
     published: list[LockState] = []
     push_lock.register_callback(lambda state, info, conn: published.append(state))
-    _record_and_answer(
-        session,
-        client,
-        {
-            **{
-                (opcode, 0xB2): _parameter_answer(opcode, 0xB2, 30)
-                for opcode in (Commands.READSETTING.value, Commands.WRITESETTING.value)
-            },
-            **{
-                (opcode, 0x0D): _unity_answer(opcode, 0x0D, 0xFF)
-                for opcode in (Commands.GETUNITY.value, Commands.SETUNITY.value)
-            },
+    answers = {
+        **{
+            (opcode, 0xB2): bb_frame(opcode, 0xB2, 30)
+            for opcode in (Commands.READSETTING.value, Commands.WRITESETTING.value)
         },
+        **{
+            (opcode, 0x0D): _unity_answer(opcode, 0x0D, 0xFF)
+            for opcode in (Commands.GETUNITY.value, Commands.SETUNITY.value)
+        },
+    }
+    _answer_writes(
+        session, client, lambda command: answers.get((command[0x01], command[0x04]))
     )
 
     with (
@@ -7647,7 +7540,7 @@ async def test_push_parameter_commands_publish_no_state(
             "set_parameter",
             (0xB2, 30),
             Commands.WRITESETTING,
-            _parameter_answer(Commands.WRITESETTING.value, 0xB2, 30),
+            bb_frame(Commands.WRITESETTING.value, 0xB2, 30),
             30,
             id="answered-write",
         ),
@@ -7663,7 +7556,7 @@ async def test_push_parameter_commands_publish_no_state(
             "get_parameter",
             (0xB2,),
             Commands.READSETTING,
-            _parameter_answer(Commands.READSETTING.value, 0xB2, 30),
+            bb_frame(Commands.READSETTING.value, 0xB2, 30),
             30,
             id="answered-read",
         ),
@@ -7708,7 +7601,9 @@ async def test_a_parameter_command_does_not_make_the_next_cycle_poll_the_lock_st
     answers = dict(_STATUS_ANSWERS)
     if answer is not None:
         answers[(opcode.value, args[0])] = answer
-    written = _record_and_answer(session, client, answers)
+    written = _answer_writes(
+        session, client, lambda command: answers.get((command[0x01], command[0x04]))
+    )
     published: list[LockState] = []
 
     with patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.01)):
@@ -7743,10 +7638,12 @@ async def test_keep_alive_after_an_answered_write_polls_the_lock_status() -> Non
     push_lock._client = lock
     client.set_connection_params = AsyncMock()
     answers = dict(_STATUS_ANSWERS)
-    answers[(Commands.WRITESETTING.value, 0xB2)] = _parameter_answer(
+    answers[(Commands.WRITESETTING.value, 0xB2)] = bb_frame(
         Commands.WRITESETTING.value, 0xB2, 30
     )
-    written = _record_and_answer(session, client, answers)
+    written = _answer_writes(
+        session, client, lambda command: answers.get((command[0x01], command[0x04]))
+    )
     published: list[LockState] = []
 
     # The first cycle polls the lock status, so the keep-alive's cycle has a reading.
@@ -7792,8 +7689,8 @@ async def test_keep_alive_after_an_answered_write_polls_the_lock_status() -> Non
             "set_parameter",
             (0xB2, 30),
             (0xB2, 3),
-            _parameter_answer(Commands.WRITESETTING.value, 0xB2, 30),
-            _parameter_answer(Commands.WRITESETTING.value, 0xB2, 3),
+            bb_frame(Commands.WRITESETTING.value, 0xB2, 30),
+            bb_frame(Commands.WRITESETTING.value, 0xB2, 3),
             30,
             id="parameter-write",
         ),
@@ -7855,45 +7752,7 @@ async def test_push_parameter_late_answer_is_taken_by_the_next_command_it_matche
 @pytest.mark.parametrize(
     ("name", "args", "error", "match"),
     [
-        ("get_parameter", (0x100,), ValueError, "not an unsigned one-byte value"),
-        ("set_parameter", (0x100, 30), ValueError, "not an unsigned one-byte value"),
-        (
-            "set_parameter",
-            (0xB2, 0x100000000),
-            ValueError,
-            "not an unsigned four-byte value",
-        ),
-        (
-            "get_parameter",
-            (float(0xB2),),
-            TypeError,
-            "Parameter id has type float, not int",
-        ),
-        ("get_parameter", (True,), TypeError, "Parameter id has type bool, not int"),
-        (
-            "set_parameter",
-            (float(0xB2), 30),
-            TypeError,
-            "Parameter id has type float, not int",
-        ),
-        (
-            "set_parameter",
-            (True, 30),
-            TypeError,
-            "Parameter id has type bool, not int",
-        ),
-        (
-            "set_parameter",
-            (0xB2, 30.0),
-            TypeError,
-            "Parameter value has type float, not int",
-        ),
-        (
-            "set_parameter",
-            (0xB2, True),
-            TypeError,
-            "Parameter value has type bool, not int",
-        ),
+        *PARAMETER_BAD_ARGUMENTS,
         (
             "get_unity_parameter",
             (0x100,),
@@ -7956,22 +7815,27 @@ async def test_push_parameter_late_answer_is_taken_by_the_next_command_it_matche
         ),
     ],
 )
-async def test_push_parameter_commands_refuse_a_bad_argument_without_connecting(
+async def test_push_commands_refuse_a_bad_argument(
     name: str,
     args: tuple[object, ...],
     error: type[Exception],
     match: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A bad argument raises TypeError or ValueError without taking the operation
-    lock."""
-    push_lock, _lock, _session, _client = _keycode_real_session("aa:bb:cc:dd:ee:42")
+    """A bad argument raises before connecting and logs nothing."""
+    push_lock, lock = _keycode_push_lock()
 
-    with pytest.raises(error, match=match):
-        # Held, so a command that took the operation lock would time out here.
-        async with push_lock._operation_lock, asyncio.timeout(1):
-            await getattr(push_lock, name)(*args)
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+        patch.object(
+            push_lock, "_ensure_connected", AsyncMock(return_value=lock)
+        ) as ensure_connected,
+        pytest.raises(error, match=match),
+    ):
+        await getattr(push_lock, name)(*args)
 
-    push_lock._running = False
+    ensure_connected.assert_not_awaited()
+    assert not caplog.records
 
 
 @pytest.mark.asyncio
@@ -8007,8 +7871,9 @@ async def test_a_unity_parameter_command_returns_the_value_in_the_reply(
 ) -> None:
     """The call sends one entry and returns the value the reply holds for it."""
     push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:43")
-    written = _record_and_answer(
-        session, client, {(answer[0x01], answer[0x04]): answer}
+    answers = {(answer[0x01], answer[0x04]): answer}
+    written = _answer_writes(
+        session, client, lambda command: answers.get((command[0x01], command[0x04]))
     )
 
     with patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)):
@@ -8037,14 +7902,13 @@ async def test_a_unity_parameter_error_byte_raises_unity_parameter_error(
     """A non-zero error byte raises UnityParameterError with command, id, and byte."""
     push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:44")
     parameter = args[0]
-    written = _record_and_answer(
-        session,
-        client,
-        {
-            (opcode.value, parameter): _unity_answer(
-                opcode.value, parameter, 0, error=error
-            )
-        },
+    answers = {
+        (opcode.value, parameter): _unity_answer(
+            opcode.value, parameter, 0, error=error
+        )
+    }
+    written = _answer_writes(
+        session, client, lambda command: answers.get((command[0x01], command[0x04]))
     )
 
     with (

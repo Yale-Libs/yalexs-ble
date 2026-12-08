@@ -10,6 +10,7 @@ from bleak_retry_connector import BLEDevice
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 import yalexs_ble
+from tests.helpers import PARAMETER_BAD_ARGUMENTS, bb_frame
 from yalexs_ble import util
 from yalexs_ble.const import (
     FIRMWARE_REVISION_CHARACTERISTIC,
@@ -795,6 +796,16 @@ def _connected_lock(
     return lock, session
 
 
+def _answered_by(session: Session, *frames: bytes) -> AsyncMock:
+    """Deliver frames on the notify path when the command is written."""
+
+    async def deliver(*_args: object, **_kwargs: object) -> None:
+        for frame in frames:
+            session._notify(0, bytearray(frame))
+
+    return AsyncMock(side_effect=deliver)
+
+
 def test_poll_response_matcher_takes_only_the_requested_subtype() -> None:
     """0xBB plus the polled opcode plus the byte[4] status type."""
     matches = _poll_response_matcher(Commands.GETSTATUS.value, StatusType.BATTERY.value)
@@ -1156,7 +1167,7 @@ async def test_set_keycode_pin_validation(pin: str) -> None:
     ],
 )
 async def test_lock_commands_require_a_connection(
-    method: str, args: tuple[int, ...]
+    method: str, args: tuple[object, ...]
 ) -> None:
     lock = _make_lock()
     with pytest.raises(DisconnectedError):
@@ -1762,17 +1773,6 @@ def test_op_response_callback_fires_on_op_responses_not_acks() -> None:
     assert op_calls == [1, 1]
 
 
-def _settings_frame(opcode: int, parameter: int, value: int) -> bytes:
-    """Build the 0xBB settings response with the opcode, the id, and the value."""
-    frame = bytearray(RESPONSE_FRAME_LEN)
-    frame[0x00] = 0xBB
-    frame[0x01] = opcode
-    frame[0x04] = parameter
-    frame[0x08:0x0C] = value.to_bytes(4, "little")
-    frame[0x03] = _simple_checksum(frame)
-    return bytes(frame)
-
-
 def _unity_frame(opcode: int, parameter: int, value: int) -> bytes:
     """Build the 0xBB Unity reply with entry 0 set and entries 1 to 3 zero."""
     frame = bytearray(RESPONSE_FRAME_LEN)
@@ -1781,16 +1781,6 @@ def _unity_frame(opcode: int, parameter: int, value: int) -> bytes:
     frame[0x04:0x07] = bytes((parameter, value, 0))
     frame[0x03] = _simple_checksum(frame)
     return bytes(frame)
-
-
-def _answered_by(session: Session, *frames: bytes) -> AsyncMock:
-    """Deliver frames on the notify path when the command is written."""
-
-    async def deliver(*_args: object, **_kwargs: object) -> None:
-        for frame in frames:
-            session._notify(0, bytearray(frame))
-
-    return AsyncMock(side_effect=deliver)
 
 
 @pytest.mark.asyncio
@@ -1810,7 +1800,7 @@ def _answered_by(session: Session, *frames: bytes) -> AsyncMock:
             (0x28, 0x005A005A),
             [
                 SETTINGS_WRITE_ACK,
-                _settings_frame(Commands.WRITESETTING.value, 0x28, value=5),
+                bb_frame(Commands.WRITESETTING.value, 0x28, value=5),
             ],
             5,
             [],
@@ -1819,7 +1809,7 @@ def _answered_by(session: Session, *frames: bytes) -> AsyncMock:
         pytest.param(
             "get_parameter",
             (0xB2,),
-            [_settings_frame(Commands.READSETTING.value, 0xB2, value=30)],
+            [bb_frame(Commands.READSETTING.value, 0xB2, value=30)],
             30,
             [],
             id="read-lone-answer",
@@ -1828,8 +1818,8 @@ def _answered_by(session: Session, *frames: bytes) -> AsyncMock:
             "get_parameter",
             (0xB2,),
             [
-                _settings_frame(Commands.READSETTING.value, 0x84, value=4000),
-                _settings_frame(Commands.READSETTING.value, 0xB2, value=30),
+                bb_frame(Commands.READSETTING.value, 0x84, value=4000),
+                bb_frame(Commands.READSETTING.value, 0xB2, value=30),
             ],
             30,
             [],
@@ -1840,7 +1830,7 @@ def _answered_by(session: Session, *frames: bytes) -> AsyncMock:
             (0xB2,),
             [
                 LOCK_FRAME,
-                _settings_frame(Commands.READSETTING.value, 0xB2, value=30),
+                bb_frame(Commands.READSETTING.value, 0xB2, value=30),
             ],
             30,
             [[LockStatus.UNLOCKED]],
@@ -1852,7 +1842,7 @@ def _answered_by(session: Session, *frames: bytes) -> AsyncMock:
             [
                 # Failure op-response with no operation in flight.
                 _op_response_frame(Commands.LOCK, OperationError.MECH_POSITION),
-                _settings_frame(Commands.READSETTING.value, 0xB2, value=30),
+                bb_frame(Commands.READSETTING.value, 0xB2, value=30),
             ],
             30,
             [[LockStatus.JAMMED]],
@@ -1926,14 +1916,14 @@ def _answered_by(session: Session, *frames: bytes) -> AsyncMock:
         ),
     ],
 )
-async def test_a_parameter_command_completes_on_its_own_bb_frame(
+async def test_a_command_that_moves_no_motor_completes_on_its_own_reply(
     method: str,
-    args: tuple[int, ...],
+    args: tuple[object, ...],
     frames: list[bytes],
-    value: int,
+    value: object,
     states: list[list[LockStateValue]],
 ) -> None:
-    """The command returns the value field of the 0xBB frame with its opcode and id."""
+    """The command completes on its own reply and not on a frame of another command."""
     received: list[list[LockStateValue]] = []
     lock, session = _connected_lock(lambda s: received.append(list(s)))
     session.client.write_gatt_char = _answered_by(session, *frames)
@@ -1958,7 +1948,7 @@ async def test_set_parameter_writes_the_value_little_endian_and_returns_the_answ
     lock, session = _connected_lock()
     session.client.write_gatt_char = _answered_by(
         session,
-        _settings_frame(Commands.WRITESETTING.value, parameter, value=value),
+        bb_frame(Commands.WRITESETTING.value, parameter, value=value),
     )
 
     assert await lock.set_parameter(parameter, value) == value
@@ -1978,59 +1968,7 @@ async def test_set_parameter_writes_the_value_little_endian_and_returns_the_answ
 @pytest.mark.parametrize(
     ("method", "args", "error", "match"),
     [
-        ("get_parameter", (-1,), ValueError, "not an unsigned one-byte value"),
-        ("get_parameter", (0x100,), ValueError, "not an unsigned one-byte value"),
-        ("set_parameter", (0x100, 30), ValueError, "not an unsigned one-byte value"),
-        ("set_parameter", (0xB2, -1), ValueError, "not an unsigned four-byte value"),
-        (
-            "set_parameter",
-            (0xB2, 0x100000000),
-            ValueError,
-            "not an unsigned four-byte value",
-        ),
-        (
-            "get_parameter",
-            (float(0xB2),),
-            TypeError,
-            "Parameter id has type float, not int",
-        ),
-        ("get_parameter", (True,), TypeError, "Parameter id has type bool, not int"),
-        (
-            "set_parameter",
-            (float(0xB2), 30),
-            TypeError,
-            "Parameter id has type float, not int",
-        ),
-        (
-            "set_parameter",
-            (True, 30),
-            TypeError,
-            "Parameter id has type bool, not int",
-        ),
-        (
-            "set_parameter",
-            (0xB2, 30.0),
-            TypeError,
-            "Parameter value has type float, not int",
-        ),
-        (
-            "set_parameter",
-            (0xB2, True),
-            TypeError,
-            "Parameter value has type bool, not int",
-        ),
-        (
-            "get_parameter",
-            (float(0x100),),
-            TypeError,
-            "Parameter id has type float, not int",
-        ),
-        (
-            "set_parameter",
-            (0xB2, float(0x100000000)),
-            TypeError,
-            "Parameter value has type float, not int",
-        ),
+        *PARAMETER_BAD_ARGUMENTS,
         (
             "get_unity_parameter",
             (-1,),
@@ -2111,11 +2049,13 @@ async def test_set_parameter_writes_the_value_little_endian_and_returns_the_answ
         ),
     ],
 )
-async def test_parameter_commands_reject_an_argument_the_frame_cannot_hold(
-    method: str, args: tuple[object, ...], error: type[Exception], match: str
+async def test_commands_refuse_a_bad_argument_and_write_nothing(
+    method: str,
+    args: tuple[object, ...],
+    error: type[Exception],
+    match: str,
 ) -> None:
-    """An argument the frame cannot hold raises TypeError or ValueError and nothing
-    is written."""
+    """A bad argument raises and nothing is written."""
     lock, session = _connected_lock()
     session.client.write_gatt_char = AsyncMock()
 
