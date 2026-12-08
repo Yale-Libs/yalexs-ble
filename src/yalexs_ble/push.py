@@ -195,7 +195,8 @@ AUTO_LOCK_READ_FAILURE_BACKOFF = 86400
 # Ack timeouts and response timeouts both count toward this one threshold.
 AUTO_LOCK_READ_FAILURE_THRESHOLD = 3
 
-# Failed drains in a row before the drain backs off for FAILURE_BACKOFF seconds.
+# Failed drains in a row before the drain backs off for
+# ACTIVITY_DRAIN_FAILURE_BACKOFF seconds.
 ACTIVITY_DRAIN_FAILURE_THRESHOLD = 3
 ACTIVITY_DRAIN_FAILURE_BACKOFF = 3600
 # GetLog reads allowed without a clean GetLogError, counted from the last one;
@@ -1848,10 +1849,6 @@ class PushLock:
             and time.monotonic() >= self._earliest_activity_drain_time
         )
 
-    def _activity_drain_window_open(self, started: float) -> bool:
-        """True for a read started before the drain window's end."""
-        return started < self._activity_drain_window_end
-
     def _owe_activity_drain(self) -> None:
         """Mark the activity log for a drain and start the drain task if one is due."""
         self._activity_drain_pending = True
@@ -1939,14 +1936,11 @@ class PushLock:
             if isinstance(first, int):
                 _LOGGER.info("%s: Activity log unread count: %d", self.name, first)
                 self._backlog_remaining = first
-                ended = await self._deliver_activity_log(
-                    await self._read_for_activity_drain(_get_log),
-                    first + ACTIVITY_DRAIN_MARGIN,
-                )
+                budget = first + ACTIVITY_DRAIN_MARGIN
+                delivered = await self._read_for_activity_drain(_get_log)
             else:
-                ended = await self._deliver_activity_log(
-                    (first, started), ACTIVITY_DRAIN_MARGIN
-                )
+                budget, delivered = ACTIVITY_DRAIN_MARGIN, (first, started)
+            ended = await self._deliver_activity_log(delivered, budget)
         except _ActivityDrainReadError:
             return False
         finally:
@@ -2014,7 +2008,7 @@ class PushLock:
                 finally:
                     warning.cancel()
             if end:
-                if not self._activity_drain_window_open(started):
+                if started >= self._activity_drain_window_end:
                     return True
                 budget, replies = ACTIVITY_DRAIN_MARGIN, 0
             elif replies == budget:
