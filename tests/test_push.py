@@ -3615,6 +3615,9 @@ async def test_push_lock_keycode_error_propagates_without_retry() -> None:
     [
         ("get_keycode", (1,)),
         ("get_status", (StatusType.RTC,)),
+        ("sync_rtc", ()),
+        ("set_rtc", (CLOCK_WRITE_TIME,)),
+        ("set_timezone_info", (ZONE_PAYLOAD,)),
     ],
 )
 async def test_push_lock_commands_require_running(
@@ -3689,6 +3692,9 @@ def _latch_reauth(address: str) -> None:
     [
         ("set_keycode", (1, "135790"), "set_keycode"),
         ("get_status", (StatusType.RTC,), "get_status 0x0A"),
+        ("sync_rtc", (), "sync_rtc"),
+        ("set_rtc", (CLOCK_WRITE_TIME,), "set_rtc"),
+        ("set_timezone_info", (ZONE_PAYLOAD,), "set_timezone_info"),
     ],
 )
 async def test_push_lock_command_timeout_keeps_the_connection(
@@ -3717,6 +3723,7 @@ async def test_push_lock_command_timeout_keeps_the_connection(
             wraps=push_lock._disconnect_with_timer,
         ) as idle_timer,
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.3)),
+        _patched_host_clock(_HOST_TIME),
         pytest.raises(TimeoutError, match=f"did not answer {name}$") as raised,
     ):
         push_lock._reset_disconnect_timer()
@@ -8564,40 +8571,6 @@ _HOST_TIME = CLOCK_WRITE_TIME - 0.5
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "args", "name"),
-    [
-        ("sync_rtc", (), "sync_rtc"),
-        ("set_rtc", (CLOCK_WRITE_TIME,), "set_rtc"),
-        ("set_timezone_info", (ZONE_PAYLOAD,), "set_timezone_info"),
-    ],
-)
-async def test_push_commands_that_move_no_motor_warn_once_on_no_answer(
-    method: str,
-    args: tuple[object, ...],
-    name: str,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """One warning names the command and says it was not answered."""
-    push_lock, lock, _session, client = _keycode_real_session("aa:bb:cc:dd:ee:37")
-    client.write_gatt_char = AsyncMock()
-
-    with (
-        caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
-        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
-        patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.01)),
-        _patched_host_clock(_HOST_TIME),
-        pytest.raises(TimeoutError) as raised,
-    ):
-        await getattr(push_lock, method)(*args)
-
-    error = f"Test Lock: lock did not answer {name}"
-    assert str(raised.value) == error
-    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
-    assert warnings == [f"Test Lock: {name} failed: TimeoutError: {error}"]
-
-
-@pytest.mark.asyncio
 async def test_push_answers_without_lock_state_publish_no_state(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -8824,18 +8797,6 @@ async def test_a_clock_write_behind_a_get_log_runs_once_the_cooldown_ends(
         *CLOCK_CALL_BAD_ARGUMENTS,
         *CLOCK_OFFSET_BAD_ARGUMENTS,
         *CLOCK_TIMESTAMP_BAD_ARGUMENTS,
-        (
-            "set_timezone_info",
-            (bytes(11),),
-            ValueError,
-            "Time zone payload is not 12 bytes: 11",
-        ),
-        (
-            "set_timezone_info",
-            (bytes(13),),
-            ValueError,
-            "Time zone payload is not 12 bytes: 13",
-        ),
         *ZONE_PAYLOAD_BAD_ARGUMENTS,
     ],
 )

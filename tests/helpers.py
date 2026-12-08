@@ -17,6 +17,13 @@ def bb_frame(opcode: int, byte_4: int, value: int) -> bytes:
     frame[0x01] = opcode
     frame[0x04] = byte_4
     frame[0x08:0x0C] = value.to_bytes(4, "little")
+    return checksummed(frame)
+
+
+def checksummed(frame: bytes | bytearray) -> bytes:
+    """Return frame with a valid simple checksum in byte 3."""
+    frame = bytearray(frame)
+    frame[0x03] = 0
     frame[0x03] = _simple_checksum(frame)
     return bytes(frame)
 
@@ -27,10 +34,7 @@ RTC_FRAME = bb_frame(Commands.GETSTATUS.value, StatusType.RTC.value, 1793448000)
 
 def with_checksum(hex_str: str) -> bytes:
     """Build a frame from hex with a valid simple checksum in byte 3."""
-    frame = bytearray.fromhex(hex_str)
-    frame[0x03] = 0
-    frame[0x03] = _simple_checksum(frame)
-    return bytes(frame)
+    return checksummed(bytes.fromhex(hex_str))
 
 
 def call_method(
@@ -101,8 +105,23 @@ CLOCK_OFFSET_BAD_ARGUMENTS = [
         id="a-nan-offset",
     ),
 ]
-# A set_timezone_info payload that is not bytes, refused by Lock and PushLock.
+# set_timezone_info payloads that are not 12 bytes of bytes, refused by Lock and
+# PushLock.
 ZONE_PAYLOAD_BAD_ARGUMENTS = [
+    pytest.param(
+        "set_timezone_info",
+        (bytes(11),),
+        ValueError,
+        "Time zone payload is not 12 bytes: 11",
+        id="an-11-byte-payload",
+    ),
+    pytest.param(
+        "set_timezone_info",
+        (bytes(13),),
+        ValueError,
+        "Time zone payload is not 12 bytes: 13",
+        id="a-13-byte-payload",
+    ),
     pytest.param(
         "set_timezone_info",
         ("abcdefghijkl",),

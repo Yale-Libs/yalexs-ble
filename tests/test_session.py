@@ -10,6 +10,7 @@ import pytest
 from bleak import BleakError
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from tests.helpers import with_checksum
 from yalexs_ble import util
 from yalexs_ble.const import Commands, OperationError, SettingType
 from yalexs_ble.lock import (
@@ -624,8 +625,8 @@ async def test_keycode_wait_skips_ack_and_wrong_slot() -> None:
     received: list[bytes] = []
     session = _make_session(received)
     matcher = _keycode_response_matcher(Commands.KEYCODE_GET.value, 200)
-    ack = _with_checksum("aa390000c800000000000000000000000000")
-    other_slot = _with_checksum("bb390000c900000000000000000000000000")
+    ack = with_checksum("aa390000c800000000000000000000000000")
+    other_slot = with_checksum("bb390000c900000000000000000000000000")
     answer = bytes.fromhex("bb39004ec800135790ffffffff0000000000")
 
     async def deliver(*_args: object, **_kwargs: object) -> None:
@@ -661,18 +662,6 @@ def test_keycode_error_message_names_the_error(
     assert str(err) == expected
     assert err.command == "commit_keycode"
     assert err.error == error
-
-
-def _with_checksum(hex_str: str) -> bytearray:
-    """Build an 18-byte frame with a valid simple checksum in byte[3].
-
-    _validate_response requires the 18-byte simple checksum to sum to zero;
-    byte[3] is the checksum field, so set it to whatever makes that hold.
-    """
-    frame = bytearray.fromhex(hex_str)
-    frame[0x03] = 0
-    frame[0x03] = util._simple_checksum(frame)
-    return frame
 
 
 async def _spin_until(predicate: Callable[[], bool]) -> None:
@@ -742,8 +731,8 @@ async def test_execute_operation_happy_path() -> None:
     write_cb = MagicMock(side_effect=lambda: order.append("write"))
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    ack = _with_checksum(_ACK_SECUREMODE)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    ack = with_checksum(_ACK_SECUREMODE)
+    op_response = with_checksum(_OP_RESPONSE_OK)
 
     async def feed() -> None:
         await _spin_until_written(client)
@@ -776,7 +765,7 @@ async def test_execute_operation_happy_path() -> None:
 
 
 def _write_delivering(
-    session: Session, frames: list[bytearray], error: BaseException | None = None
+    session: Session, frames: list[bytes], error: BaseException | None = None
 ) -> Callable[..., None]:
     """Build a write that delivers frames and then returns or fails, the order
     the host usually produces."""
@@ -804,8 +793,8 @@ async def test_execute_operation_happy_path_with_the_ack_inside_the_write() -> N
     write_cb = MagicMock(side_effect=lambda: order.append("write"))
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    ack = _with_checksum(_ACK_SECUREMODE)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    ack = with_checksum(_ACK_SECUREMODE)
+    op_response = with_checksum(_OP_RESPONSE_OK)
     client.write_gatt_char.side_effect = _write_delivering(session, [ack])
 
     async def feed() -> None:
@@ -845,8 +834,8 @@ async def test_a_raising_write_success_callback_does_not_abort_the_staged_wait(
     write_cb = MagicMock(side_effect=RuntimeError("hook bug"))
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    ack = _with_checksum(_ACK_SECUREMODE)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    ack = with_checksum(_ACK_SECUREMODE)
+    op_response = with_checksum(_OP_RESPONSE_OK)
 
     async def feed() -> None:
         await _spin_until_written(client)
@@ -880,11 +869,11 @@ async def test_the_result_callback_runs_once_before_the_wait_resolves() -> None:
     session, client = _make_operation_session()
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    ack = _with_checksum(_ACK_SECUREMODE)
-    other_opcode = _with_checksum("bb0a000000000000000000000000001f0200")
-    settled = _with_checksum(_SETTLED_STATUS)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
-    late_failure = _with_checksum(_OP_RESPONSE_FAILED)
+    ack = with_checksum(_ACK_SECUREMODE)
+    other_opcode = with_checksum("bb0a000000000000000000000000001f0200")
+    settled = with_checksum(_SETTLED_STATUS)
+    op_response = with_checksum(_OP_RESPONSE_OK)
+    late_failure = with_checksum(_OP_RESPONSE_FAILED)
     calls: list[tuple[bytes, bool]] = []
 
     def result_cb(frame: bytes) -> None:
@@ -921,8 +910,8 @@ async def test_a_raising_result_callback_still_completes_the_staged_wait(
     result_cb = MagicMock(side_effect=RuntimeError("callback bug"))
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    ack = _with_checksum(_ACK_SECUREMODE)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    ack = with_checksum(_ACK_SECUREMODE)
+    op_response = with_checksum(_OP_RESPONSE_OK)
 
     async def feed() -> None:
         await _spin_until_written(client)
@@ -956,10 +945,10 @@ async def test_execute_operation_ignores_foreign_frames() -> None:
     session, client = _make_operation_session(seen.append)
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    ack = _with_checksum(_ACK_SECUREMODE)
-    settled = _with_checksum(_SETTLED_STATUS)
-    foreign_ack = _with_checksum(_FOREIGN_ACK)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    ack = with_checksum(_ACK_SECUREMODE)
+    settled = with_checksum(_SETTLED_STATUS)
+    foreign_ack = with_checksum(_FOREIGN_ACK)
+    op_response = with_checksum(_OP_RESPONSE_OK)
 
     async def feed() -> None:
         await _spin_until_written(client)
@@ -1004,8 +993,8 @@ async def test_a_repeated_acknowledgment_is_inert_and_the_operation_completes() 
     session, client = _make_operation_session()
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    ack = _with_checksum(_ACK_SECUREMODE)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    ack = with_checksum(_ACK_SECUREMODE)
+    op_response = with_checksum(_OP_RESPONSE_OK)
     escaped: list[BaseException] = []
 
     async def feed() -> None:
@@ -1048,8 +1037,8 @@ async def test_operation_wait_skips_a_corrupt_frame_and_completes() -> None:
     session, client = _make_operation_session()
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    ack = _with_checksum(_ACK_SECUREMODE)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    ack = with_checksum(_ACK_SECUREMODE)
+    op_response = with_checksum(_OP_RESPONSE_OK)
     # The op-response frame with its checksum field broken, so it decodes as
     # this command's answer but fails validation.
     corrupt = bytearray(op_response)
@@ -1092,8 +1081,8 @@ async def test_operation_wait_skips_a_corrupt_frame_after_the_acknowledgment() -
     session, client = _make_operation_session()
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    ack = _with_checksum(_ACK_SECUREMODE)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    ack = with_checksum(_ACK_SECUREMODE)
+    op_response = with_checksum(_OP_RESPONSE_OK)
     corrupt = bytearray(op_response)
     corrupt[0x03] ^= 0xFF
 
@@ -1130,8 +1119,8 @@ async def test_operation_progress_is_cleared_so_the_plain_path_still_retries() -
     """
     session, client = _make_operation_session()
     progress = OperationProgress()
-    ack = _with_checksum(_ACK_SECUREMODE)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    ack = with_checksum(_ACK_SECUREMODE)
+    op_response = with_checksum(_OP_RESPONSE_OK)
 
     async def feed() -> None:
         await _spin_until_written(client)
@@ -1154,7 +1143,7 @@ async def test_operation_progress_is_cleared_so_the_plain_path_still_retries() -
 
     # A plain command behind the operation: its corrupt frame must still end
     # the wait and make _locked_write write the command again.
-    good = _with_checksum(_SETTLED_STATUS)
+    good = with_checksum(_SETTLED_STATUS)
     bad = bytearray(good)
     bad[0x03] ^= 0xFF
     frames = [bad, good]
@@ -1177,7 +1166,7 @@ async def test_execute_operation_op_response_before_ack() -> None:
     session, client = _make_operation_session()
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    op_response = with_checksum(_OP_RESPONSE_OK)
 
     async def feed() -> None:
         await _spin_until_written(client)
@@ -1216,7 +1205,7 @@ async def test_a_stale_same_opcode_op_response_completes_a_fresh_wait(
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
     # The same bytes a previous lock-opcode command's op-response carries.
-    stale_op_response = _with_checksum(_OP_RESPONSE_OK)
+    stale_op_response = with_checksum(_OP_RESPONSE_OK)
 
     async def feed() -> None:
         await _spin_until_written(client)
@@ -1273,7 +1262,7 @@ async def test_the_no_ack_wait_completes_on_the_op_response_alone(
 ) -> None:
     """A command not retried after its write waits on the op-response alone."""
     session, _ = _make_operation_session()
-    op_response = _with_checksum(_OP_RESPONSE_UNLOCK_OK)
+    op_response = with_checksum(_OP_RESPONSE_UNLOCK_OK)
     # A pinned clock makes the recorded op-response wait the whole budget.
     monkeypatch.setattr("yalexs_ble.session.monotonic", lambda: 1000.0)
     stage_waits = _spy_stage_waits(monkeypatch)
@@ -1373,11 +1362,11 @@ async def test_execute_operation_op_response_timeout(
     if retry_after_write:
         command = session.build_operation_command(Commands.LOCK, 0x04)
         command_name, opcode, operation_byte = "force_securemode", 0x0B, 0x04
-        ack = _with_checksum(_ACK_SECUREMODE)
+        ack = with_checksum(_ACK_SECUREMODE)
     else:
         command = session.build_operation_command(Commands.UNLOCK, 0x0A)
         command_name, opcode, operation_byte = "force_unlatch", 0x0A, 0x0A
-        ack = _with_checksum(_ACK_UNLATCH)
+        ack = with_checksum(_ACK_UNLATCH)
 
     async def feed() -> None:
         await _spin_until_written(client)
@@ -1422,8 +1411,8 @@ async def test_stage_deadlines_run_from_the_command_issue(
     session, client = _make_operation_session()
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    ack = _with_checksum(_ACK_SECUREMODE)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    ack = with_checksum(_ACK_SECUREMODE)
+    op_response = with_checksum(_OP_RESPONSE_OK)
 
     clock = {"now": 1000.0}
     monkeypatch.setattr("yalexs_ble.session.monotonic", lambda: clock["now"])
@@ -1480,9 +1469,9 @@ async def test_execute_with_response_matcher_skips_nonmatching_and_bad_frames() 
         return len(data) > 1 and data[0] == 0xBB and data[1] == 0x02
 
     # valid 0xBB 0x0B failure report, wrong opcode for this wait
-    nonmatching = _with_checksum(_OP_RESPONSE_FAILED)
-    good = _with_checksum(_SETTLED_STATUS)  # valid 0xBB 0x02, matches
-    bad = _with_checksum(_SETTLED_STATUS)
+    nonmatching = with_checksum(_OP_RESPONSE_FAILED)
+    good = with_checksum(_SETTLED_STATUS)  # valid 0xBB 0x02, matches
+    bad = bytearray(with_checksum(_SETTLED_STATUS))
     bad[0x03] = (bad[0x03] + 1) & 0xFF  # corrupt the checksum
 
     async def feed() -> None:
@@ -1558,7 +1547,7 @@ async def test_execute_operation_pays_the_cooldown_before_its_write(
         await real_sleep(0)
 
     monkeypatch.setattr("yalexs_ble.session.asyncio.sleep", fake_sleep)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    op_response = with_checksum(_OP_RESPONSE_OK)
 
     async def feed() -> None:
         await _spin_until_written(client)
@@ -1607,7 +1596,7 @@ async def test_execute_operation_disconnect_after_ack_is_operation_incomplete() 
     session, client = _make_operation_session()
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    ack = _with_checksum(_ACK_SECUREMODE)
+    ack = with_checksum(_ACK_SECUREMODE)
 
     async def feed() -> None:
         await _spin_until_written(client)
@@ -1640,7 +1629,7 @@ async def test_ack_and_disconnect_in_one_turn_is_operation_incomplete() -> None:
     session, client = _make_operation_session()
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    ack = _with_checksum(_ACK_SECUREMODE)
+    ack = with_checksum(_ACK_SECUREMODE)
 
     async def feed() -> None:
         await _spin_until_written(client)
@@ -1676,8 +1665,8 @@ async def test_op_response_and_disconnect_in_one_turn_returns_the_result() -> No
     session, client = _make_operation_session()
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    ack = _with_checksum(_ACK_SECUREMODE)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    ack = with_checksum(_ACK_SECUREMODE)
+    op_response = with_checksum(_OP_RESPONSE_OK)
 
     async def feed() -> None:
         await _spin_until_written(client)
@@ -1710,7 +1699,7 @@ async def test_a_result_recovered_at_a_disconnect_still_logs_a_missing_acknowled
     session, client = _make_operation_session()
     progress = OperationProgress()
     command = session.build_operation_command(Commands.UNLOCK, 0x0A)
-    op_response = _with_checksum(_OP_RESPONSE_UNLOCK_OK)
+    op_response = with_checksum(_OP_RESPONSE_UNLOCK_OK)
 
     async def feed() -> None:
         await _spin_until_written(client)
@@ -1744,8 +1733,8 @@ async def test_op_response_and_stage_two_timeout_in_one_turn_returns_the_result(
     session, client = _make_operation_session()
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    ack = _with_checksum(_ACK_SECUREMODE)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    ack = with_checksum(_ACK_SECUREMODE)
+    op_response = with_checksum(_OP_RESPONSE_OK)
     stage_waits = _spy_stage_waits(monkeypatch)
 
     async def feed() -> None:
@@ -1782,8 +1771,8 @@ async def test_an_op_response_behind_the_stage_two_timeout_returns_the_result(
     session, client = _make_operation_session()
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
-    ack = _with_checksum(_ACK_SECUREMODE)
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    ack = with_checksum(_ACK_SECUREMODE)
+    op_response = with_checksum(_OP_RESPONSE_OK)
     stage_waits = _spy_stage_waits(monkeypatch)
 
     async def feed() -> None:
@@ -1949,7 +1938,7 @@ async def test_a_write_error_after_the_acknowledgment_is_operation_incomplete(
     session, client = _make_operation_session()
     progress = OperationProgress()
     client.write_gatt_char.side_effect = _write_delivering(
-        session, [_with_checksum(_ACK_SECUREMODE)], error
+        session, [with_checksum(_ACK_SECUREMODE)], error
     )
 
     with pytest.raises(OperationIncompleteError, match=str(error)):
@@ -1974,7 +1963,7 @@ async def test_a_write_timeout_after_the_acknowledgment_is_operation_incomplete(
     session, client = _make_operation_session()
     progress = OperationProgress()
     client.write_gatt_char.side_effect = _write_delivering(
-        session, [_with_checksum(_ACK_SECUREMODE)], TimeoutError()
+        session, [with_checksum(_ACK_SECUREMODE)], TimeoutError()
     )
 
     with pytest.raises(OperationIncompleteError, match="TimeoutError"):
@@ -2000,10 +1989,10 @@ async def test_a_write_error_after_the_op_response_returns_the_result(
     """A write that errors once its op-response is recorded returns that result."""
     session, client = _make_operation_session()
     progress = OperationProgress()
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    op_response = with_checksum(_OP_RESPONSE_OK)
     client.write_gatt_char.side_effect = _write_delivering(
         session,
-        [_with_checksum(_ACK_SECUREMODE), op_response],
+        [with_checksum(_ACK_SECUREMODE), op_response],
         error,
     )
 
@@ -2028,7 +2017,7 @@ async def test_a_write_error_after_an_unacknowledged_op_response_logs_the_comple
     write failed."""
     session, client = _make_operation_session()
     progress = OperationProgress()
-    op_response = _with_checksum(_OP_RESPONSE_OK)
+    op_response = with_checksum(_OP_RESPONSE_OK)
     client.write_gatt_char.side_effect = _write_delivering(
         session, [op_response], BleakError("write failed")
     )
@@ -2083,7 +2072,7 @@ async def test_notify_returns_when_only_ack_is_armed_and_frame_does_not_match() 
     session._notify_matcher = None
 
     # A settled GETSTATUS (0xBB) never matches the 0xAA ack matcher.
-    frame = _with_checksum(_SETTLED_STATUS)
+    frame = with_checksum(_SETTLED_STATUS)
     session._notify(0, bytearray(frame))
 
     assert offered == [bytes(frame)]

@@ -5,7 +5,7 @@ import bisect
 import logging
 import math
 import os
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from time import time
 from typing import Any, TypeVar, cast
 
@@ -326,6 +326,7 @@ class ActivityLogOverrunError(ResponseError):
 
 
 _GETLOG_MATCHER = _poll_response_matcher(Commands.GETLOG.value)
+_SETRTC_REPLY_MATCHER = _first_reply_matcher(Commands.SETRTC.value)
 
 
 class Lock:
@@ -1070,8 +1071,11 @@ class Lock:
             )
 
         command = session.build_command(Commands.SETRTC)
-        times = await self._write_rtc(
-            command, "sync_rtc", prepare=fill_the_second_at_its_moment
+        _, times = await session.execute_timed(
+            command,
+            "sync_rtc",
+            _SETRTC_REPLY_MATCHER,
+            prepare=fill_the_second_at_its_moment,
         )
         return RtcWrite(util._bytes_to_int(command[0x04:0x08]), times)
 
@@ -1087,27 +1091,10 @@ class Lock:
         command = self.session.build_command(Commands.SETRTC)
         command[0x04:0x08] = util._int_to_bytes(timestamp, 4)
         _LOGGER.debug("%s: Setting the clock to %d", self.name, timestamp)
-        return RtcWrite(timestamp, await self._write_rtc(command, "set_rtc"))
-
-    async def _write_rtc(
-        self,
-        command: bytearray,
-        command_name: str,
-        *,
-        prepare: Callable[[bytearray], Awaitable[None]] | None = None,
-    ) -> ExchangeTimes:
-        """Send a SetRTC command and return the times of its write."""
-        assert self.session is not None  # nosec
-        response, times = await self.session.execute_timed(
-            command,
-            command_name,
-            _first_reply_matcher(Commands.SETRTC.value),
-            prepare=prepare,
+        _, times = await self.session.execute_timed(
+            command, "set_rtc", _SETRTC_REPLY_MATCHER
         )
-        _LOGGER.debug(
-            "%s: The lock answered the clock write with %s", self.name, response.hex()
-        )
-        return times
+        return RtcWrite(timestamp, times)
 
     @raise_if_not_connected
     async def set_timezone_info(self, payload: bytes) -> bytes:
@@ -1126,11 +1113,7 @@ class Lock:
             "set_timezone_info",
             _operation_response_matcher(Commands.TIMEZONE_INFO.value),
         )
-        reply = bytes(response[0x04:0x10])
-        _LOGGER.debug(
-            "%s: The lock answered the time zone write with %s", self.name, reply.hex()
-        )
-        return reply
+        return response[0x04:0x10]
 
     @raise_if_not_connected
     async def get_log(self) -> bytes:
