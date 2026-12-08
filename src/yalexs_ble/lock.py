@@ -276,11 +276,7 @@ def validate_credential_type(credential_type: int) -> None:
     _validate_unsigned(credential_type, 1, "Credential type")
 
 
-def validate_keycode_access(
-    access_type: int = KEYCODE_ACCESS_ALWAYS,
-    start_time: int = 0,
-    end_time: int = 0,
-) -> None:
+def validate_keycode_access(access_type: int, start_time: int, end_time: int) -> None:
     """Check only that each value fits its field.
 
     What a value means is between the consumer and its lock.
