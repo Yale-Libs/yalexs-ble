@@ -485,7 +485,7 @@ class Session:
             try:
                 async with util.asyncio_timeout(RESPONSE_TIMEOUT):
                     if attempt:
-                        await self._wait_for_cooldown_or_answer(future)
+                        await self._wait_for_cooldown(future)
                         if prepare is not None:
                             await self._prepare_unless_answered(
                                 command, prepare, future
@@ -671,18 +671,21 @@ class Session:
             return 0.0
         return COOLDOWN_TIME - (monotonic() - self._last_callback_time)
 
-    async def _wait_for_cooldown(self) -> None:
-        while (remaining := self._cooldown_remaining()) > 0:
+    async def _wait_for_cooldown(
+        self, answer: asyncio.Future[bytes] | None = None
+    ) -> None:
+        """Wait out the cooldown, unless answer is done first."""
+        while (answer is None or not answer.done()) and (
+            remaining := self._cooldown_remaining()
+        ) > 0:
             _LOGGER.debug("%s: Waiting %s for lock to settle", self.name, remaining)
             # If we send commands to fast the lock may crash and stop
             # advertising. This is a workaround to avoid that since
             # it means a battery pull is required to recover.
-            await asyncio.sleep(remaining)
-
-    async def _wait_for_cooldown_or_answer(self, answer: asyncio.Future[bytes]) -> None:
-        """Wait out the cooldown, unless answer completes first."""
-        while not answer.done() and (remaining := self._cooldown_remaining()) > 0:
-            await asyncio.wait((answer,), timeout=remaining)
+            if answer is None:
+                await asyncio.sleep(remaining)
+            else:
+                await asyncio.wait((answer,), timeout=remaining)
 
     async def _prepare_unless_answered(
         self,

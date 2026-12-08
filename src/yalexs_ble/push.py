@@ -72,6 +72,7 @@ from .session import (
 )
 from .util import (
     _exc_cause,
+    _exc_detail,
     asyncio_timeout,
     encode_keycode_pin,
     is_disconnected_error,
@@ -1280,9 +1281,7 @@ class PushLock:
         op_attr = operation.op_attr
         _LOGGER.debug("%s: Starting %s", self.name, op_attr)
         try:
-            lock = await self._ensure_connected()
-            self._raise_if_stopped("Lock operation")
-            self._command_may_have_reached_lock = True
+            lock = await self._connect_for("Lock operation")
             self._end_a_retry_under_precedence(self._operation_failure)
             self._cancel_future_update()
             # Opened before the write: a status handled while the write is
@@ -1481,14 +1480,16 @@ class PushLock:
                     raise
                 raise self._stopped_error(name) from err
             if isinstance(outcome, TimeoutError):
-                detail = f": {outcome}" if str(outcome) else ""
                 raise TimeoutError(  # noqa: TRY301
-                    f"{self.name}: lock did not answer {name}{detail}"
+                    f"{self.name}: lock did not answer {name}{_exc_detail(outcome)}"
                 ) from outcome
         except Exception as err:
-            detail = f": {err}" if str(err) else ""
             _LOGGER.debug(
-                "%s: %s failed: %s%s", self.name, name, type(err).__name__, detail
+                "%s: %s failed: %s%s",
+                self.name,
+                name,
+                type(err).__name__,
+                _exc_detail(err),
             )
             raise
         return outcome
@@ -1500,9 +1501,7 @@ class PushLock:
         """Run one attempt; a TimeoutError from the command's wait is returned."""
         # Not reconnected to resend after a stop.
         self._raise_if_stopped(name)
-        lock = await self._ensure_connected()
-        self._raise_if_stopped(name)
-        self._command_may_have_reached_lock = True
+        lock = await self._connect_for(name)
         try:
             result = await operation(lock)
         except TimeoutError as err:
@@ -1511,6 +1510,14 @@ class PushLock:
         self._record_auth_success()
         self._complete_operation(time.monotonic())
         return result
+
+    async def _connect_for(self, name: str) -> Lock:
+        """Connect for an attempt at name, raising the stopped error for a stop during
+        the connect; past here its command may reach the lock."""
+        lock = await self._ensure_connected()
+        self._raise_if_stopped(name)
+        self._command_may_have_reached_lock = True
+        return lock
 
     def _raise_if_stopped(self, name: str) -> None:
         """Raise the stopped error for name when the PushLock is not running."""
