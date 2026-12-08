@@ -330,6 +330,14 @@ def _validate_int(value: object, name: str) -> int:
     return value
 
 
+def _validate_int_or_float(value: object, name: str) -> float:
+    """Return value, or raise TypeError for a bool or a value that is not an int or
+    float."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise _type_error(name, value, "int or float")
+    return value
+
+
 def _validate_unsigned(value: object, length: int, name: str) -> None:
     """Raise TypeError for a bool or a non-int, and ValueError for a value outside
     length unsigned bytes."""
@@ -363,9 +371,7 @@ def validate_rtc_timestamp(timestamp: int) -> None:
 
 def validate_rtc_offset(offset: float) -> None:
     """Raise TypeError or ValueError for an offset sync_rtc does not accept."""
-    if isinstance(offset, bool) or not isinstance(offset, int | float):
-        raise _type_error("Clock offset", offset, "int or float")
-    if not math.isfinite(offset):
+    if not math.isfinite(_validate_int_or_float(offset, "Clock offset")):
         raise ValueError(f"Clock offset is not finite: {offset}")
 
 

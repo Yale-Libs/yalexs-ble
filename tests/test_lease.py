@@ -31,7 +31,9 @@ from tests.helpers import (
     _patched_host_clock,
     _write_delivering,
     _write_returning_first,
+    lock_decryptor,
     spin_until,
+    with_bad_checksum,
     with_checksum,
 )
 from yalexs_ble.const import (
@@ -69,10 +71,8 @@ from yalexs_ble.session import (
 _LEASE_COMMAND = bytes.fromhex("ee42" + "00" * 14 + "0200")
 _LEASE_ACK = with_checksum("aa42" + "00" * 14 + "0200")
 _LEASE_REPLY = with_checksum("bb42" + "00" * 14 + "0000")
-# _LEASE_REPLY with its checksum byte changed, so the frame fails its checksum.
-_CORRUPT_LEASE_REPLY = (
-    _LEASE_REPLY[:0x03] + bytes([_LEASE_REPLY[0x03] ^ 0x01]) + _LEASE_REPLY[0x04:]
-)
+# _LEASE_REPLY with its checksum broken, so the frame fails its checksum.
+_CORRUPT_LEASE_REPLY = with_bad_checksum(_LEASE_REPLY)
 # A DOOR_ONLY status push with the door open.
 _DOOR_OPEN_PUSH = with_checksum("bb0200002e00000003000000000000000000")
 
@@ -325,7 +325,7 @@ async def test_a_lease_with_a_bad_limit_is_refused_before_anything(
         patch.object(
             push_lock, "_ensure_connected", new_callable=AsyncMock
         ) as ensure_connected,
-        pytest.raises(error, match=message),
+        pytest.raises(error, match=f"^Test Lock: {message}"),
     ):
         await push_lock.lease_lock("test_lease", operation, **kwargs)
 
@@ -444,6 +444,7 @@ async def test_the_idle_disconnect_keeps_the_link_during_a_lease(
         await asyncio.wait_for(lease, 1)
 
     assert "Test Lock: Disconnect timer reset due to operation lock" in caplog.text
+    push_lock._cancel_disconnect_timer()
 
 
 async def _pushed_into_an_open_wait(
@@ -646,7 +647,7 @@ async def test_an_exchange_of_a_bad_command_or_timeout_raises_and_writes_nothing
     push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ee:d1")
 
     async def operation(leased: LeasedLock) -> None:
-        with pytest.raises(error, match=message):
+        with pytest.raises(error, match=f"^Test Lock: {message}"):
             await leased.exchange(command, reply=_REPLY, timeout=timeout)
 
     with _connected_to(push_lock, lock):
@@ -813,12 +814,8 @@ async def test_a_reply_that_reports_an_error_is_returned_as_it_is() -> None:
         side_effect=_write_delivering(session, [refused])
     )
 
-    async def operation(leased: LeasedLock) -> bytes:
-        reply, _ = await leased.exchange(_LEASE_COMMAND, reply=_REPLY)
-        return reply
-
     with _connected_to(push_lock, lock):
-        assert await push_lock.lease_lock("test_lease", operation) == refused
+        assert await push_lock.lease_lock("test_lease", _answered_exchange) == refused
 
 
 @pytest.mark.asyncio
@@ -1079,11 +1076,8 @@ async def test_a_stop_during_an_exchange_lets_the_shutdown_write_follow_it() -> 
     written_once = asyncio.Event()
     client.write_gatt_char = AsyncMock(side_effect=lambda *_: written_once.set())
 
-    async def operation(leased: LeasedLock) -> None:
-        await leased.exchange(_LEASE_COMMAND, reply=_REPLY, timeout=5.0)
-
     with _connected_to(push_lock, lock):
-        lease = asyncio.create_task(push_lock.lease_lock("test_lease", operation))
+        lease = asyncio.create_task(push_lock.lease_lock("test_lease", _in_an_exchange))
         await asyncio.wait_for(written_once.wait(), 1)
         push_lock._cancel()
         with pytest.raises(ResultUnknownError, match="stopped during test_lease"):
@@ -1837,6 +1831,7 @@ async def test_a_value_returned_in_the_turn_its_longest_time_lapses_is_kept() ->
         assert await lease == "value"
 
     assert push_lock.auth == AuthState(successful=True)
+    push_lock._cancel_disconnect_timer()
 
 
 @pytest.mark.asyncio
@@ -2136,6 +2131,7 @@ async def test_without_a_lease_an_always_connected_lock_is_sent_no_nop() -> None
         await asyncio.wait_for(updated.wait(), 1)
 
     client.write_gatt_char.assert_not_awaited()
+    push_lock._cancel_keepalive_timer()
 
 
 @pytest.mark.asyncio
@@ -2204,6 +2200,7 @@ async def test_a_lease_writes_a_nop_each_keep_alive_time_and_no_status_poll(
     gaps = [later - earlier for earlier, later in itertools.pairwise(written_at)]
     assert min(gaps) > 0.02 - 0.001
     assert "Rescheduling update" not in caplog.text
+    push_lock._cancel_keepalive_timer()
 
 
 @pytest.mark.asyncio
@@ -2312,10 +2309,11 @@ async def test_a_nop_and_a_command_due_together_are_written_one_at_a_time() -> N
         with _connected_to(push_lock, lock):
             assert await push_lock.lease_lock("test_lease", operation) == 1
 
-    decryptor = Cipher(algorithms.AES(key), modes.CBC(bytes(16))).decryptor()
-    assert [
-        decryptor.update(frame[:16]) + frame[16:] for frame, _ in _writes(client)
-    ] == [NOP_FRAME, _LEASE_COMMAND_WRITTEN]
+    decrypt_at_the_lock = lock_decryptor(key, modes.CBC(bytes(16)))
+    assert [decrypt_at_the_lock(frame) for frame, _ in _writes(client)] == [
+        NOP_FRAME,
+        _LEASE_COMMAND_WRITTEN,
+    ]
     assert [response for _, response in _writes(client)] == [False, True]
 
 
