@@ -1457,46 +1457,19 @@ async def test_execute_with_response_matcher_skips_nonmatching_and_bad_frames() 
 
 @pytest.mark.asyncio
 async def test_cooldown_paces_a_command_behind_the_last_frame(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """With the cooldown enabled, a command waits out the rest of COOLDOWN_TIME.
 
-    Both write paths share this wait. A command sent too soon after a frame
-    can stop the lock advertising, which needs a battery pull to recover, so
-    the session paces itself off the last frame it saw.
+    Both write paths share this wait, and its debug line gives the seconds left.
+    A command sent too soon after a frame can stop the lock advertising, which
+    needs a battery pull to recover, so the session paces itself off the last
+    frame it saw.
     """
     session, _ = _make_operation_session()
     session.enable_cooldown()
     clock = {"now": 1000.0}
     monkeypatch.setattr("yalexs_ble.session.monotonic", lambda: clock["now"])
-    session._last_callback_time = clock["now"] - 0.2
-    slept: list[float] = []
-
-    async def fake_sleep(delay: float) -> None:
-        slept.append(delay)
-        clock["now"] += delay
-
-    monkeypatch.setattr("yalexs_ble.session.asyncio.sleep", fake_sleep)
-    await session._wait_for_cooldown()
-
-    assert slept == [pytest.approx(COOLDOWN_TIME - 0.2)]
-
-
-def _patch_session_clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
-    """Patch monotonic in session.py to return clock["now"], which starts at 1000.0."""
-    clock = {"now": 1000.0}
-    monkeypatch.setattr("yalexs_ble.session.monotonic", lambda: clock["now"])
-    return clock
-
-
-@pytest.mark.asyncio
-async def test_the_cooldown_debug_line_gives_the_seconds_left(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """The cooldown debug line gives the seconds left, and the wait sleeps for them."""
-    session, _ = _make_operation_session()
-    session.enable_cooldown()
-    clock = _patch_session_clock(monkeypatch)
     # These values are exact in binary, and the gap differs from the seconds left,
     # so the line shows which of the two it gives.
     session._last_callback_time = clock["now"] - 0.0625
@@ -1567,6 +1540,13 @@ async def test_execute_operation_pays_the_cooldown_before_its_write(
     assert slept == [pytest.approx(COOLDOWN_TIME - 0.2)]
 
 
+def _patch_session_clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
+    """Patch monotonic in session.py to return clock["now"], which starts at 1000.0."""
+    clock = {"now": 1000.0}
+    monkeypatch.setattr("yalexs_ble.session.monotonic", lambda: clock["now"])
+    return clock
+
+
 @pytest.mark.asyncio
 async def test_a_corrupt_frame_ends_the_wait_and_the_re_send_waits_out_the_cooldown(
     monkeypatch: pytest.MonkeyPatch,
@@ -1598,10 +1578,11 @@ async def test_a_corrupt_frame_ends_the_wait_and_the_re_send_waits_out_the_coold
 
     monkeypatch.setattr("yalexs_ble.session.asyncio.wait", fake_wait)
     session.client.write_gatt_char = AsyncMock(side_effect=deliver)
+    start = clock["now"]
     result = await session.execute(bytearray(18), "get_parameter", matcher)
 
     assert result == READ_ANSWER
-    assert written_at == [1000.0, pytest.approx(1000.0 + 1.5 * COOLDOWN_TIME)]
+    assert written_at == [start, pytest.approx(start + 1.5 * COOLDOWN_TIME)]
     # The corrupt frame was withheld from the state callback.
     assert received == [READ_ACK, READ_ANSWER]
 
@@ -1615,7 +1596,7 @@ async def test_an_answer_during_the_re_send_pause_is_taken_without_a_re_send(
     session = _make_session(received)
     session.enable_cooldown()
     # The clock stands still, so only the answer can end the pause.
-    monkeypatch.setattr("yalexs_ble.session.monotonic", lambda: 1000.0)
+    _patch_session_clock(monkeypatch)
 
     async def deliver(*_args: object, **_kwargs: object) -> None:
         session._notify(0, bytearray(CORRUPT_ANSWER))
@@ -1638,10 +1619,10 @@ async def test_a_frame_after_the_cooldown_cannot_answer_a_command_before_its_wri
     """The first attempt is written without the re-send pause."""
     session = _make_session([])
     session.enable_cooldown()
-    monkeypatch.setattr("yalexs_ble.session.monotonic", lambda: 1000.0)
+    clock = _patch_session_clock(monkeypatch)
     # A frame arrived after execute() had waited out its cooldown, while the command
     # waited for the session lock, so the test calls _locked_write directly.
-    session._last_callback_time = 1000.0
+    session._last_callback_time = clock["now"]
     session.client.write_gatt_char = AsyncMock(
         side_effect=_write_delivering(session, [bytearray(READ_ANSWER)])
     )
