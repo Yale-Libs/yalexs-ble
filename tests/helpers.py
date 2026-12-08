@@ -28,6 +28,11 @@ def checksummed(frame: bytes | bytearray) -> bytes:
     return bytes(frame)
 
 
+def with_bad_checksum(frame: bytes) -> bytes:
+    """Return frame with the low bit of its checksum, byte 3, flipped."""
+    return bytes([*frame[:0x03], frame[0x03] ^ 0x01, *frame[0x04:]])
+
+
 def unity_frame(opcode: int, parameter: int, value: int, error: int = 0) -> bytes:
     """Build a 0xBB Unity reply with entry 0 set and entries 1 to 3 zero."""
     frame = bytearray(RESPONSE_FRAME_LEN)
