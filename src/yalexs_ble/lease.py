@@ -22,6 +22,18 @@ LEASE_WATCHDOG = 10.0
 LEASE_MAX_TIME = 900.0
 
 
+def _require_above_zero(lock_name: str, name: str, value: float) -> None:
+    """Raise TypeError for a bool or a value that is not an int or float, and
+    ValueError for one that is not above zero, NaN included."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError(
+            f"{lock_name}: {name} has type {type(value).__name__}, not int or float: "
+            f"{value!r}"
+        )
+    if not value > 0:
+        raise ValueError(f"{lock_name}: {name} must be above zero, got {value}")
+
+
 class LeaseEndedError(YaleXSBLEError):
     """Raised by an exchange of a lease that has ended; that exchange wrote nothing."""
 
@@ -82,10 +94,7 @@ class LeasedLock:
                 f"{self._lock_name()}: a command is {RESPONSE_FRAME_LEN} bytes, "
                 f"got {len(command)}"
             )
-        if not timeout > 0:
-            raise ValueError(
-                f"{self._lock_name()}: timeout must be above zero, got {timeout}"
-            )
+        _require_above_zero(self._lock_name(), "timeout", timeout)
         async with self._exchanges:
             if self._ended or self._operation_done():
                 raise LeaseEndedError(
