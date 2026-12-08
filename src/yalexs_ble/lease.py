@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
 from .const import RESPONSE_FRAME_LEN, ExchangeTimes
-from .lock import Lock
+from .lock import Lock, _validate_int_or_float
 from .session import RESPONSE_TIMEOUT, YaleXSBLEError
 from .util import _exc_type_and_cause
 
@@ -26,12 +26,7 @@ LEASE_MAX_TIME = 900.0
 def _require_above_zero(lock_name: str, name: str, value: float) -> None:
     """Raise TypeError for a bool or a value that is not an int or float, and
     ValueError for one that is not above zero, NaN included."""
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise TypeError(
-            f"{lock_name}: {name} has type {type(value).__name__}, not int or float: "
-            f"{value!r}"
-        )
-    if not value > 0:
+    if not _validate_int_or_float(value, f"{lock_name}: {name}") > 0:
         raise ValueError(f"{lock_name}: {name} must be above zero, got {value}")
 
 
