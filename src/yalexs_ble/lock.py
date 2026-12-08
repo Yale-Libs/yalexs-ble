@@ -5,13 +5,12 @@ import bisect
 import logging
 import math
 import os
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Callable, Iterable
 from time import time
 from typing import Any, TypeVar, cast
 
 from bleak import BleakError
 from bleak_retry_connector import (
-    BLEAK_RETRY_EXCEPTIONS,
     MAX_CONNECT_ATTEMPTS,
     BleakClientWithServiceCache,
     BLEDevice,
@@ -50,6 +49,7 @@ from .session import (
     Session,
     UnityParameterError,
     YaleXSBLEError,
+    _disconnect_client,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -223,48 +223,42 @@ def validate_keycode_slot(slot: int) -> None:
         raise ValueError(f"Keycode slot out of range (1-{KEYCODE_MAX_SLOT}): {slot}")
 
 
-def validate_status_type(status_type: int) -> None:
-    """Raise ValueError for a status type that does not fit one unsigned byte."""
-    if not 0 <= status_type <= 0xFF:
+def _validate_int(value: object, name: str) -> int:
+    """Return value, or raise TypeError for a bool or a value that is not an int."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} has type {type(value).__name__}, not int: {value!r}")
+    return value
+
+
+def _validate_unsigned(value: object, length: int, name: str) -> None:
+    """Raise TypeError for a bool or a non-int, and ValueError for a value outside
+    length unsigned bytes."""
+    maximum = (1 << 8 * length) - 1
+    if not 0 <= _validate_int(value, name) <= maximum:
+        word = {1: "one", 4: "four"}[length]
         raise ValueError(
-            f"Status type is not an unsigned one-byte value (0 to 0xFF): {status_type}"
+            f"{name} is not an unsigned {word}-byte value (0 to 0x{maximum:X}): {value}"
         )
+
+
+def validate_status_type(status_type: int) -> None:
+    """Raise TypeError or ValueError for a status type the frame cannot hold."""
+    _validate_unsigned(status_type, 1, "Status type")
 
 
 def validate_parameter_id(parameter: int) -> None:
-    """Raise ValueError for a parameter id that does not fit one unsigned byte."""
-    if not 0 <= parameter <= 0xFF:
-        raise ValueError(
-            f"Parameter id is not an unsigned one-byte value (0 to 0xFF): {parameter}"
-        )
+    """Raise TypeError or ValueError for a parameter id the frame cannot hold."""
+    _validate_unsigned(parameter, 1, "Parameter id")
 
 
 def validate_parameter_value(value: int) -> None:
-    """Raise ValueError for a parameter value that does not fit four unsigned bytes."""
-    if not 0 <= value <= 0xFFFFFFFF:
-        raise ValueError(
-            "Parameter value is not an unsigned four-byte value "
-            f"(0 to 0xFFFFFFFF): {value}"
-        )
-
-
-def validate_rtc_time(seconds: int) -> None:
-    """Raise ValueError for a clock time that does not fit four unsigned bytes."""
-    if not 0 <= seconds <= 0xFFFFFFFF:
-        raise ValueError(
-            "Clock time is not an unsigned four-byte value "
-            f"(0 to 0xFFFFFFFF): {seconds}"
-        )
+    """Raise TypeError or ValueError for a parameter value the frame cannot hold."""
+    _validate_unsigned(value, 4, "Parameter value")
 
 
 def validate_rtc_timestamp(timestamp: int) -> None:
     """Raise TypeError or ValueError for a timestamp set_rtc does not accept."""
-    if isinstance(timestamp, bool) or not isinstance(timestamp, int):
-        raise TypeError(
-            f"Clock timestamp has type {type(timestamp).__name__}, not int: "
-            f"{timestamp!r}"
-        )
-    validate_rtc_time(timestamp)
+    _validate_unsigned(timestamp, 4, "Clock timestamp")
 
 
 def validate_rtc_offset(offset: float) -> None:
@@ -290,12 +284,8 @@ def validate_timezone_info(payload: bytes) -> None:
 
 
 def validate_unity_parameter_value(value: int) -> None:
-    """Raise ValueError for a Unity parameter value outside one unsigned byte."""
-    if not 0 <= value <= 0xFF:
-        raise ValueError(
-            "Unity parameter value is not an unsigned one-byte value "
-            f"(0 to 0xFF): {value}"
-        )
+    """Raise TypeError or ValueError for a Unity parameter value a byte cannot hold."""
+    _validate_unsigned(value, 1, "Unity parameter value")
 
 
 def _ack_matcher(opcode: int, operation_byte: int) -> Callable[[bytes], bool]:
@@ -338,6 +328,7 @@ def _first_reply_matcher(opcode: int) -> Callable[[bytes], bool]:
 
 
 _GETLOG_MATCHER = _poll_response_matcher(Commands.GETLOG.value)
+_SETRTC_REPLY_MATCHER = _first_reply_matcher(Commands.SETRTC.value)
 
 
 class Lock:
@@ -847,15 +838,17 @@ class Lock:
         cmd_byte: int,
         command_name: str,
         response_matcher: Callable[[bytes], bool],
-    ) -> bytes:
+    ) -> tuple[bytes, ExchangeTimes]:
         assert self.session is not None  # nosec
         command = self.session.build_operation_command(opcode, cmd_byte)
         _LOGGER.debug("%s: send: [%s] [%s]", self.name, command.hex(), hex(cmd_byte))
-        response = await self.session.execute(command, command_name, response_matcher)
+        response, times = await self.session.execute_timed(
+            command, command_name, response_matcher
+        )
         _LOGGER.debug(
             "%s: response: [%s] [%s]", self.name, response.hex(), hex(cmd_byte)
         )
-        return response
+        return response, times
 
     def _parse_lock_and_door_state(
         self, response: bytes
@@ -915,7 +908,7 @@ class Lock:
     async def _poll_status(self, status_type: StatusType, name: str) -> bytes:
         """Send a GetStatus for status_type and return the reply of that subtype."""
         _LOGGER.debug("%s: Executing %s", self.name, name)
-        response = await self._execute_command(
+        response, _ = await self._execute_command(
             Commands.GETSTATUS,
             status_type,
             name,
@@ -941,13 +934,9 @@ class Lock:
     async def get_status(self, status_type: int) -> StatusReply:
         """Send a status poll and return its unsigned 32-bit value and its times."""
         validate_status_type(status_type)
-        _LOGGER.debug(
-            "%s: Sending a status poll for status type 0x%02X", self.name, status_type
-        )
-        assert self.session is not None  # nosec
-        command = self.session.build_operation_command(Commands.GETSTATUS, status_type)
-        response, times = await self.session.execute_timed(
-            command,
+        response, times = await self._execute_command(
+            Commands.GETSTATUS,
+            status_type,
             "get_status",
             _poll_response_matcher(Commands.GETSTATUS.value, status_type),
         )
@@ -962,7 +951,7 @@ class Lock:
         """Read one parameter and return the value the lock reports."""
         validate_parameter_id(parameter)
         _LOGGER.debug("%s: Reading parameter 0x%02X", self.name, parameter)
-        response = await self._execute_command(
+        response, _ = await self._execute_command(
             Commands.READSETTING,
             parameter,
             "get_parameter",
@@ -1009,9 +998,13 @@ class Lock:
         """
         validate_parameter_id(parameter)
         _LOGGER.debug("%s: Reading Unity parameter 0x%02X", self.name, parameter)
-        assert self.session is not None  # nosec
-        command = self.session.build_operation_command(Commands.GETUNITY, parameter)
-        value = await self._send_unity_command(command, "get_unity_parameter")
+        response, _ = await self._execute_command(
+            Commands.GETUNITY,
+            parameter,
+            "get_unity_parameter",
+            _parameter_response_matcher(Commands.GETUNITY.value, parameter),
+        )
+        value = self._unity_reply_value(response, "get_unity_parameter", parameter)
         _LOGGER.debug(
             "%s: Unity parameter 0x%02X reads 0x%02X", self.name, parameter, value
         )
@@ -1031,7 +1024,12 @@ class Lock:
         assert self.session is not None  # nosec
         command = self.session.build_operation_command(Commands.SETUNITY, parameter)
         command[0x05] = value
-        answered = await self._send_unity_command(command, "set_unity_parameter")
+        response = await self.session.execute(
+            command,
+            "set_unity_parameter",
+            _parameter_response_matcher(Commands.SETUNITY.value, parameter),
+        )
+        answered = self._unity_reply_value(response, "set_unity_parameter", parameter)
         _LOGGER.debug(
             "%s: Unity parameter 0x%02X write answered with 0x%02X",
             self.name,
@@ -1040,15 +1038,10 @@ class Lock:
         )
         return answered
 
-    async def _send_unity_command(self, command: bytearray, command_name: str) -> int:
-        """Send a GetUnity or SetUnity command for entry 0; return the reply's value."""
-        assert self.session is not None  # nosec
-        parameter = command[0x04]
-        response = await self.session.execute(
-            command,
-            command_name,
-            _parameter_response_matcher(command[0x01], parameter),
-        )
+    def _unity_reply_value(
+        self, response: bytes, command_name: str, parameter: int
+    ) -> int:
+        """Return the value in a Unity reply's entry 0, or raise on its error byte."""
         if error := response[0x06]:
             raise UnityParameterError(command_name, parameter, error)
         return response[0x05]
@@ -1068,7 +1061,7 @@ class Lock:
         async def fill_the_second_at_its_moment(command: bytearray) -> None:
             seconds = math.ceil(time() + offset + RTC_SEND_LEAD)
             while True:
-                validate_rtc_time(seconds)
+                _validate_unsigned(seconds, 4, "Clock time")
                 await asyncio.sleep(seconds - offset - time())
                 if not session.cooling_down():
                     break
@@ -1081,8 +1074,11 @@ class Lock:
             )
 
         command = session.build_command(Commands.SETRTC)
-        times = await self._write_rtc(
-            command, "sync_rtc", prepare=fill_the_second_at_its_moment
+        _, times = await session.execute_timed(
+            command,
+            "sync_rtc",
+            _SETRTC_REPLY_MATCHER,
+            prepare=fill_the_second_at_its_moment,
         )
         return RtcWrite(util._bytes_to_int(command[0x04:0x08]), times)
 
@@ -1098,27 +1094,10 @@ class Lock:
         command = self.session.build_command(Commands.SETRTC)
         command[0x04:0x08] = util._int_to_bytes(timestamp, 4)
         _LOGGER.debug("%s: Setting the clock to %d", self.name, timestamp)
-        return RtcWrite(timestamp, await self._write_rtc(command, "set_rtc"))
-
-    async def _write_rtc(
-        self,
-        command: bytearray,
-        command_name: str,
-        *,
-        prepare: Callable[[bytearray], Awaitable[None]] | None = None,
-    ) -> ExchangeTimes:
-        """Send a SetRTC command and return the times of its write."""
-        assert self.session is not None  # nosec
-        response, times = await self.session.execute_timed(
-            command,
-            command_name,
-            _first_reply_matcher(Commands.SETRTC.value),
-            prepare=prepare,
+        _, times = await self.session.execute_timed(
+            command, "set_rtc", _SETRTC_REPLY_MATCHER
         )
-        _LOGGER.debug(
-            "%s: The lock answered the clock write with %s", self.name, response.hex()
-        )
-        return times
+        return RtcWrite(timestamp, times)
 
     @raise_if_not_connected
     async def set_timezone_info(self, payload: bytes) -> bytes:
@@ -1137,11 +1116,7 @@ class Lock:
             "set_timezone_info",
             _operation_response_matcher(Commands.TIMEZONE_INFO.value),
         )
-        reply = bytes(response[0x04:0x10])
-        _LOGGER.debug(
-            "%s: The lock answered the time zone write with %s", self.name, reply.hex()
-        )
-        return reply
+        return response[0x04:0x10]
 
     @raise_if_not_connected
     async def get_log(self) -> bytes:
@@ -1185,12 +1160,9 @@ class Lock:
     async def _request_disconnect(self) -> None:
         """Request a disconnect, logging a BLEAK_RETRY_EXCEPTIONS error it raises."""
         assert self.client is not None  # nosec
-        try:
-            await self.client.disconnect()
-        except BLEAK_RETRY_EXCEPTIONS:
-            _LOGGER.debug(
-                "%s: Failed to disconnect from lock", self.name, exc_info=True
-            )
+        await _disconnect_client(
+            self.client, self.name, "Failed to disconnect from lock"
+        )
 
     def _running_failed_write_disconnects(self) -> set[asyncio.Task[None]]:
         """Return the failed-write disconnects of either session still running."""
@@ -1251,8 +1223,7 @@ class Lock:
     def is_connected(self) -> bool:
         """Return True if the lock is connected and its last connect() completed."""
         return bool(
-            self.client
-            and self.client.is_connected
+            self._link_up
             and self.session
             and self.secure_session
             and not self._disconnected
