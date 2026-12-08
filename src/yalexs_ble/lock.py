@@ -271,7 +271,7 @@ def validate_rtc_offset(offset: float) -> None:
         raise ValueError(f"Clock offset is not finite: {offset}")
 
 
-def validate_timezone_info(payload: bytes) -> None:
+def validate_timezone_info(payload: bytes | bytearray) -> None:
     """Raise TypeError or ValueError for a time zone payload that is not 12 bytes."""
     if not isinstance(payload, bytes | bytearray):
         raise TypeError(
@@ -1097,7 +1097,7 @@ class Lock:
         return RtcWrite(timestamp, times)
 
     @raise_if_not_connected
-    async def set_timezone_info(self, payload: bytes) -> bytes:
+    async def set_timezone_info(self, payload: bytes | bytearray) -> bytes:
         """Send the lock's time zone and return the lock's reply.
 
         payload is bytes 4 to 15 of the TimeZone_Info frame, sent as given; the

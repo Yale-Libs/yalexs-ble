@@ -1374,7 +1374,7 @@ class PushLock:
         validate_rtc_timestamp(timestamp)
         return await self._run_on_lock("set_rtc", lambda lock: lock.set_rtc(timestamp))
 
-    async def set_timezone_info(self, payload: bytes) -> bytes:
+    async def set_timezone_info(self, payload: bytes | bytearray) -> bytes:
         """Send the lock's time zone and return the lock's reply.
 
         payload is bytes 4 to 15 of the TimeZone_Info frame, passed through.
