@@ -2955,25 +2955,65 @@ async def test_push_lock_keycode_round_trip() -> None:
     assert push_lock._disconnect_timer is not None
 
 
+_SCHEDULE = {
+    "access_type": 0x81,
+    "start_time": 1_760_000_000,
+    "end_time": 1_760_021_600,
+}
+
+
 @pytest.mark.asyncio
-async def test_push_lock_keycode_passes_the_inside_door_pin_type_on() -> None:
+@pytest.mark.parametrize(
+    ("method", "args", "kwargs", "expected"),
+    [
+        pytest.param(
+            "set_keycode",
+            (3, "112233"),
+            {"credential_type": KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN},
+            call(
+                3,
+                "112233",
+                credential_type=0x05,
+                access_type=KEYCODE_ACCESS_ALWAYS,
+                start_time=0,
+                end_time=0,
+            ),
+            id="set-keycode-inside-door-pin",
+        ),
+        pytest.param(
+            "clear_keycode",
+            (3, "112233"),
+            {"credential_type": KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN},
+            call(3, "112233", credential_type=0x05),
+            id="clear-keycode-inside-door-pin",
+        ),
+        pytest.param(
+            "set_keycode",
+            (3, "135790"),
+            _SCHEDULE,
+            call(3, "135790", credential_type=KEYCODE_CREDENTIAL_PIN, **_SCHEDULE),
+            id="set-keycode-with-a-schedule",
+        ),
+        pytest.param(
+            "set_keycode_schedule",
+            (3, 0x05),
+            _SCHEDULE,
+            call(3, 0x05, **_SCHEDULE),
+            id="set-keycode-schedule",
+        ),
+    ],
+)
+async def test_push_lock_keycode_passes_its_keywords_on(
+    method: str,
+    args: tuple[object, ...],
+    kwargs: dict[str, int],
+    expected: Any,
+) -> None:
+    """PushLock passes a keycode call's keywords on to Lock."""
     push_lock, lock = _keycode_push_lock()
     with patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)):
-        await push_lock.set_keycode(
-            3, "112233", credential_type=KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN
-        )
-        await push_lock.clear_keycode(
-            3, "112233", credential_type=KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN
-        )
-    lock.set_keycode.assert_awaited_once_with(
-        3,
-        "112233",
-        credential_type=0x05,
-        access_type=KEYCODE_ACCESS_ALWAYS,
-        start_time=0,
-        end_time=0,
-    )
-    lock.clear_keycode.assert_awaited_once_with(3, "112233", credential_type=0x05)
+        await getattr(push_lock, method)(*args, **kwargs)
+    assert getattr(lock, method).await_args_list == [expected]
 
 
 @pytest.mark.asyncio
@@ -3642,14 +3682,14 @@ async def test_push_lock_keycode_timeout_after_a_reply_with_other_fields(
         pytest.param(
             "clear_all_keycodes",
             (),
-            "aa29002d0000000000000000000000000000",
+            "aa2900000000000000000000000000000000",
             "KEYCODE_CLEAR_ALL",
             id="ClearAll-ack",
         ),
         pytest.param(
             "clear_all_keycodes",
             (),
-            "bb28005cffffffffffffffc8000000000000",
+            "bb280000ffffffffffffffc8000000000000",
             "KEYCODE_CLEAR_ALL",
             id="ClearAll-Clear-reply",
         ),
@@ -3896,121 +3936,6 @@ async def test_push_lock_keycode_failure_logs_one_debug_line(
             "Test Lock: get_keycode failed: ValueError: Malformed PIN field",
         )
     ]
-
-
-@pytest.mark.asyncio
-async def test_push_lock_set_keycode_with_schedule() -> None:
-    push_lock, lock = _keycode_push_lock()
-    with patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)):
-        await push_lock.set_keycode(
-            3,
-            "135790",
-            access_type=0x81,
-            start_time=1_760_000_000,
-            end_time=1_760_021_600,
-        )
-    lock.set_keycode.assert_awaited_once_with(
-        3,
-        "135790",
-        credential_type=KEYCODE_CREDENTIAL_PIN,
-        access_type=0x81,
-        start_time=1_760_000_000,
-        end_time=1_760_021_600,
-    )
-
-
-@pytest.mark.asyncio
-async def test_push_lock_set_keycode_refuses_bad_schedule_without_connecting(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    push_lock, lock = _keycode_push_lock()
-    with (
-        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-        patch.object(
-            push_lock, "_ensure_connected", AsyncMock(return_value=lock)
-        ) as ensure_connected,
-        pytest.raises(
-            ValueError, match="access_type is not an unsigned one-byte value"
-        ),
-    ):
-        await push_lock.set_keycode(1, "135790", access_type=0x100)
-    ensure_connected.assert_not_awaited()
-    lock.set_keycode.assert_not_awaited()
-    assert not caplog.records
-
-
-@pytest.mark.asyncio
-async def test_push_lock_set_keycode_schedule_passes_the_schedule_on() -> None:
-    push_lock, lock = _keycode_push_lock()
-    with patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)):
-        await push_lock.set_keycode_schedule(
-            3,
-            0x05,
-            access_type=0x81,
-            start_time=1_760_000_000,
-            end_time=1_760_021_600,
-        )
-    lock.set_keycode_schedule.assert_awaited_once_with(
-        3,
-        0x05,
-        access_type=0x81,
-        start_time=1_760_000_000,
-        end_time=1_760_021_600,
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("kwargs", "exc_type", "match"),
-    [
-        (
-            {"access_type": -1},
-            ValueError,
-            "access_type is not an unsigned one-byte value",
-        ),
-        (
-            {"access_type": 0x100},
-            ValueError,
-            "access_type is not an unsigned one-byte value",
-        ),
-        ({"access_type": True}, TypeError, "access_type has type bool, not int"),
-        (
-            {"start_time": -1},
-            ValueError,
-            "start_time is not an unsigned four-byte value",
-        ),
-        (
-            {"start_time": 0x1_0000_0000},
-            ValueError,
-            "start_time is not an unsigned four-byte value",
-        ),
-        (
-            {"end_time": 0x1_0000_0000},
-            ValueError,
-            "end_time is not an unsigned four-byte value",
-        ),
-        ({"start_time": False}, TypeError, "start_time has type bool, not int"),
-        ({"end_time": "100"}, TypeError, "end_time has type str, not int"),
-    ],
-)
-async def test_push_lock_set_keycode_schedule_refuses_bad_schedule_without_connecting(
-    kwargs: dict[str, Any],
-    exc_type: type[Exception],
-    match: str,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    push_lock, lock = _keycode_push_lock()
-    with (
-        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-        patch.object(
-            push_lock, "_ensure_connected", AsyncMock(return_value=lock)
-        ) as ensure_connected,
-        pytest.raises(exc_type, match=match),
-    ):
-        await push_lock.set_keycode_schedule(1, **kwargs)
-    ensure_connected.assert_not_awaited()
-    lock.set_keycode_schedule.assert_not_awaited()
-    assert not caplog.records
 
 
 def _log_record(log_type: int, index: int = 0) -> bytes:

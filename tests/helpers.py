@@ -457,8 +457,8 @@ CLOCK_TIMESTAMP_BAD_ARGUMENTS = [
         id="a-timestamp-past-four-bytes",
     ),
 ]
-# Keycode calls whose slot, PIN or credential type the frame cannot hold, refused by
-# Lock and PushLock.
+# Keycode calls whose slot, PIN, credential type or schedule the frame cannot hold,
+# refused by Lock and PushLock.
 KEYCODE_BAD_ARGUMENTS = [
     pytest.param(
         "get_keycode",
@@ -725,5 +725,121 @@ KEYCODE_BAD_ARGUMENTS = [
         TypeError,
         "Credential type has type bool, not int",
         id="clear-keycode-a-bool-credential-type",
+    ),
+    pytest.param(
+        "set_keycode",
+        {"slot": 1, "pin": "135790", "access_type": -1},
+        ValueError,
+        r"access_type is not an unsigned one-byte value \(0 to 0xFF\): -1$",
+        id="set-keycode-an-access-type-below-zero",
+    ),
+    pytest.param(
+        "set_keycode",
+        {"slot": 1, "pin": "135790", "access_type": 0x100},
+        ValueError,
+        r"access_type is not an unsigned one-byte value \(0 to 0xFF\): 256$",
+        id="set-keycode-an-access-type-past-one-byte",
+    ),
+    pytest.param(
+        "set_keycode",
+        {"slot": 1, "pin": "135790", "access_type": True},
+        TypeError,
+        "access_type has type bool, not int: True",
+        id="set-keycode-a-bool-access-type",
+    ),
+    pytest.param(
+        "set_keycode",
+        {"slot": 1, "pin": "135790", "start_time": -1},
+        ValueError,
+        r"start_time is not an unsigned four-byte value \(0 to 0xFFFFFFFF\): -1$",
+        id="set-keycode-a-start-time-below-zero",
+    ),
+    pytest.param(
+        "set_keycode",
+        {"slot": 1, "pin": "135790", "start_time": 0x1_0000_0000},
+        ValueError,
+        r"start_time is not an unsigned four-byte value \(0 to 0xFFFFFFFF\): "
+        r"4294967296$",
+        id="set-keycode-a-start-time-past-four-bytes",
+    ),
+    pytest.param(
+        "set_keycode",
+        {"slot": 1, "pin": "135790", "end_time": 0x1_0000_0000},
+        ValueError,
+        r"end_time is not an unsigned four-byte value \(0 to 0xFFFFFFFF\): "
+        r"4294967296$",
+        id="set-keycode-an-end-time-past-four-bytes",
+    ),
+    pytest.param(
+        "set_keycode",
+        {"slot": 1, "pin": "135790", "start_time": False},
+        TypeError,
+        "start_time has type bool, not int: False",
+        id="set-keycode-a-bool-start-time",
+    ),
+    pytest.param(
+        "set_keycode",
+        {"slot": 1, "pin": "135790", "end_time": "100"},
+        TypeError,
+        "end_time has type str, not int: '100'",
+        id="set-keycode-a-str-end-time",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        {"slot": 1, "access_type": -1},
+        ValueError,
+        r"access_type is not an unsigned one-byte value \(0 to 0xFF\): -1$",
+        id="set-keycode-schedule-an-access-type-below-zero",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        {"slot": 1, "access_type": 0x100},
+        ValueError,
+        r"access_type is not an unsigned one-byte value \(0 to 0xFF\): 256$",
+        id="set-keycode-schedule-an-access-type-past-one-byte",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        {"slot": 1, "access_type": True},
+        TypeError,
+        "access_type has type bool, not int: True",
+        id="set-keycode-schedule-a-bool-access-type",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        {"slot": 1, "start_time": -1},
+        ValueError,
+        r"start_time is not an unsigned four-byte value \(0 to 0xFFFFFFFF\): -1$",
+        id="set-keycode-schedule-a-start-time-below-zero",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        {"slot": 1, "start_time": 0x1_0000_0000},
+        ValueError,
+        r"start_time is not an unsigned four-byte value \(0 to 0xFFFFFFFF\): "
+        r"4294967296$",
+        id="set-keycode-schedule-a-start-time-past-four-bytes",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        {"slot": 1, "end_time": 0x1_0000_0000},
+        ValueError,
+        r"end_time is not an unsigned four-byte value \(0 to 0xFFFFFFFF\): "
+        r"4294967296$",
+        id="set-keycode-schedule-an-end-time-past-four-bytes",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        {"slot": 1, "start_time": False},
+        TypeError,
+        "start_time has type bool, not int: False",
+        id="set-keycode-schedule-a-bool-start-time",
+    ),
+    pytest.param(
+        "set_keycode_schedule",
+        {"slot": 1, "end_time": "100"},
+        TypeError,
+        "end_time has type str, not int: '100'",
+        id="set-keycode-schedule-a-str-end-time",
     ),
 ]

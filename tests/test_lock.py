@@ -1237,67 +1237,96 @@ async def test_get_keycode_reports_the_lock_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_clear_keycode_keeps_an_unknown_error_as_an_int() -> None:
+@pytest.mark.parametrize(
+    ("method", "args", "command"),
+    [
+        pytest.param("clear_keycode", (5,), Commands.KEYCODE_CLEAR, id="Clear"),
+        pytest.param(
+            "clear_all_keycodes", (), Commands.KEYCODE_CLEAR_ALL, id="ClearAll"
+        ),
+    ],
+)
+async def test_clear_keycode_keeps_an_unknown_error_as_an_int(
+    method: str, args: tuple[int, ...], command: Commands
+) -> None:
     lock, _ = _keycode_lock([0x7F])
     with pytest.raises(KeycodeError) as exc_info:
-        await lock.clear_keycode(5)
-    assert exc_info.value.command is Commands.KEYCODE_CLEAR
+        await getattr(lock, method)(*args)
+    assert exc_info.value.command is command
     assert exc_info.value.error == 0x7F
     assert not isinstance(exc_info.value.error, OperationError)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("pin", "encoded"),
+    ("kwargs", "encoded", "credential_type"),
     [
-        pytest.param(None, b"\xff" * 7, id="no-pin"),
-        pytest.param("135790", bytes.fromhex("135790ffffffff"), id="pin"),
+        pytest.param({}, b"\xff" * 7, 0x00, id="no-pin"),
+        pytest.param(
+            {"pin": "135790"}, bytes.fromhex("135790ffffffff"), 0x00, id="pin"
+        ),
+        pytest.param(
+            {"credential_type": 0x05}, b"\xff" * 7, 0x05, id="inside-door-pin"
+        ),
     ],
 )
-async def test_clear_keycode_command_layout(pin: str | None, encoded: bytes) -> None:
+async def test_clear_keycode_command_layout(
+    kwargs: dict[str, Any], encoded: bytes, credential_type: int
+) -> None:
     lock, session = _keycode_lock([0])
-    await lock.clear_keycode(0x01C8, pin)
+    await lock.clear_keycode(0x01C8, **kwargs)
     cmd = session.sent[0]
     assert cmd[0x01] == Commands.KEYCODE_CLEAR.value
     assert cmd[0x04:0x0B] == encoded
-    assert (cmd[0x0B], cmd[0x0C], cmd[0x0D]) == (0xC8, 0x00, 0x01)
+    assert (cmd[0x0B], cmd[0x0C], cmd[0x0D]) == (0xC8, credential_type, 0x01)
     assert cmd[0x10] == 0x02
 
 
 @pytest.mark.asyncio
-async def test_set_keycode_runs_set_access_commit_in_order() -> None:
+@pytest.mark.parametrize(
+    ("slot", "pin", "kwargs", "encoded", "credential_type"),
+    [
+        pytest.param(
+            200, "135790", {}, bytes.fromhex("135790ffffffff"), 0x00, id="pin"
+        ),
+        # Frames as the Yale Home app sends them to a Smart Code Handle (type 0x05).
+        pytest.param(
+            3,
+            "112233",
+            {"credential_type": 0x05},
+            bytes.fromhex("112233ffffffff"),
+            0x05,
+            id="inside-door-pin",
+        ),
+        pytest.param(
+            0x0102,
+            "12345",
+            {},
+            bytes.fromhex("12345fffffffff"),
+            0x00,
+            id="odd-length-pin-high-slot",
+        ),
+    ],
+)
+async def test_set_keycode_runs_set_access_commit_in_order(
+    slot: int, pin: str, kwargs: dict[str, Any], encoded: bytes, credential_type: int
+) -> None:
     lock, session = _keycode_lock([0] * len(SET_KEYCODE_STEPS))
-    await lock.set_keycode(200, "135790")
+    await lock.set_keycode(slot, pin, **kwargs)
     set_, access, commit = session.sent
     assert [c[0x01] for c in session.sent] == list(SET_KEYCODE_STEPS)
-    assert set_[0x04:0x0B] == bytes.fromhex("135790ffffffff")
-    assert set_[0x0C] == 0x00
+    assert set_[0x04:0x0B] == encoded
+    assert set_[0x0C] == credential_type
     assert access[0x04:0x0C] == bytes(8)
     assert access[0x0C] == 0x80
-    assert access[0x0D] == 0x00
+    assert access[0x0D] == credential_type
     assert access[0x0E:0x10] == bytes(2)
-    assert commit[0x04:0x0B] == bytes.fromhex("135790ffffffff")
-    assert (commit[0x0B], commit[0x0C], commit[0x0D]) == (200, 0x00, 0x00)
-
-
-@pytest.mark.asyncio
-async def test_set_keycode_writes_the_credential_type_into_every_frame() -> None:
-    """Frames as the Yale Home app sends them to a Smart Code Handle (type 0x05)."""
-    lock, session = _keycode_lock([0] * len(SET_KEYCODE_STEPS))
-    await lock.set_keycode(3, "112233", credential_type=0x05)
-    set_, access, commit = session.sent
-    assert set_[0x04:0x0B] == bytes.fromhex("112233ffffffff")
-    assert set_[0x0C] == 0x05
-    assert (access[0x0C], access[0x0D]) == (0x80, 0x05)
-    assert commit[0x04:0x0B] == bytes.fromhex("112233ffffffff")
-    assert (commit[0x0B], commit[0x0C], commit[0x0D]) == (3, 0x05, 0x00)
-
-
-@pytest.mark.asyncio
-async def test_clear_keycode_with_a_credential_type() -> None:
-    lock, session = _keycode_lock([0])
-    await lock.clear_keycode(3, credential_type=0x05)
-    assert session.sent[0][0x0C] == 0x05
+    assert commit[0x04:0x0B] == encoded
+    assert (commit[0x0B], commit[0x0C], commit[0x0D]) == (
+        slot & 0xFF,
+        credential_type,
+        slot >> 8,
+    )
 
 
 @pytest.mark.asyncio
@@ -1308,30 +1337,6 @@ async def test_clear_all_keycodes_command_layout() -> None:
     assert cmd[0x00:0x02] == b"\xee\x29"
     assert cmd[0x04:0x10] == bytes(12)
     assert cmd[0x10] == 0x02
-
-
-@pytest.mark.asyncio
-async def test_clear_all_keycodes_completes_on_its_reply_whatever_it_holds() -> None:
-    reply = bytes([0xBB, 0x29, 0x00, 0x00, *range(0x01, 0x0C), 0x00, 0x00, 0x00])
-    lock, _ = _keycode_lock([reply])
-    await lock.clear_all_keycodes()
-
-
-@pytest.mark.asyncio
-async def test_clear_all_keycodes_reports_the_lock_error() -> None:
-    lock, _ = _keycode_lock([0x7F])
-    with pytest.raises(KeycodeError) as exc_info:
-        await lock.clear_all_keycodes()
-    assert exc_info.value.command is Commands.KEYCODE_CLEAR_ALL
-    assert exc_info.value.error == 0x7F
-
-
-@pytest.mark.asyncio
-async def test_set_keycode_odd_length_pin_and_high_slot() -> None:
-    lock, session = _keycode_lock([0] * len(SET_KEYCODE_STEPS))
-    await lock.set_keycode(0x0102, "12345")
-    assert session.sent[0][0x04:0x0B] == bytes.fromhex("12345fffffffff")
-    assert (session.sent[2][0x0B], session.sent[2][0x0D]) == (0x02, 0x01)
 
 
 @pytest.mark.asyncio
@@ -1362,55 +1367,6 @@ async def test_set_keycode_with_schedule(
     assert int.from_bytes(access[0x08:0x0C], "little") == end_time
     assert access[0x0C] == access_type
     assert access[0x0D] == 0x00
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("kwargs", "exc_type", "match"),
-    [
-        (
-            {"access_type": -1},
-            ValueError,
-            "access_type is not an unsigned one-byte value",
-        ),
-        (
-            {"access_type": 0x100},
-            ValueError,
-            "access_type is not an unsigned one-byte value",
-        ),
-        ({"access_type": True}, TypeError, "access_type has type bool, not int"),
-        (
-            {"start_time": -1},
-            ValueError,
-            "start_time is not an unsigned four-byte value",
-        ),
-        (
-            {"start_time": 0x1_0000_0000},
-            ValueError,
-            "start_time is not an unsigned four-byte value",
-        ),
-        (
-            {"end_time": 0x1_0000_0000},
-            ValueError,
-            "end_time is not an unsigned four-byte value",
-        ),
-        ({"start_time": False}, TypeError, "start_time has type bool, not int"),
-        ({"end_time": "100"}, TypeError, "end_time has type str, not int"),
-    ],
-)
-async def test_keycode_access_validation(
-    kwargs: dict[str, Any],
-    exc_type: type[Exception],
-    match: str,
-) -> None:
-    lock, session = _keycode_lock([])
-    for call in (
-        lock.set_keycode(1, "1234", **kwargs),
-        lock.set_keycode_schedule(1, **kwargs),
-    ):
-        with pytest.raises(exc_type, match=match):
-            await call
-    assert session.sent == []
 
 
 @pytest.mark.asyncio
@@ -1608,7 +1564,10 @@ async def _sent_keycode(
         pytest.param(Commands.KEYCODE_GET.value, (0x04, 0x05), (0x06,), id="Get-slot"),
         pytest.param(Commands.KEYCODE_CLEAR.value, (), (0x04, 0x0B, 0x0D), id="Clear"),
         pytest.param(
-            Commands.KEYCODE_CLEAR_ALL.value, (), (0x04, 0x0B, 0x0E), id="ClearAll"
+            Commands.KEYCODE_CLEAR_ALL.value,
+            (),
+            tuple(range(0x04, 0x10)),
+            id="ClearAll",
         ),
     ],
 )
