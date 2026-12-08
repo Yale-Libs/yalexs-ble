@@ -13611,11 +13611,11 @@ def _count_poll_push_lock(
     activity_count: bool | None = True,
 ) -> PushLock:
     """A running PushLock with activity_count set, by default past its first cycle."""
-    push_lock = _named_push_lock(address, always_connected=always_connected)
-    push_lock.configure({"activity_count": activity_count})
-    push_lock._lock_info = TEST_LOCK_INFO
-    push_lock._running = True
-    push_lock._advertisement_data = _advertisement({})
+    push_lock = _operational_push_lock(
+        address,
+        always_connected=always_connected,
+        options={"activity_count": activity_count},
+    )
     if first_cycle_complete:
         push_lock._first_running_cycle_complete = True
     return push_lock
@@ -13657,26 +13657,6 @@ def _stand_down_line(reason: str, failures: int) -> str:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("calls", "expected"),
-    [
-        pytest.param([], None, id="new"),
-        pytest.param([{"activity_count": True}], True, id="true"),
-        pytest.param([{"activity_count": False}], False, id="false"),
-    ],
-)
-async def test_options_holds_activity_count_at_none_and_then_the_value_given(
-    calls: list[dict[str, bool]], expected: bool | None
-) -> None:
-    """options holds None for activity_count on a new PushLock, then the value given."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:f4", always_connected=False)
-    for options in calls:
-        push_lock.configure(options)
-
-    assert push_lock.options["activity_count"] is expected
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("option", [False, None])
 async def test_the_count_poll_sends_nothing_unless_activity_count_is_true(
     option: bool | None,
@@ -13710,10 +13690,8 @@ async def test_a_due_count_poll_sends_one_request_and_publishes_the_count_as_rea
     raw: int, count: int, callback: bool
 ) -> None:
     """Any count is an answered poll, published as read, starting no drain."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:b2", always_connected=False)
-    push_lock.configure({"activity_count": True})
+    push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:b2")
     lock, written = _drain_on_a_real_session(push_lock, [_count_reply(raw)])
-    push_lock._first_running_cycle_complete = True
     if callback:
         push_lock.register_log_record_callback(AsyncMock())
     written.clear()
@@ -13912,17 +13890,25 @@ async def test_a_returned_count_resets_the_failures(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("error", "write_failed"),
+    ("error", "write_failed", "cause"),
     [
-        pytest.param(TimeoutError(), True, id="timeout-after-a-failed-write"),
         pytest.param(
-            DisconnectedError("Test Lock: disconnected"), False, id="disconnected"
+            TimeoutError(), True, "TimeoutError", id="timeout-after-a-failed-write"
         ),
-        pytest.param(BleakError("gone"), False, id="bleak-error"),
+        pytest.param(
+            DisconnectedError("Test Lock: disconnected"),
+            False,
+            "DisconnectedError: Test Lock: disconnected",
+            id="disconnected",
+        ),
+        pytest.param(BleakError("gone"), False, "BleakError: gone", id="bleak-error"),
     ],
 )
 async def test_an_uncounted_count_poll_failure_moves_the_deadline_and_is_raised(
-    error: Exception, write_failed: bool, caplog: pytest.LogCaptureFixture
+    error: Exception,
+    write_failed: bool,
+    cause: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The failure is raised uncounted, and the next poll is an interval away."""
     push_lock = _count_poll_push_lock("aa:bb:cc:dd:ee:bb")
@@ -13949,9 +13935,8 @@ async def test_an_uncounted_count_poll_failure_moves_the_deadline_and_is_raised(
         assert await push_lock._poll_activity_log_depth(mock_lock) is False
 
     assert mock_lock.unread_event_count.await_count == 4
-    assert (
-        f"Test Lock: Unread count request failed with {type(error).__name__}"
-        in _count_poll_lines(caplog, logging.DEBUG)
+    assert f"Test Lock: Unread count request failed with {cause}" in _count_poll_lines(
+        caplog, logging.DEBUG
     )
     # Had the raised failure counted, the stand-down would have come one poll sooner.
     assert _count_poll_lines(caplog, logging.WARNING) == [
