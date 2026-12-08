@@ -15,7 +15,6 @@ from collections.abc import (
 )
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import replace
-from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
@@ -30,7 +29,9 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 import yalexs_ble
 from tests.esp_proxy import EspClient, EspProxy, esp_backend, esp_connections
 from tests.helpers import (
+    CLOCK_CALL_BAD_ARGUMENTS,
     CLOCK_OFFSET_BAD_ARGUMENTS,
+    CLOCK_TIMESTAMP_BAD_ARGUMENTS,
     CLOCK_WRITE_ACK,
     CLOCK_WRITE_TIME,
     PARAMETER_BAD_ARGUMENTS,
@@ -3423,6 +3424,9 @@ def _latch_reauth(address: str) -> None:
     [
         ("set_keycode", (1, "135790"), "set_keycode"),
         ("get_status", (StatusType.RTC,), "get_status 0x0A"),
+        ("sync_rtc", (), "sync_rtc"),
+        ("set_rtc", (CLOCK_WRITE_TIME,), "set_rtc"),
+        ("set_timezone_info", (ZONE_PAYLOAD,), "set_timezone_info"),
         ("get_parameter", (0xB2,), "get_parameter 0xB2"),
         ("set_parameter", (0xB2, 30), "set_parameter 0xB2"),
         ("get_unity_parameter", (0x01,), "get_unity_parameter 0x01"),
@@ -3455,6 +3459,7 @@ async def test_push_lock_command_timeout_keeps_the_connection(
             wraps=push_lock._disconnect_with_timer,
         ) as idle_timer,
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.3)),
+        _patched_host_clock(_HOST_TIME),
         pytest.raises(TimeoutError, match=f"did not answer {name}$") as raised,
     ):
         push_lock._reset_disconnect_timer()
@@ -3818,14 +3823,18 @@ def _activity_push_lock(
 def _answer_writes(
     session: Session, client: MagicMock, answer: Callable[[bytes], bytes | None]
 ) -> list[bytes]:
-    """Keep each written command and notify the frame answer gives for it."""
+    """Keep each written command and notify the frames answer gives for it.
+
+    An answer of several frames is given as their concatenation.
+    """
     session.cipher_encrypt = MagicMock(update=bytes)
     written: list[bytes] = []
 
     async def write(_char: object, command: bytearray, _response: bool) -> None:
         written.append(bytes(command))
-        if (frame := answer(bytes(command))) is not None:
-            session._notify(0, bytearray(frame))
+        frames = answer(bytes(command)) or b""
+        for start in range(0, len(frames), RESPONSE_FRAME_LEN):
+            session._notify(0, bytearray(frames[start : start + RESPONSE_FRAME_LEN]))
 
     client.write_gatt_char = AsyncMock(side_effect=write)
     return written
@@ -9732,63 +9741,6 @@ _CLOCK_TIME_BYTE_4 = CLOCK_WRITE_TIME & 0xFF
 _HOST_TIME = CLOCK_WRITE_TIME - 0.5
 
 
-def _record_and_answer(
-    session: Session, client: MagicMock, answers: dict[tuple[int, int], bytes]
-) -> list[bytes]:
-    """Record each command written to client and answer it by its bytes 1 and 4.
-
-    An answer of several frames is given as their concatenation.
-    """
-    # Pass-through encryption, so write_gatt_char receives each command unencrypted
-    # and can read its bytes 1 and 4.
-    session.cipher_encrypt = MagicMock(update=bytes)
-    written: list[bytes] = []
-
-    async def write_gatt_char(_char: Any, command: bytearray, _response: bool) -> None:
-        written.append(bytes(command))
-        answer = answers.get((command[0x01], command[0x04]), b"")
-        for start in range(0, len(answer), RESPONSE_FRAME_LEN):
-            session._notify(0, bytearray(answer[start : start + RESPONSE_FRAME_LEN]))
-
-    client.write_gatt_char = AsyncMock(side_effect=write_gatt_char)
-    return written
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "args", "name"),
-    [
-        ("sync_rtc", (), "sync_rtc"),
-        ("set_rtc", (CLOCK_WRITE_TIME,), "set_rtc"),
-        ("set_timezone_info", (ZONE_PAYLOAD,), "set_timezone_info"),
-    ],
-)
-async def test_push_commands_that_move_no_motor_log_once_on_no_answer(
-    method: str,
-    args: tuple[object, ...],
-    name: str,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """One debug line names the command and says it was not answered."""
-    push_lock, lock, _session, client = _keycode_real_session("aa:bb:cc:dd:ee:37")
-    client.write_gatt_char = AsyncMock()
-
-    with (
-        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
-        patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.01)),
-        _patched_host_clock(_HOST_TIME),
-        pytest.raises(TimeoutError) as raised,
-    ):
-        await getattr(push_lock, method)(*args)
-
-    error = f"Test Lock: lock did not answer {name}"
-    assert str(raised.value) == error
-    assert _failure_lines(caplog) == [
-        (logging.DEBUG, f"Test Lock: {name} failed: TimeoutError: {error}")
-    ]
-
-
 @pytest.mark.asyncio
 async def test_push_answers_without_lock_state_publish_no_state(
     caplog: pytest.LogCaptureFixture,
@@ -9805,22 +9757,21 @@ async def test_push_answers_without_lock_state_publish_no_state(
     push_lock._lock_state = before
     published: list[LockState] = []
     push_lock.register_callback(lambda state, info, conn: published.append(state))
-    _record_and_answer(
-        session,
-        client,
-        {
-            **{
-                (opcode, 0xB2): bb_frame(opcode, 0xB2, 30)
-                for opcode in (Commands.READSETTING.value, Commands.WRITESETTING.value)
-            },
-            **{
-                (opcode, 0x0D): unity_frame(opcode, 0x0D, 0xFF)
-                for opcode in (Commands.GETUNITY.value, Commands.SETUNITY.value)
-            },
-            (Commands.GETSTATUS.value, StatusType.RTC.value): RTC_FRAME,
-            (Commands.SETRTC.value, _CLOCK_TIME_BYTE_4): CLOCK_WRITE_ACK,
-            (Commands.TIMEZONE_INFO.value, ZONE_PAYLOAD[0]): ZONE_ACK + ZONE_REPLY,
+    answers = {
+        **{
+            (opcode, 0xB2): bb_frame(opcode, 0xB2, 30)
+            for opcode in (Commands.READSETTING.value, Commands.WRITESETTING.value)
         },
+        **{
+            (opcode, 0x0D): unity_frame(opcode, 0x0D, 0xFF)
+            for opcode in (Commands.GETUNITY.value, Commands.SETUNITY.value)
+        },
+        (Commands.GETSTATUS.value, StatusType.RTC.value): RTC_FRAME,
+        (Commands.SETRTC.value, _CLOCK_TIME_BYTE_4): CLOCK_WRITE_ACK,
+        (Commands.TIMEZONE_INFO.value, ZONE_PAYLOAD[0]): ZONE_ACK + ZONE_REPLY,
+    }
+    _answer_writes(
+        session, client, lambda command: answers.get((command[0x01], command[0x04]))
     )
 
     with (
@@ -9905,7 +9856,9 @@ async def test_the_cycle_after_a_command_that_moves_no_motor_writes_no_command(
     lock, session, client = _lock_on_a_real_session(push_lock)
     answers = dict(_STATUS_ANSWERS)
     answers[(sent[0].value, sent[1])] = answer
-    written = _record_and_answer(session, client, answers)
+    written = _answer_writes(
+        session, client, lambda command: answers.get((command[0x01], command[0x04]))
+    )
     published: list[LockState] = []
     cycle_connecting = asyncio.Event()
     cycle_released = asyncio.Event()
@@ -10021,70 +9974,9 @@ async def test_a_clock_write_behind_a_get_log_runs_once_the_cooldown_ends(
     ("name", "args", "error", "match"),
     [
         *STATUS_TYPE_BAD_ARGUMENTS,
-        pytest.param("sync_rtc", (0.5,), TypeError, None, id="an-offset-by-position"),
-        pytest.param(
-            "sync_rtc",
-            {"timestamp": CLOCK_WRITE_TIME},
-            TypeError,
-            None,
-            id="a-timestamp-to-sync-rtc",
-        ),
+        *CLOCK_CALL_BAD_ARGUMENTS,
         *CLOCK_OFFSET_BAD_ARGUMENTS,
-        pytest.param("set_rtc", (), TypeError, None, id="no-timestamp"),
-        pytest.param(
-            "set_rtc",
-            {"timestamp": CLOCK_WRITE_TIME, "offset": 0.5},
-            TypeError,
-            None,
-            id="an-offset-to-set-rtc",
-        ),
-        pytest.param(
-            "set_rtc",
-            (float(CLOCK_WRITE_TIME),),
-            TypeError,
-            "Clock timestamp has type float, not int",
-            id="a-float",
-        ),
-        pytest.param(
-            "set_rtc",
-            (datetime.fromtimestamp(CLOCK_WRITE_TIME, UTC),),
-            TypeError,
-            "Clock timestamp has type datetime, not int",
-            id="a-datetime",
-        ),
-        pytest.param(
-            "set_rtc",
-            {"timestamp": True},
-            TypeError,
-            "Clock timestamp has type bool, not int: True",
-            id="a-bool",
-        ),
-        pytest.param(
-            "set_rtc",
-            {"timestamp": -1},
-            ValueError,
-            "Clock time is not an unsigned four-byte value",
-            id="a-timestamp-below-zero",
-        ),
-        pytest.param(
-            "set_rtc",
-            (0x100000000,),
-            ValueError,
-            "Clock time is not an unsigned four-byte value",
-            id="a-timestamp-past-four-bytes",
-        ),
-        (
-            "set_timezone_info",
-            (bytes(11),),
-            ValueError,
-            "Time zone payload is not 12 bytes: 11",
-        ),
-        (
-            "set_timezone_info",
-            (bytes(13),),
-            ValueError,
-            "Time zone payload is not 12 bytes: 13",
-        ),
+        *CLOCK_TIMESTAMP_BAD_ARGUMENTS,
         *ZONE_PAYLOAD_BAD_ARGUMENTS,
         *PARAMETER_BAD_ARGUMENTS,
         *UNITY_PARAMETER_BAD_ARGUMENTS,
