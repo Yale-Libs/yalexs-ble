@@ -1562,7 +1562,9 @@ async def _sent_keycode(
             Commands.KEYCODE_COMMIT.value, (0x0B, 0x0C, 0x0D), (0x04,), id="Commit"
         ),
         pytest.param(Commands.KEYCODE_GET.value, (0x04, 0x05), (0x06,), id="Get-slot"),
-        pytest.param(Commands.KEYCODE_CLEAR.value, (), (0x04, 0x0B, 0x0D), id="Clear"),
+        pytest.param(
+            Commands.KEYCODE_CLEAR.value, (), tuple(range(0x04, 0x10)), id="Clear"
+        ),
         pytest.param(
             Commands.KEYCODE_CLEAR_ALL.value,
             (),
