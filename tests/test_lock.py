@@ -12,7 +12,12 @@ from bleak_retry_connector import BLEDevice
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 import yalexs_ble
-from tests.helpers import RTC_FRAME, STATUS_TYPE_BAD_ARGUMENTS, bb_frame
+from tests.helpers import (
+    RTC_FRAME,
+    STATUS_TYPE_BAD_ARGUMENTS,
+    bb_frame,
+    no_message_and_message,
+)
 from yalexs_ble import util
 from yalexs_ble.const import (
     FIRMWARE_REVISION_CHARACTERISTIC,
@@ -127,11 +132,7 @@ async def test_connection_canceled_on_disconnect() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error", "cause"),
-    [(TimeoutError(), "TimeoutError"), (TimeoutError("no answer"), "no answer")],
-    ids=["no-message", "message"],
-)
+@no_message_and_message(TimeoutError, "no answer")
 async def test_a_connect_that_fails_names_its_cause(
     error: TimeoutError, cause: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -792,11 +793,7 @@ async def test_lock_info_partial_failure() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error", "cause"),
-    [(BleakError(), "BleakError"), (BleakError("no link"), "no link")],
-    ids=["no-message", "message"],
-)
+@no_message_and_message(BleakError, "no link")
 async def test_a_characteristic_read_that_fails_names_its_cause(
     error: BleakError, cause: str, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -2257,11 +2254,7 @@ async def test_a_wrong_reply_to_the_key_exchange_raises_auth_error_naming_the_co
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error", "cause"),
-    [(BleakError(), "BleakError"), (BleakError("no link"), "no link")],
-    ids=["no-message", "message"],
-)
+@no_message_and_message(BleakError, "no link")
 async def test_a_start_notify_that_fails_names_its_cause(
     error: BleakError, cause: str, caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -17,6 +17,17 @@ def bb_frame(opcode: int, byte_4: int, value: int) -> bytes:
     return bytes(frame)
 
 
+def no_message_and_message(
+    error_type: type[Exception], message: str
+) -> pytest.MarkDecorator:
+    """Parametrize error and cause: error_type without a message, then with one."""
+    return pytest.mark.parametrize(
+        ("error", "cause"),
+        [(error_type(), error_type.__name__), (error_type(message), message)],
+        ids=["no-message", "message"],
+    )
+
+
 # Built: an RTC answer holding 2026-10-31 12:00 UTC, 1793448000 s, at byte[8:12].
 RTC_FRAME = bb_frame(Commands.GETSTATUS.value, StatusType.RTC.value, 1793448000)
 # get_status status types that are not an int from 0 to 0xFF, refused by Lock and
