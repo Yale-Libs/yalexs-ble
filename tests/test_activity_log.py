@@ -314,6 +314,22 @@ def test_get_log_error_bit_fields() -> None:
     assert record.log_count == 0x2BE
 
 
+def test_log_type_get_log_error_is_the_log_type_of_the_get_log_error() -> None:
+    """The package exports LOG_TYPE_GET_LOG_ERROR, byte[4] of a GetLogError reply."""
+    assert yalexs_ble.LOG_TYPE_GET_LOG_ERROR == END_OF_LOG[0x04] == 0x80
+    assert "LOG_TYPE_GET_LOG_ERROR" in yalexs_ble.__all__
+
+
+def test_the_dirty_bit_is_set_in_a_racing_reply_and_clear_at_the_logs_end() -> None:
+    """The package exports GET_LOG_ERROR_DIRTY_BIT, bit 3 of a GetLogError's byte[5]."""
+    # A GetLogError captured from a Yale lock, answering a GetLog that raced the
+    # lock's write of a door record.
+    racing = bytes.fromhex("bb2d00f0800a0000c542dd6ac542dd6a0200")
+    assert racing[0x05] & yalexs_ble.GET_LOG_ERROR_DIRTY_BIT
+    assert not END_OF_LOG[0x05] & yalexs_ble.GET_LOG_ERROR_DIRTY_BIT
+    assert "GET_LOG_ERROR_DIRTY_BIT" in yalexs_ble.__all__
+
+
 @pytest.mark.parametrize("log_type", [0x00, 0x80], ids=["LockOperation", "GetLogError"])
 def test_key_slot_is_byte_7(log_type: int) -> None:
     """Built frames: byte 7 is key_slot in a LockOperation and a GetLogError record."""
