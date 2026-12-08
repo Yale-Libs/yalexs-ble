@@ -499,15 +499,19 @@ def test_parameter_response_matcher_takes_value_frame_not_ack() -> None:
     assert not other_id_matcher(SETTINGS_WRITE_RESPONSE)
 
 
-def test_first_reply_matcher_takes_the_aa_or_bb_frame_of_its_opcode() -> None:
+@pytest.mark.parametrize("opcode", [Commands.SETRTC.value, Commands.CLEARLOG.value])
+def test_first_reply_matcher_takes_the_aa_or_bb_frame_of_its_opcode(
+    opcode: int,
+) -> None:
     """The matcher takes an 0xAA or 0xBB frame with its opcode and no other."""
-    matches = _first_reply_matcher(Commands.SETRTC.value)
+    matches = _first_reply_matcher(opcode)
     # Constructed frames; the matcher reads bytes 0 and 1 only.
     status_push = bytes.fromhex("bb0200000200000003000000000000000000")
-    command = bytes.fromhex("ee1000000000000000000000000000000200")
+    trailer = bytes(14) + bytes.fromhex("0200")
+    command = bytes([0xEE, opcode]) + trailer
 
-    assert matches(bytes.fromhex("aa1000000000000000000000000000000200"))
-    assert matches(bytes.fromhex("bb1000000000000000000000000000000000"))
+    assert matches(bytes([0xAA, opcode]) + trailer)
+    assert matches(bytes([0xBB, opcode]) + bytes(16))
     assert not matches(LOCK_ACK)
     assert not matches(status_push)
     assert not matches(command)
@@ -1337,6 +1341,7 @@ async def test_set_keycode_pin_validation(pin: str) -> None:
         ("set_timezone_info", (bytes(12),)),
         ("get_unity_parameter", (0x01,)),
         ("set_unity_parameter", (0x0D, 0xFF)),
+        ("clear_log", ()),
     ],
 )
 async def test_lock_commands_require_a_connection(
@@ -1499,15 +1504,14 @@ async def test_clear_log_writes_one_clear_log_frame_and_returns_on_its_reply(
 ) -> None:
     """The ClearLog frame holds 0x06 at byte 1 and zero from byte 4 to 15."""
     lock, session = _connected_lock()
-    session.client.write_gatt_char = _answered_by(session, reply)
+    write = _answered_by(session, reply)
+    session.client.write_gatt_char = write
 
     await lock.clear_log()
 
-    (written,) = (
-        call.args[1] for call in session.client.write_gatt_char.await_args_list
-    )
+    (write_call,) = write.await_args_list
     # A constructed ClearLog frame.
-    assert written == with_checksum("ee0600000000000000000000000000000200")
+    assert write_call.args[1] == with_checksum("ee0600000000000000000000000000000200")
 
 
 @pytest.mark.asyncio
@@ -1530,7 +1534,8 @@ async def test_clear_log_unanswered_raises_timeout_error_and_keeps_the_connectio
 ) -> None:
     """Without a ClearLog reply, the frame is written once and the link is kept."""
     lock, session = _connected_lock()
-    session.client.write_gatt_char = _answered_by(session, *frames)
+    write = _answered_by(session, *frames)
+    session.client.write_gatt_char = write
 
     with (
         patch("yalexs_ble.util.asyncio_timeout", lambda _: asyncio.timeout(0.01)),
@@ -1538,7 +1543,7 @@ async def test_clear_log_unanswered_raises_timeout_error_and_keeps_the_connectio
     ):
         await lock.clear_log()
 
-    session.client.write_gatt_char.assert_awaited_once()
+    write.assert_awaited_once()
     session.client.disconnect.assert_not_awaited()
     assert lock.is_connected
 

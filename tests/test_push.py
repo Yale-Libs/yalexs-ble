@@ -3675,33 +3675,6 @@ CLEAR_LOG_ACK = bytes.fromhex("aa06004e0000000000000000000000000200")
 
 
 @pytest.mark.asyncio
-async def test_push_lock_clear_log_publishes_no_state(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """The ClearLog answer publishes nothing and keeps lock_state."""
-    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:39")
-    lock, session, client = _lock_on_a_real_session(push_lock)
-    before = replace(_known_state(LockStatus.LOCKED), auth=AuthState(successful=True))
-    push_lock._lock_state = before
-    published: list[LockState] = []
-    push_lock.register_callback(lambda state, info, conn: published.append(state))
-    client.write_gatt_char = AsyncMock(
-        side_effect=_write_delivering(session, [bytearray(CLEAR_LOG_ACK)])
-    )
-
-    with (
-        caplog.at_level(logging.INFO, logger="yalexs_ble.lock"),
-        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
-    ):
-        await push_lock.clear_log()
-
-    client.write_gatt_char.assert_awaited_once()
-    assert published == []
-    assert push_lock.lock_state == before
-    assert "Unknown state" not in caplog.text
-
-
-@pytest.mark.asyncio
 async def test_push_lock_keycode_write_that_hangs_ends_the_link() -> None:
     """A keycode write that does not return ends the link and is not sent again."""
     push_lock, lock, _session, client = _keycode_real_session("aa:bb:cc:dd:ee:36")
@@ -4571,22 +4544,18 @@ async def test_a_count_too_large_to_read_clears_the_log_and_the_drain_reads_on(
 ) -> None:
     """A count too large to read sends ClearLog, is polled again, and warns once."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:d5", always_connected=False)
-    _, written = _drain_on_a_real_session(
-        push_lock,
-        [
-            _count_reply(count),
-            CLEAR_LOG_ACK,
-            _count_reply(count_after_the_clear),
-            *records,
-            _GET_LOG_ERROR,
-        ],
-    )
-    received: list[list[tuple[bytes, bool]]] = [[], []]
 
     with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"):
-        for kept in received:
-            push_lock.register_log_record_callback(_recorder(kept))
-        await _drained(push_lock)
+        written, received = await _register_and_drain(
+            push_lock,
+            [
+                _count_reply(count),
+                CLEAR_LOG_ACK,
+                _count_reply(count_after_the_clear),
+                *records,
+                _GET_LOG_ERROR,
+            ],
+        )
 
     assert _commands(written) == [
         _COUNT_READ,
@@ -4594,18 +4563,17 @@ async def test_a_count_too_large_to_read_clears_the_log_and_the_drain_reads_on(
         _COUNT_READ,
         *[_GET_LOG] * (len(records) + 1),
     ]
-    delivered = [
+    assert received == [
         *((record, True) for record in records[:count_after_the_clear]),
         *((record, False) for record in records[count_after_the_clear:]),
         (_GET_LOG_ERROR, False),
     ]
-    assert received == [delivered, delivered]
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
         f"Test Lock: Activity log unread count {count} is too large to read, so those"
         " records are not read; the lock answered ClearLog and reports"
         f" {count_after_the_clear}"
     ]
-    assert "Reading lock activity" not in caplog.text
+    assert not _drain_failure_lines(caplog)
     assert push_lock._activity_drain_pending is False
 
 
@@ -4694,8 +4662,7 @@ async def test_a_refused_count_or_an_unanswered_clear_log_fails_the_drain(
         assert failure is clear_log_failure
     else:
         assert isinstance(failure, ResponseError)
-        refused = count if reread is None else reread
-        assert str(failure) == f"Unread count {refused} is not a depth"
+        assert str(failure) == cause
     assert all(f"({cause})" in r.getMessage() for r in lines)
     assert (
         f"not trying again for {ACTIVITY_DRAIN_FAILURE_BACKOFF} seconds"
@@ -10230,6 +10197,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
         (Commands.GETSTATUS.value, StatusType.RTC.value): RTC_FRAME,
         (Commands.SETRTC.value, _CLOCK_TIME_BYTE_4): CLOCK_WRITE_ACK,
         (Commands.TIMEZONE_INFO.value, ZONE_PAYLOAD[0]): ZONE_ACK + ZONE_REPLY,
+        (Commands.CLEARLOG.value, 0x00): CLEAR_LOG_ACK,
     }
     _answer_writes(
         session, client, lambda command: answers.get((command[0x01], command[0x04]))
@@ -10248,6 +10216,7 @@ async def test_push_answers_without_lock_state_publish_no_state(
         await push_lock.sync_rtc()
         await push_lock.set_rtc(CLOCK_WRITE_TIME)
         assert await push_lock.set_timezone_info(ZONE_PAYLOAD) == ZONE_REPLY[0x04:0x10]
+        await push_lock.clear_log()
 
     assert published == []
     assert push_lock.lock_state == before
