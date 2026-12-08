@@ -10,7 +10,7 @@ import pytest
 from bleak import BleakError
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from tests.helpers import NOP_FRAME, with_checksum
+from tests.helpers import NOP_FRAME, _write_delivering, spin_until, with_checksum
 from yalexs_ble import util
 from yalexs_ble.const import Commands, OperationError
 from yalexs_ble.lock import (
@@ -660,19 +660,6 @@ def test_keycode_error_message_names_the_error(
     assert err.error == error
 
 
-async def _spin_until(predicate: Callable[[], bool]) -> None:
-    """Yield to the event loop until predicate() holds (bounded).
-
-    Lets the operation under test advance to its next awaited stage before the
-    test feeds the next frame, so each _notify lands in the intended stage.
-    """
-    for _ in range(1000):
-        if predicate():
-            return
-        await asyncio.sleep(0)
-    raise AssertionError("condition was never reached")
-
-
 async def _spin_until_written(client: MagicMock, writes: int = 1) -> None:
     """Yield until the GATT write has returned.
 
@@ -681,7 +668,7 @@ async def _spin_until_written(client: MagicMock, writes: int = 1) -> None:
     frame fed once the write has returned therefore lands in the stage the
     test intends.
     """
-    await _spin_until(lambda: client.write_gatt_char.await_count >= writes)
+    await spin_until(lambda: client.write_gatt_char.await_count >= writes)
 
 
 def _make_operation_session(
@@ -763,21 +750,6 @@ async def test_execute_operation_happy_path() -> None:
     assert order == ["write", "ack"]
 
 
-def _write_delivering(
-    session: Session, frames: list[bytes], error: BaseException | None = None
-) -> Callable[..., None]:
-    """Build a write that delivers frames and then returns or fails, the order
-    the host usually produces."""
-
-    def _write(*_: object) -> None:
-        for frame in frames:
-            session._notify(0, bytearray(frame))
-        if error is not None:
-            raise error
-
-    return _write
-
-
 @pytest.mark.asyncio
 async def test_execute_operation_happy_path_with_the_ack_inside_the_write() -> None:
     """The ack handled inside the write call, the host's usual order, completes
@@ -839,7 +811,7 @@ async def test_a_raising_write_success_callback_does_not_abort_the_staged_wait(
     async def feed() -> None:
         await _spin_until_written(client)
         session._notify(0, bytearray(ack))
-        await _spin_until(lambda: progress.acknowledged)
+        await spin_until(lambda: progress.acknowledged)
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
@@ -915,7 +887,7 @@ async def test_a_raising_result_callback_still_completes_the_staged_wait(
     async def feed() -> None:
         await _spin_until_written(client)
         session._notify(0, bytearray(ack))
-        await _spin_until(lambda: progress.acknowledged)
+        await spin_until(lambda: progress.acknowledged)
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
@@ -952,7 +924,7 @@ async def test_execute_operation_ignores_foreign_frames() -> None:
     async def feed() -> None:
         await _spin_until_written(client)
         session._notify(0, bytearray(ack))
-        await _spin_until(lambda: progress.acknowledged)
+        await spin_until(lambda: progress.acknowledged)
         # A settled GETSTATUS (0xBB 0x02) and a foreign ack (0xAA 0x0B with
         # operation byte 0x00, not the securemode 0x04) must not complete it.
         session._notify(0, bytearray(settled))
@@ -999,7 +971,7 @@ async def test_a_repeated_acknowledgment_is_inert_and_the_operation_completes() 
     async def feed() -> None:
         await _spin_until_written(client)
         session._notify(0, bytearray(ack))
-        await _spin_until(lambda: progress.acknowledged)
+        await spin_until(lambda: progress.acknowledged)
         try:
             # The same acknowledgment again, now in the op-response stage.
             session._notify(0, bytearray(ack))
@@ -1048,7 +1020,7 @@ async def test_operation_wait_skips_a_corrupt_frame_and_completes() -> None:
         session._notify(0, bytearray(corrupt))
         await asyncio.sleep(0)
         session._notify(0, bytearray(ack))
-        await _spin_until(lambda: progress.acknowledged)
+        await spin_until(lambda: progress.acknowledged)
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
@@ -1088,7 +1060,7 @@ async def test_operation_wait_skips_a_corrupt_frame_after_the_acknowledgment() -
     async def feed() -> None:
         await _spin_until_written(client)
         session._notify(0, bytearray(ack))
-        await _spin_until(lambda: progress.acknowledged)
+        await spin_until(lambda: progress.acknowledged)
         session._notify(0, bytearray(corrupt))
         await asyncio.sleep(0)
         session._notify(0, bytearray(op_response))
@@ -1124,7 +1096,7 @@ async def test_operation_progress_is_cleared_so_the_plain_path_still_retries() -
     async def feed() -> None:
         await _spin_until_written(client)
         session._notify(0, bytearray(ack))
-        await _spin_until(lambda: progress.acknowledged)
+        await spin_until(lambda: progress.acknowledged)
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
@@ -1267,7 +1239,7 @@ async def test_the_no_ack_wait_completes_on_the_op_response_alone(
     stage_waits = _spy_stage_waits(monkeypatch)
 
     async def feed() -> None:
-        await _spin_until(lambda: len(stage_waits) == 1)
+        await spin_until(lambda: len(stage_waits) == 1)
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
@@ -1438,7 +1410,7 @@ async def test_stage_deadlines_run_from_the_command_issue(
         clock["now"] += 2.5  # the acknowledgment lands 3.0 s into the attempt
         session._notify(0, bytearray(ack))
         # Land the op-response in its own stage, not the acknowledgment's.
-        await _spin_until(lambda: len(stage_waits) == 2)
+        await spin_until(lambda: len(stage_waits) == 2)
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
@@ -1474,7 +1446,7 @@ async def test_execute_with_response_matcher_skips_nonmatching_and_bad_frames() 
     bad[0x03] = (bad[0x03] + 1) & 0xFF  # corrupt the checksum
 
     async def feed() -> None:
-        await _spin_until(lambda: session._notify_future is not None)
+        await spin_until(lambda: session._notify_future is not None)
         session._notify(0, bytearray(nonmatching))
         await asyncio.sleep(0)
         # A garbled frame during a plain wait DOES end it, matcher or no
@@ -1703,7 +1675,7 @@ async def test_execute_operation_disconnect_after_ack_is_operation_incomplete() 
     async def feed() -> None:
         await _spin_until_written(client)
         session._notify(0, bytearray(ack))
-        await _spin_until(lambda: progress.acknowledged)
+        await spin_until(lambda: progress.acknowledged)
         _fire_disconnect(session)  # link drops while awaiting the op-response
 
     feeder = asyncio.create_task(feed())
@@ -1773,7 +1745,7 @@ async def test_op_response_and_disconnect_in_one_turn_returns_the_result() -> No
     async def feed() -> None:
         await _spin_until_written(client)
         session._notify(0, bytearray(ack))
-        await _spin_until(lambda: progress.acknowledged)
+        await spin_until(lambda: progress.acknowledged)
         # Both land in the same turn, with no await between them.
         session._notify(0, bytearray(op_response))
         _fire_disconnect(session)
@@ -1842,7 +1814,7 @@ async def test_op_response_and_stage_two_timeout_in_one_turn_returns_the_result(
     async def feed() -> None:
         await _spin_until_written(client)
         session._notify(0, bytearray(ack))
-        await _spin_until(lambda: len(stage_waits) == 2)
+        await spin_until(lambda: len(stage_waits) == 2)
         armed = stage_waits[1]
         assert armed, "the fixture stalled past the stage-2 budget"
         loop = asyncio.get_running_loop()
@@ -1880,7 +1852,7 @@ async def test_an_op_response_behind_the_stage_two_timeout_returns_the_result(
     async def feed() -> None:
         await _spin_until_written(client)
         session._notify(0, bytearray(ack))
-        await _spin_until(lambda: len(stage_waits) == 2)
+        await spin_until(lambda: len(stage_waits) == 2)
         armed = stage_waits[1]
         assert armed, "the fixture stalled past the stage-2 budget"
         loop = asyncio.get_running_loop()
@@ -2388,7 +2360,7 @@ async def test_replay_incident1_force_lock_ignores_prev_unlock_stale_bb0a() -> N
         assert op_task is not None and not op_task.done()  # wrong frame ignored
         # The genuine LOCK ack (opcode 0x0b, op byte 0x00) advances to stage 2.
         session._notify(0, bytearray(true_lock_ack))
-        await _spin_until(lambda: progress.acknowledged)
+        await spin_until(lambda: progress.acknowledged)
         # Only its own bb0b op-response completes the wait.
         session._notify(0, bytearray(genuine_lock_result))
 
@@ -2441,7 +2413,7 @@ async def test_a_settled_status_push_completes_neither_operation_stage() -> None
         await asyncio.sleep(0)
         assert op_task is not None and not op_task.done()
         session._notify(0, bytearray(true_unlock_ack))
-        await _spin_until(lambda: progress.acknowledged)
+        await spin_until(lambda: progress.acknowledged)
         # A settled status push during the op-response stage does not either.
         session._notify(0, bytearray(settled_unlocked))
         await asyncio.sleep(0)

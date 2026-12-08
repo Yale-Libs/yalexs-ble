@@ -52,6 +52,7 @@ from tests.helpers import (
     _keycode_push_lock,
     _known_state,
     _loop_clock_moves_on,
+    _loop_errors,
     _named_push_lock,
     _operational_push_lock,
     _patched_host_clock,
@@ -12285,29 +12286,24 @@ async def test_a_canceled_close_whose_caller_was_canceled_logs_nothing(
     """A close a canceled caller left running reports no error when canceled too."""
     proxy = EspProxy()
     entered = asyncio.Event()
-    loop_errors: list[dict[str, Any]] = []
-    loop = asyncio.get_running_loop()
-    loop.set_exception_handler(lambda _loop, context: loop_errors.append(context))
-    try:
-        with (
-            esp_backend(proxy),
-            patch.object(
-                EspClient, "disconnect", _held_disconnects(entered, asyncio.Event())
-            ),
-            caplog.at_level(logging.DEBUG),
-        ):
-            caller, _ = await _cancel_an_update_in_its_close(
-                proxy, "AA:BB:CC:DD:EF:18", entered
-            )
-            await asyncio.wait({caller}, timeout=1)
-            caplog.clear()
-            left_running = asyncio.all_tasks() - {asyncio.current_task()}
-            for task in left_running:
-                task.cancel()
-            await asyncio.wait(left_running, timeout=1)
-            await asyncio.sleep(0)
-    finally:
-        loop.set_exception_handler(None)
+    with (
+        _loop_errors() as loop_errors,
+        esp_backend(proxy),
+        patch.object(
+            EspClient, "disconnect", _held_disconnects(entered, asyncio.Event())
+        ),
+        caplog.at_level(logging.DEBUG),
+    ):
+        caller, _ = await _cancel_an_update_in_its_close(
+            proxy, "AA:BB:CC:DD:EF:18", entered
+        )
+        await asyncio.wait({caller}, timeout=1)
+        caplog.clear()
+        left_running = asyncio.all_tasks() - {asyncio.current_task()}
+        for task in left_running:
+            task.cancel()
+        await asyncio.wait(left_running, timeout=1)
+        await asyncio.sleep(0)
 
     assert caller.cancelled()
     assert left_running

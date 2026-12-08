@@ -1,6 +1,7 @@
 """Frames and helpers shared by the lease, lock, push and session tests."""
 
 import asyncio
+import gc
 import logging
 import math
 import time
@@ -422,6 +423,23 @@ def _patched_host_clock(start: float) -> Iterator[list[float]]:
         patch("yalexs_ble.session.asyncio.sleep", sleep),
     ):
         yield clock
+
+
+@contextmanager
+def _loop_errors() -> Iterator[list[dict[str, Any]]]:
+    """Yield the contexts the running loop's exception handler gets in the block.
+
+    Garbage is collected at the block's end, so a task whose error was never
+    retrieved is reported.
+    """
+    loop = asyncio.get_running_loop()
+    contexts: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, context: contexts.append(context))
+    try:
+        yield contexts
+    finally:
+        gc.collect()
+        loop.set_exception_handler(None)
 
 
 def _write_delivering(

@@ -8,7 +8,7 @@ import struct
 import time
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, replace
-from typing import Any, TypeVar, cast
+from typing import Any, NoReturn, TypeVar, cast
 
 from bleak.backends.scanner import AdvertisementData
 from bleak.exc import BleakDBusError, BleakError
@@ -71,6 +71,7 @@ from .session import (
 )
 from .util import (
     _exc_cause,
+    _exc_type_and_cause,
     asyncio_timeout,
     encode_keycode_pin,
     is_disconnected_error,
@@ -408,9 +409,7 @@ def _retry_on_connection_error(
                         max_attempts,
                         exc_info=True,
                     )
-                    if is_disconnected_error(err):
-                        raise DisconnectedError(str(err)) from err
-                    raise
+                    _raise_as_last_attempt(err)
                 # Backoff-class errors (BleakDBusError, DisconnectedError) get
                 # a brief pause so the BLE stack can settle before reconnecting.
                 backoff = 0.25 if isinstance(err, RETRY_BACKOFF_EXCEPTIONS) else 0
@@ -429,11 +428,19 @@ def _retry_on_connection_error(
                 )
                 if backoff:
                     await asyncio.sleep(backoff)
-        # Below the re-auth latch an auth failure is read as a link dropped
-        # mid-authentication, so the exhausted attempts fail as a disconnect.
-        raise DisconnectedError(str(last_error)) from last_error
+        assert last_error is not None  # nosec
+        _raise_as_last_attempt(last_error)
 
     return cast(WrapFuncType, _async_wrap_retry_bluetooth_connection_error)
+
+
+def _raise_as_last_attempt(error: Exception) -> NoReturn:
+    """Raise error as a retried call's last attempt raises it."""
+    # Below the re-auth latch an auth failure is read as a link dropped
+    # mid-authentication, so it fails as a disconnect.
+    if isinstance(error, AuthError) or is_disconnected_error(error):
+        raise DisconnectedError(str(error)) from error
+    raise error
 
 
 # The secure lock a reported status settles to; a status absent here applies
@@ -1640,12 +1647,9 @@ class PushLock:
 
     def _end_a_retry_once_leased(self, error: Exception | None) -> None:
         """Raise error as the last attempt would once a lease called its operation."""
-        if self._leased_lock is None:
-            return
-        assert error is not None  # nosec
-        if isinstance(error, AuthError) or is_disconnected_error(error):
-            raise DisconnectedError(str(error)) from error
-        raise error
+        if self._leased_lock is not None:
+            assert error is not None  # nosec
+            _raise_as_last_attempt(error)
 
     @operation_lock
     async def _run_on_lock(
@@ -1668,9 +1672,8 @@ class PushLock:
                     f"{self.name}: lock did not answer {name}{detail}"
                 ) from outcome
         except Exception as err:
-            detail = f": {err}" if str(err) else ""
             _LOGGER.debug(
-                "%s: %s failed: %s%s", self.name, name, type(err).__name__, detail
+                "%s: %s failed: %s", self.name, name, _exc_type_and_cause(err)
             )
             raise
         return outcome

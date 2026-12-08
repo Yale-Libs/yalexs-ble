@@ -11,6 +11,7 @@ from typing import Any, TypeVar
 from .const import RESPONSE_FRAME_LEN, ExchangeTimes
 from .lock import Lock
 from .session import RESPONSE_TIMEOUT, YaleXSBLEError
+from .util import _exc_type_and_cause
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -208,11 +209,10 @@ class LeasedLock:
         """Log at debug the error operation's task ended with, if it ended with one."""
         if not task.cancelled() and (err := task.exception()) is not None:
             _LOGGER.debug(
-                "%s: The cancelled operation of the lease %s raised %s: %s"
+                "%s: The cancelled operation of the lease %s raised %s"
                 if self._operation_cancelled
-                else "%s: The operation of the lease %s raised %s: %s",
+                else "%s: The operation of the lease %s raised %s",
                 self._lock_name(),
                 self._name,
-                type(err).__name__,
-                err,
+                _exc_type_and_cause(err),
             )
