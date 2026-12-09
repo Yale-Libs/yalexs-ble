@@ -549,9 +549,11 @@ class Lock:
                 # Any other status type holds no lock state, so the reply
                 # publishes nothing; the call waiting for it returns its value.
                 return ()
-        elif state[0] == 0xAA:
-            if state[1] in (Commands.UNLOCK.value, Commands.LOCK.value):
-                return ()  # Operation ack; state arrives in the 0xBB op-response
+        elif state[0] == 0xAA and state[1] in (
+            Commands.UNLOCK.value,
+            Commands.LOCK.value,
+        ):
+            return ()  # Operation ack; state arrives in the 0xBB op-response
         return None
 
     def _internal_state_callback(self, state: bytes) -> None:
