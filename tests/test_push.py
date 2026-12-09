@@ -15195,9 +15195,8 @@ async def test_without_activity_count_the_drain_publishes_no_count(
     _, written = _drain_on_a_real_session(push_lock, replies)
     published: list[LockState] = []
     push_lock.register_callback(lambda state, info, conn: published.append(state))
-    received: list[tuple[bytes, bool]] = []
 
-    push_lock.register_log_record_callback(_recorder(received))
+    received = _register_recorder(push_lock)
     await _drained(push_lock)
 
     assert _commands(written) == commands
