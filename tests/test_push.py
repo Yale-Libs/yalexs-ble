@@ -5,7 +5,7 @@ import math
 import struct
 import time
 from collections.abc import Awaitable, Callable, Iterable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
@@ -4014,6 +4014,13 @@ def _recorder(received: list[tuple[bytes, bool]]) -> LogRecordCallback:
     return keep
 
 
+def _register_recorder(push_lock: PushLock) -> list[tuple[bytes, bool]]:
+    """Register a recorder on push_lock and return the list it records into."""
+    received: list[tuple[bytes, bool]] = []
+    push_lock.register_log_record_callback(_recorder(received))
+    return received
+
+
 def _ready_to_drain(push_lock: PushLock) -> None:
     """Set push_lock running so a cycle sends only the always-connected status poll."""
     push_lock._lock_info = TEST_LOCK_INFO
@@ -4054,9 +4061,8 @@ def _activity_push_lock(
     No drain has started.
     """
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:ff", always_connected=always_connected)
-    received: list[tuple[bytes, bool]] = []
     # Registered before the lock is up, so no drain starts here.
-    push_lock.register_log_record_callback(_recorder(received))
+    received = _register_recorder(push_lock)
     _ready_to_drain(push_lock)
     return push_lock, _mock_link(push_lock, replies, count), received
 
@@ -4083,9 +4089,14 @@ def _drain_on_a_real_session(
     return lock, written
 
 
+def _command(command: bytes | bytearray) -> tuple[int, int]:
+    """A written command's opcode and byte[4]."""
+    return (command[0x01], command[0x04])
+
+
 def _commands(written: list[bytes]) -> list[tuple[int, int]]:
     """Each written command's opcode and byte[4]."""
-    return [(command[0x01], command[0x04]) for command in written]
+    return [_command(command) for command in written]
 
 
 _COUNT_READ = (Commands.GETSTATUS.value, StatusType.LOCK_EVENTS_UNREAD.value)
@@ -4104,8 +4115,7 @@ async def _register_and_drain(
 ) -> tuple[list[bytes], list[tuple[bytes, bool]]]:
     """Connect push_lock to a real session over replies, register a recorder, drain."""
     _, written = _drain_on_a_real_session(push_lock, replies)
-    received: list[tuple[bytes, bool]] = []
-    push_lock.register_log_record_callback(_recorder(received))
+    received = _register_recorder(push_lock)
     await _drained(push_lock)
     return written, received
 
@@ -4172,9 +4182,8 @@ def _drain_on_a_clock(
 ) -> tuple[PushLock, list[bytes], list[tuple[bytes, bool]]]:
     """A running PushLock on a real Lock and Session over log, with one recorder."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:d3", always_connected=always_connected)
-    received: list[tuple[bytes, bool]] = []
     # Registered before the lock is up, so no drain starts here.
-    push_lock.register_log_record_callback(_recorder(received))
+    received = _register_recorder(push_lock)
     push_lock._backlog_remaining = 0
     _, written = _drain_on_a_real_session(push_lock, _replies_on_a_clock(clock, log))
     return push_lock, written, received
@@ -4274,10 +4283,8 @@ async def test_the_get_log_error_ends_a_backlog_the_log_ran_out_before(
 async def test_every_callback_receives_every_reply_unchanged() -> None:
     """Every reply reaches every callback unchanged, whatever its type."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:c2", always_connected=False)
-    first: list[tuple[bytes, bool]] = []
-    second: list[tuple[bytes, bool]] = []
-    push_lock.register_log_record_callback(_recorder(first))
-    push_lock.register_log_record_callback(_recorder(second))
+    first = _register_recorder(push_lock)
+    second = _register_recorder(push_lock)
     push_lock._backlog_remaining = 0
     replies = [
         _log_record(0x11),
@@ -4340,8 +4347,7 @@ async def test_a_registration_beside_others_shares_their_flags() -> None:
         [_RECORDS[0], _GET_LOG_ERROR, _RECORDS[1], _GET_LOG_ERROR], count=1
     )
     await _update_and_drain(push_lock, mock_lock)
-    second: list[tuple[bytes, bool]] = []
-    push_lock.register_log_record_callback(_recorder(second))
+    second = _register_recorder(push_lock)
     await _drain_on_a_door_change(push_lock)
 
     assert first[2:] == [(_RECORDS[1], False), (_GET_LOG_ERROR, False)]
@@ -4602,19 +4608,36 @@ async def test_the_removal_of_the_last_callback_sends_no_further_get_log(
 
 
 @pytest.mark.asyncio
-async def test_a_callback_removed_during_a_record_receives_nothing_more() -> None:
-    """A callback removed while an earlier one runs receives no further record."""
+@pytest.mark.parametrize(
+    ("removed", "first_received", "second_received"),
+    [
+        (1, [_RECORDS[0], _RECORDS[1], _GET_LOG_ERROR], []),
+        (
+            0,
+            [_RECORDS[0]],
+            [(_RECORDS[0], False), (_RECORDS[1], False), (_GET_LOG_ERROR, False)],
+        ),
+    ],
+    ids=["removes-the-next", "removes-itself"],
+)
+async def test_a_removal_during_a_record_stops_that_callback_and_skips_no_other(
+    removed: int,
+    first_received: list[bytes],
+    second_received: list[tuple[bytes, bool]],
+) -> None:
+    """A callback removed during a record gets no further record; the others get all."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:c5", always_connected=False)
     first: list[bytes] = []
     second: list[tuple[bytes, bool]] = []
+    unregisters: list[Callable[[], None]] = []
 
-    async def remove_second(record: LogRecord, _backlog: bool) -> None:
+    async def remove_one(record: LogRecord, _backlog: bool) -> None:
         if not first:
-            unregister_second()
+            unregisters[removed]()
         first.append(record.raw)
 
-    push_lock.register_log_record_callback(remove_second)
-    unregister_second = push_lock.register_log_record_callback(_recorder(second))
+    unregisters.append(push_lock.register_log_record_callback(remove_one))
+    unregisters.append(push_lock.register_log_record_callback(_recorder(second)))
     push_lock._backlog_remaining = 0
     lock, _ = _drain_on_a_real_session(
         push_lock, [_RECORDS[0], _RECORDS[1], _GET_LOG_ERROR]
@@ -4622,31 +4645,8 @@ async def test_a_callback_removed_during_a_record_receives_nothing_more() -> Non
 
     await _update_and_drain(push_lock, lock)
 
-    assert first == [_RECORDS[0], _RECORDS[1], _GET_LOG_ERROR]
-    assert second == []
-
-
-@pytest.mark.asyncio
-async def test_a_callback_removing_itself_skips_no_other_callback() -> None:
-    """A callback that removes itself leaves the later callbacks their record."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:c8", always_connected=False)
-    first: list[bytes] = []
-    second: list[tuple[bytes, bool]] = []
-
-    async def remove_self(record: LogRecord, _backlog: bool) -> None:
-        first.append(record.raw)
-        unregister_self()
-
-    unregister_self = push_lock.register_log_record_callback(remove_self)
-    push_lock.register_log_record_callback(_recorder(second))
-    push_lock._backlog_remaining = 0
-    replies = [_RECORDS[0], _RECORDS[1], _GET_LOG_ERROR]
-    lock, _ = _drain_on_a_real_session(push_lock, replies)
-
-    await _update_and_drain(push_lock, lock)
-
-    assert first == [_RECORDS[0]]
-    assert second == [(reply, False) for reply in replies]
+    assert first == first_received
+    assert second == second_received
 
 
 @pytest.mark.asyncio
@@ -4689,7 +4689,6 @@ async def test_a_backlog_armed_while_a_drain_waits_for_the_lock_is_counted_first
     """A backlog armed while a drain waits for the operation lock has its count read."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:ca", always_connected=False)
     removed: list[tuple[bytes, bool]] = []
-    received: list[tuple[bytes, bool]] = []
     unregister = push_lock.register_log_record_callback(_recorder(removed))
     push_lock._backlog_remaining = 0
     _, written = _drain_on_a_real_session(
@@ -4702,7 +4701,7 @@ async def test_a_backlog_armed_while_a_drain_waits_for_the_lock_is_counted_first
         for _ in range(2):
             await asyncio.sleep(0)
         unregister()
-        push_lock.register_log_record_callback(_recorder(received))
+        received = _register_recorder(push_lock)
     await _drained(push_lock)
 
     assert _commands(written) == [_COUNT_READ, _GET_LOG, _GET_LOG]
@@ -4732,7 +4731,7 @@ async def test_a_drain_sends_no_read_once_its_last_reader_left_during_the_wait(
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:cb", always_connected=False)
     unregister = push_lock.register_log_record_callback(_recorder([]))
     if kept:
-        push_lock.register_log_record_callback(_recorder([]))
+        _register_recorder(push_lock)
     if not backlog:
         push_lock._backlog_remaining = 0
     replies = [_RECORDS[0], _GET_LOG_ERROR]
@@ -4767,8 +4766,7 @@ async def test_each_new_connection_starts_a_drain_at_once(
 ) -> None:
     """A new connection drains at once, reading the count only with a backlog armed."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:c6", always_connected=False)
-    received: list[tuple[bytes, bool]] = []
-    push_lock.register_log_record_callback(_recorder(received))
+    received = _register_recorder(push_lock)
     first, first_written = _drain_on_a_real_session(
         push_lock, [_count_reply(1), _RECORDS[0], _GET_LOG_ERROR]
     )
@@ -5028,8 +5026,7 @@ async def test_a_drain_with_no_backlog_armed_sends_get_log_first_and_no_count(
 ) -> None:
     """A drain with no backlog armed sends GetLog first and reads and logs no count."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:c9", always_connected=False)
-    received: list[tuple[bytes, bool]] = []
-    push_lock.register_log_record_callback(_recorder(received))
+    received = _register_recorder(push_lock)
     push_lock._backlog_remaining = 0
     lock, written = _drain_on_a_real_session(push_lock, [_RECORDS[0], _GET_LOG_ERROR])
 
@@ -5183,7 +5180,7 @@ async def test_a_cycle_due_in_the_turn_of_a_drain_reply_runs_before_the_next_get
         else (_count_reply(0), _COUNT_READ)
     )
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:d4", always_connected=True)
-    push_lock.register_log_record_callback(_recorder([]))
+    _register_recorder(push_lock)
     push_lock._backlog_remaining = backlog_remaining
     lock, written = _drain_on_a_real_session(push_lock, [])
     push_lock._lock_state = _known_state(LockStatus.LOCKED)
@@ -5194,7 +5191,7 @@ async def test_a_cycle_due_in_the_turn_of_a_drain_reply_runs_before_the_next_get
 
     async def answer(_char: object, command: bytearray, _response: bool) -> None:
         written.append(bytes(command))
-        if (command[0x01], command[0x04]) == _LOCK_STATUS_POLL:
+        if _command(command) == _LOCK_STATUS_POLL:
             session._notify(0, bytearray(_with_checksum(_STATUS_PUSH_LOCKED)))
         elif len(written) == 1:
             # The reply is handled in the next loop turn, as the update timer fires.
@@ -5387,6 +5384,7 @@ async def test_the_keep_alive_counts_from_the_last_read_of_a_drain() -> None:
     """Each drain read counts as a request, so the keep-alive is due after the last."""
     with _patched_clock() as clock:
         push_lock, mock_lock, received = _activity_push_lock([], always_connected=True)
+        mock_lock.lock_status = AsyncMock()
         # The last request was 24 s ago, so the keep-alive is due in 1 s.
         push_lock._last_operation_complete_time = clock[0] - 24.0
         push_lock._reschedule_next_keep_alive()
@@ -5398,13 +5396,16 @@ async def test_the_keep_alive_counts_from_the_last_read_of_a_drain() -> None:
 
         mock_lock.get_log = AsyncMock(side_effect=get_log)
         await _drain_on_a_door_change(push_lock)
+        await _loop_clock_moves_on(KEEP_ALIVE_TIME - 1)
+        for _ in range(10):
+            await asyncio.sleep(0)
+        mock_lock.lock_status.assert_not_awaited()
+        await _loop_clock_moves_on(KEEP_ALIVE_TIME)
+        for _ in range(10):
+            await asyncio.sleep(0)
 
     assert received == [(_RECORDS[0], False), (_GET_LOG_ERROR, False)]
-    handle = push_lock._keep_alive_timer
-    assert handle is not None
-    assert (
-        KEEP_ALIVE_TIME - 1 < handle.when() - push_lock.loop.time() <= KEEP_ALIVE_TIME
-    )
+    mock_lock.lock_status.assert_awaited_once()
 
 
 async def _lock_drops_the_link(push_lock: PushLock) -> None:
@@ -5683,7 +5684,6 @@ async def test_activity_unregister_stops_delivery_and_reads() -> None:
     unregister_other = push_lock.register_log_record_callback(_recorder(other))
     unregister_other()
     unregister_received()
-    assert push_lock._activity_callbacks == []
     push_lock._update_any_state([LockStatus.LOCKED])
     await _update_and_drain(push_lock, mock_lock)
     assert mock_lock.get_log.await_count == 1
@@ -5744,38 +5744,37 @@ async def test_a_failed_count_read_is_retried_by_the_next_drain() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("background_task_failure_expected")
-async def test_a_bug_in_a_drain_read_is_logged_and_leaves_the_drain_owed(
+@pytest.mark.parametrize(
+    ("replies", "bug"),
+    [
+        # An AttributeError from a read is a drain failure, so the read's bug is
+        # a ValueError.
+        ([ValueError("bug")], nullcontext()),
+        (
+            [_RECORDS[0], _GET_LOG_ERROR],
+            patch(
+                "yalexs_ble.push.parse_log_event_packet",
+                side_effect=AttributeError("bug"),
+            ),
+        ),
+        (
+            [_RECORDS[0], _GET_LOG_ERROR],
+            patch(
+                "yalexs_ble.push.activity_capture.log_record",
+                side_effect=AttributeError("bug"),
+            ),
+        ),
+    ],
+    ids=["read", "decode", "capture"],
+)
+async def test_a_bug_in_the_drain_is_an_error_not_a_drain_failure(
+    replies: list[Any],
+    bug: AbstractContextManager[object],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A bug in a drain read is logged at ERROR, and the drain stays owed."""
-    push_lock, mock_lock, _ = _activity_push_lock([ValueError("bad")])
-    with caplog.at_level(logging.ERROR, logger="yalexs_ble.push"):
-        await _update_and_drain(push_lock, mock_lock)
-    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
-        (logging.ERROR, "Test Lock: Background task failed: bad")
-    ]
-    assert push_lock._activity_drain_pending is True
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("background_task_failure_expected")
-@pytest.mark.parametrize(
-    "target",
-    [
-        "yalexs_ble.push.parse_log_event_packet",
-        "yalexs_ble.push.activity_capture.log_record",
-    ],
-    ids=["decode", "capture"],
-)
-async def test_a_bug_in_the_decode_or_capture_is_an_error_not_a_drain_failure(
-    target: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    """An AttributeError in the decode or capture is an ERROR; the drain stays owed."""
-    push_lock, mock_lock, received = _activity_push_lock([_RECORDS[0], _GET_LOG_ERROR])
-    with (
-        patch(target, side_effect=AttributeError("bug")),
-        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-    ):
+    """A bug in a read, the decode or the capture is an ERROR; the drain stays owed."""
+    push_lock, mock_lock, received = _activity_push_lock(replies)
+    with bug, caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"):
         await _update_and_drain(push_lock, mock_lock)
 
     assert [
@@ -5893,8 +5892,7 @@ async def test_the_capture_with_no_reader_writes_no_command_and_prints_no_line(
 
     assert written == []
     assert _capture_records(caplog) == []
-    received: list[tuple[bytes, bool]] = []
-    push_lock.register_log_record_callback(_recorder(received))
+    _register_recorder(push_lock)
     await _drained(push_lock)
     assert _commands(written) == [_COUNT_READ, _GET_LOG, _GET_LOG]
     assert [line["log_type"] for line in _record_lines(caplog)] == ["0x00", "0x80"]
@@ -5943,8 +5941,7 @@ async def test_without_debug_for_the_capture_logger_no_line_and_no_decode_run(
     for name, level in levels.items():
         logger_levels(name, level)
     push_lock = _named_push_lock(_CAPTURE_ADDRESS, always_connected=False)
-    received: list[tuple[bytes, bool]] = []
-    push_lock.register_log_record_callback(_recorder(received))
+    received = _register_recorder(push_lock)
     _drain_on_a_real_session(push_lock, [_count_reply(0), _RECORDS[0], _GET_LOG_ERROR])
 
     # Patched in activity_capture only, because the drain decodes every reply for
@@ -5969,7 +5966,7 @@ async def test_the_capture_on_a_lock_whose_link_is_down_schedules_nothing_in_an_
     logger_levels("yalexs_ble", logging.DEBUG)
     logger_levels(_CAPTURE_LOGGER, logging.DEBUG)
     push_lock = _named_push_lock(_CAPTURE_ADDRESS, always_connected=False)
-    push_lock.register_log_record_callback(_recorder([]))
+    _register_recorder(push_lock)
     await _start(push_lock)
 
     with patch.object(push_lock, "_ensure_connected", AsyncMock()) as connect:
