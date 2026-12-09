@@ -13777,7 +13777,7 @@ async def test_an_unanswered_combined_poll_falls_back_and_backs_off(
         for expected in range(1, COMBINED_STATUS_POLL_FAILURE_THRESHOLD):
             await _run_update(push_lock, mock_lock)
             assert push_lock._unanswered_combined_status_polls == expected
-            assert push_lock._earliest_combined_status_poll_time == NEVER_TIME
+            assert "has not answered the combined" not in caplog.text
             assert push_lock._combined_status_poll_in_use() is True
 
         await _run_update(push_lock, mock_lock)
@@ -13831,7 +13831,9 @@ async def test_the_fallback_poll_records_the_round_trip_as_a_success() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_door_reading_during_the_fallback_neither_credits_nor_demotes() -> None:
+async def test_a_door_reading_during_the_fallback_neither_credits_nor_demotes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """A door reading during the fallback poll does not change the count."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:3e", always_connected=False)
     mock_lock = _status_poll_lock(push_lock)
@@ -13841,10 +13843,11 @@ async def test_a_door_reading_during_the_fallback_neither_credits_nor_demotes() 
         push_lock, LockStatus.LOCKED, DoorStatus.OPENED
     )
 
-    await push_lock._poll_status(mock_lock)
+    with caplog.at_level(logging.WARNING, logger="yalexs_ble.push"):
+        await push_lock._poll_status(mock_lock)
 
     assert push_lock._unanswered_combined_status_polls == 1
-    assert push_lock._earliest_combined_status_poll_time == NEVER_TIME
+    assert "has not answered the combined" not in caplog.text
     assert push_lock.door_status is DoorStatus.OPENED
 
     # It does not spare the lock either: the count reaches the threshold.
@@ -13895,7 +13898,6 @@ async def test_a_lock_that_answered_the_combined_poll_is_not_backed_off() -> Non
     mock_lock.lock_and_door_status = AsyncMock(side_effect=TimeoutError)
     await _run_update(push_lock, mock_lock)
     assert push_lock._unanswered_combined_status_polls == 1
-    assert push_lock._earliest_combined_status_poll_time == NEVER_TIME
 
     # The combined poll answers again, so the count resets and the door is read.
     mock_lock.lock_and_door_status = publishing_read(
@@ -13948,7 +13950,7 @@ async def test_a_combined_poll_that_faults_the_link_is_named_in_the_log(
         f"Combined status poll failed with {type(error).__name__}: {error}"
         in caplog.text
     )
-    assert push_lock._earliest_combined_status_poll_time == NEVER_TIME
+    assert "has not answered the combined" not in caplog.text
     assert push_lock._unanswered_combined_status_polls == count
     mock_lock.lock_status.assert_not_awaited()
 
@@ -14037,7 +14039,6 @@ async def test_an_answer_between_link_drops_keeps_the_combined_poll(
                 await push_lock._poll_status(mock_lock)
             assert push_lock._unanswered_combined_status_polls == expected
 
-    assert push_lock._earliest_combined_status_poll_time == NEVER_TIME
     assert push_lock._combined_status_poll_in_use() is True
     assert "has not answered the combined" not in caplog.text
     mock_lock.lock_status.assert_not_awaited()
@@ -14192,19 +14193,24 @@ async def test_a_cycle_whose_request_write_does_not_return_sends_it_on_a_new_con
 
 
 @pytest.mark.asyncio
-async def test_an_unanswered_fallback_poll_raises_and_arms_nothing() -> None:
+async def test_an_unanswered_fallback_poll_raises_and_arms_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """A lock that answers neither poll is handled as a link fault."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:3c", always_connected=False)
     mock_lock = _status_poll_lock(push_lock)
     mock_lock.lock_and_door_status = AsyncMock(side_effect=TimeoutError)
     mock_lock.lock_status = AsyncMock(side_effect=TimeoutError)
 
-    with pytest.raises(TimeoutError):
+    with (
+        caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
+        pytest.raises(TimeoutError),
+    ):
         await push_lock._poll_status(mock_lock)
 
     mock_lock.lock_and_door_status.assert_awaited_once()
     mock_lock.lock_status.assert_awaited_once()
-    assert push_lock._earliest_combined_status_poll_time == NEVER_TIME
+    assert "has not answered the combined" not in caplog.text
     # A link fault says nothing about the subtype, so it does not count.
     assert push_lock._unanswered_combined_status_polls == 0
 
@@ -14213,7 +14219,7 @@ async def test_an_unanswered_fallback_poll_raises_and_arms_nothing() -> None:
 async def test_combined_poll_backoff_survives_reconnect() -> None:
     """The stand-down outlives the connection that armed it."""
     push_lock = _door_sense_lock("aa:bb:cc:dd:ee:3d", always_connected=True)
-    deadline = _stand_down(push_lock)
+    _stand_down(push_lock)
     push_lock._seen_this_session.add(DoorStatus)
 
     mock_lock = _status_poll_lock(push_lock)
@@ -14222,7 +14228,6 @@ async def test_combined_poll_backoff_survives_reconnect() -> None:
 
     # The reconnect cleared _seen_this_session but must NOT clear the backoff.
     assert DoorStatus not in push_lock._seen_this_session
-    assert push_lock._earliest_combined_status_poll_time == deadline
     assert (
         push_lock._unanswered_combined_status_polls
         == COMBINED_STATUS_POLL_FAILURE_THRESHOLD
