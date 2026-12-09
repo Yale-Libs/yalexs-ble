@@ -110,8 +110,8 @@ CLOCK_OFFSET_BAD_ARGUMENTS = [
         id="a-nan-offset",
     ),
 ]
-# set_timezone_info payloads that are not 12 bytes of bytes, refused by Lock and
-# PushLock.
+# set_timezone_info payloads that are not 12 bytes of bytes or bytearray, refused by
+# Lock and PushLock.
 ZONE_PAYLOAD_BAD_ARGUMENTS = [
     pytest.param(
         "set_timezone_info",
