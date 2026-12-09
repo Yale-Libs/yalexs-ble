@@ -1243,5 +1243,6 @@ class Lock:
 
     @property
     def _session_write_failed(self) -> bool:
-        """Return whether a write on the lock's session has failed."""
+        """Return whether a write on the lock's session has failed while the link
+        was up."""
         return self.session is not None and self.session.write_failed
