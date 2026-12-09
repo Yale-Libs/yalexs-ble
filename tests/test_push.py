@@ -7802,16 +7802,13 @@ async def test_push_parameter_late_answer_is_taken_by_the_next_command_it_matche
 ) -> None:
     """Known limit: a waiting command takes a late answer matching its opcode and id."""
     push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:36")
-    writes = 0
 
     async def write_gatt_char(*_: object) -> None:
-        nonlocal writes
-        writes += 1
-        if writes == 2:
+        if client.write_gatt_char.await_count == 2:
             session._notify(0, bytearray(late))
             session._notify(0, bytearray(own))
 
-    client.write_gatt_char = write_gatt_char
+    client.write_gatt_char = AsyncMock(side_effect=write_gatt_char)
 
     with (
         patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
@@ -7823,7 +7820,7 @@ async def test_push_parameter_late_answer_is_taken_by_the_next_command_it_matche
             await getattr(push_lock, method)(*first)
         assert await getattr(push_lock, method)(*second) == returned
 
-    assert writes == 2
+    assert client.write_gatt_char.await_count == 2
 
 
 @pytest.mark.asyncio

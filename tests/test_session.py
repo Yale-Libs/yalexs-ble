@@ -38,6 +38,7 @@ from yalexs_ble.session import (
 READ_ACK = bytes.fromhex("aa0400282800000000000000000000000200")
 READ_ANSWER = bytes.fromhex("bb0400fb2800000008070807000000000000")
 SETTING_ID = READ_ANSWER[0x04]
+READ_MATCHER = _parameter_response_matcher(Commands.READSETTING.value, SETTING_ID)
 # The same value frame with its checksum byte cleared, so _validate_response
 # rejects it the way a corrupted frame off the air is rejected.
 CORRUPT_ANSWER = bytes.fromhex("bb0400002800000008070807000000000000")
@@ -63,7 +64,6 @@ async def test_settings_wait_skips_ack_and_completes_on_value_frame() -> None:
     """A matcher holds the wait past the acknowledgment until the response arrives."""
     received: list[bytes] = []
     session = _make_session(received)
-    matcher = _parameter_response_matcher(Commands.READSETTING.value, SETTING_ID)
 
     async def deliver(*_args: object, **_kwargs: object) -> None:
         # The wait is armed before the GATT write, so both response frames
@@ -74,7 +74,7 @@ async def test_settings_wait_skips_ack_and_completes_on_value_frame() -> None:
         session._notify(0, bytearray(READ_ANSWER))
 
     session.client.write_gatt_char = AsyncMock(side_effect=deliver)
-    result = await session.execute(bytearray(18), "command", matcher)
+    result = await session.execute(bytearray(18), "command", READ_MATCHER)
 
     assert result == READ_ANSWER
     assert received == [READ_ACK, READ_ANSWER]
@@ -138,14 +138,13 @@ async def test_corrupt_frame_disarms_the_wait_and_the_command_is_retried() -> No
     """
     received: list[bytes] = []
     session = _make_session(received)
-    matcher = _parameter_response_matcher(Commands.READSETTING.value, SETTING_ID)
     frames = [CORRUPT_ANSWER, READ_ANSWER]
 
     async def deliver(*_args: object, **_kwargs: object) -> None:
         session._notify(0, bytearray(frames.pop(0)))
 
     session.client.write_gatt_char = AsyncMock(side_effect=deliver)
-    result = await session.execute(bytearray(18), "command", matcher)
+    result = await session.execute(bytearray(18), "command", READ_MATCHER)
 
     assert result == READ_ANSWER
     assert session.client.write_gatt_char.await_count == 2
