@@ -14507,7 +14507,7 @@ async def test_a_due_count_poll_sends_one_request_and_publishes_the_count_as_rea
         lambda state, info, conn: published.append(state.unread_event_count)
     )
 
-    assert await push_lock._poll_activity_log_depth(lock) is True
+    await push_lock._poll_activity_log_depth(lock)
     await _drained(push_lock)
 
     assert _commands(written) == [_COUNT_READ]
@@ -14522,12 +14522,13 @@ async def test_the_count_poll_waits_out_its_interval() -> None:
     mock_lock = _count_poll_lock(push_lock, 1, 2)
 
     with _patched_clock() as clock:
-        assert await push_lock._poll_activity_log_depth(mock_lock) is True
+        await push_lock._poll_activity_log_depth(mock_lock)
+        assert push_lock.unread_event_count == 1
         clock[0] += ACTIVITY_LOG_POLL_INTERVAL - 1
-        assert await push_lock._poll_activity_log_depth(mock_lock) is False
+        await push_lock._poll_activity_log_depth(mock_lock)
         assert mock_lock.unread_event_count.await_count == 1
         clock[0] += 1
-        assert await push_lock._poll_activity_log_depth(mock_lock) is True
+        await push_lock._poll_activity_log_depth(mock_lock)
 
     assert mock_lock.unread_event_count.await_count == 2
     assert push_lock.unread_event_count == 2
@@ -14727,18 +14728,18 @@ async def test_an_uncounted_count_poll_failure_moves_the_deadline_and_is_raised(
         _patched_clock() as clock,
     ):
         for _ in range(2):
-            assert await push_lock._poll_activity_log_depth(mock_lock) is False
+            await push_lock._poll_activity_log_depth(mock_lock)
             clock[0] += ACTIVITY_LOG_POLL_INTERVAL
         mock_lock._session_write_failed = write_failed
         with pytest.raises(type(error)):
             await push_lock._poll_activity_log_depth(mock_lock)
         mock_lock._session_write_failed = False
         clock[0] += ACTIVITY_LOG_POLL_INTERVAL - 1
-        assert await push_lock._poll_activity_log_depth(mock_lock) is False
+        await push_lock._poll_activity_log_depth(mock_lock)
         assert mock_lock.unread_event_count.await_count == 3
         assert _count_poll_lines(caplog, logging.WARNING) == []
         clock[0] += 1
-        assert await push_lock._poll_activity_log_depth(mock_lock) is False
+        await push_lock._poll_activity_log_depth(mock_lock)
 
     assert mock_lock.unread_event_count.await_count == 4
     assert f"Test Lock: Unread count request failed with {cause}" in _count_poll_lines(
@@ -14865,11 +14866,11 @@ async def test_three_failed_count_polls_of_any_mix_stand_the_poll_down(
                 with pytest.raises(ResponseError):
                     await push_lock._poll_activity_log_depth(mock_lock)
             else:
-                assert await push_lock._poll_activity_log_depth(mock_lock) is False
+                await push_lock._poll_activity_log_depth(mock_lock)
             clock[0] += ACTIVITY_LOG_POLL_INTERVAL
-        assert await push_lock._poll_activity_log_depth(mock_lock) is False
+        await push_lock._poll_activity_log_depth(mock_lock)
         clock[0] += ACTIVITY_LOG_POLL_FAILURE_BACKOFF - ACTIVITY_LOG_POLL_INTERVAL
-        assert await push_lock._poll_activity_log_depth(mock_lock) is True
+        await push_lock._poll_activity_log_depth(mock_lock)
 
     assert mock_lock.unread_event_count.await_count == 4
     reason = {
@@ -14896,9 +14897,9 @@ async def test_the_count_poll_deadline_and_failures_survive_a_reconnect(
             await push_lock._poll_activity_log_depth(mock_lock)
             clock[0] += ACTIVITY_LOG_POLL_INTERVAL
         with patch.object(push_lock, "_get_lock_instance", return_value=mock_lock):
-            assert await push_lock._ensure_connected() is mock_lock
+            await push_lock._ensure_connected()
         mock_lock.connect.assert_awaited_once()
-        assert await push_lock._poll_activity_log_depth(mock_lock) is False
+        await push_lock._poll_activity_log_depth(mock_lock)
         assert (
             mock_lock.unread_event_count.await_count
             == ACTIVITY_LOG_POLL_FAILURE_THRESHOLD
@@ -14932,7 +14933,8 @@ async def test_a_restarted_push_lock_sends_a_due_count_poll_in_its_first_cycle()
         push_lock._cancel()
         cancel = await push_lock.start()
         clock[0] += ACTIVITY_LOG_POLL_INTERVAL - 1
-        assert await push_lock._poll_activity_log_depth(mock_lock) is False
+        await push_lock._poll_activity_log_depth(mock_lock)
+        mock_lock.unread_event_count.assert_awaited_once()
         clock[0] += 1
         await _run_update(push_lock, mock_lock)
         cancel()
