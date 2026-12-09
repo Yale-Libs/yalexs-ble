@@ -112,6 +112,7 @@ A `PushLock` method that sends the lock a command, or a second `lease_lock()`, c
 `lease_lock()` raises:
 
 - `ValueError` for a `watchdog` or a `max_time` that is not above zero, before anything else.
+- `TypeError` for a `watchdog` or a `max_time` that is a `bool` or not an `int` or `float`, before anything else.
 - `NotRunningError` when the `PushLock` is not running. `operation` is not called.
 - What a command raises when it cannot connect, `DisconnectedError` once the attempts are used up. `operation` is not called.
 - `TimeoutError` when the library takes the lease back at the watchdog or at the longest time, and `ResultUnknownError` when it takes the lease back at a stop.
@@ -160,6 +161,7 @@ An exchange in a task that `operation` started ends with the lease. Once `operat
 `exchange()` raises:
 
 - `ValueError` for a `command` that is not 18 bytes, or a `timeout` that is not above zero. Nothing is written.
+- `TypeError` for a `timeout` that is a `bool` or not an `int` or `float`. Nothing is written.
 - `LeaseEndedError` once the lease has ended. That call wrote nothing, and the error says nothing about the lease's earlier exchanges, whose commands may have reached the lock.
 - `TimeoutError` when no frame that `reply` accepts arrives within `timeout`. Nothing is written again and the lease goes on. The timeout itself does not end the link, but the command's own write that did not return within `timeout` ends it, as a failed write does. A reply that arrives later answers only a later exchange whose `reply` accepts it.
 - `ResponseError` when a frame that fails validation (it is not 18 bytes, its checksum is wrong, or byte 0 is neither `Magic.ACKNOWLEDGE` (`0xAA`) nor `Magic.RESPONSE` (`0xBB`)) ends the wait after the third write, or after the one write with `resend=False`.
@@ -203,6 +205,8 @@ The matcher accepts a frame with `magic` at byte 0, `opcode` at byte 1, and at l
 - A negative `offset`, or a field past the frame's 18 bytes (`offset + length` above 18).
 - A `value` below 0, or above what `length` bytes hold.
 - A `min_length` below 2, below `offset + length` when a field is given, or above 18.
+
+`response_matcher()` raises `TypeError` for an `opcode`, `offset`, `length`, `value` or `min_length` given as a `bool` or a value that is not an `int`.
 
 ## When the library takes the lease back
 
