@@ -1381,7 +1381,7 @@ class PushLock:
         start_time: int = 0,
         end_time: int = 0,
     ) -> None:
-        """Send the per-user schedule frame for a slot."""
+        """Send the schedule frame for a slot."""
         validate_keycode_slot(slot)
         validate_credential_type(credential_type)
         validate_keycode_access(access_type, start_time, end_time)
