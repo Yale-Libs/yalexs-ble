@@ -508,9 +508,11 @@ class Lock:
                 # Any other status type holds no lock state, so the reply
                 # publishes nothing; the call waiting for it returns its value.
                 return ()
-        elif state[0] == 0xAA:
-            if state[1] in (Commands.UNLOCK.value, Commands.LOCK.value):
-                return ()  # Operation ack; state arrives in the 0xBB op-response
+        elif state[0] == 0xAA and state[1] in (
+            Commands.UNLOCK.value,
+            Commands.LOCK.value,
+        ):
+            return ()  # Operation ack; state arrives in the 0xBB op-response
         return None
 
     def _internal_state_callback(self, state: bytes) -> None:
@@ -1254,5 +1256,6 @@ class Lock:
 
     @property
     def _session_write_failed(self) -> bool:
-        """Return whether a write on the lock's session has failed."""
+        """Return whether a write on the lock's session has failed while the link
+        was up."""
         return self.session is not None and self.session.write_failed

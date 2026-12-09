@@ -1961,14 +1961,16 @@ def test_op_response_callback_fires_on_op_responses_not_acks() -> None:
 class _TwoChannelClient:
     """A connected client whose stop_notify ends a characteristic's notifications.
 
-    A secure write is answered with 0x8B, and a stop_notify of the command session
-    raises command_stop_notify_error when it is set. Writes, delivered frames and
-    stop_notify calls are logged in events.
+    A secure write is answered with 0x8B, a stop_notify of the command session
+    raises command_stop_notify_error when it is set, and a stop_notify of the secure
+    session raises secure_stop_notify_error when it is set. Writes, delivered frames
+    and stop_notify calls are logged in events.
     """
 
     def __init__(self) -> None:
         self.is_connected = True
         self.command_stop_notify_error: Exception | None = None
+        self.secure_stop_notify_error: Exception | None = None
         self.events: list[str] = []
         self.callbacks: dict[str, Callable[[int, bytearray], None]] = {}
         self.services = MagicMock(get_characteristic=lambda uuid: uuid)
@@ -1984,6 +1986,8 @@ class _TwoChannelClient:
         self.events.append(f"stop notify {char}")
         if char == READ_CHARACTERISTIC and self.command_stop_notify_error:
             raise self.command_stop_notify_error
+        if char == SECURE_READ_CHARACTERISTIC and self.secure_stop_notify_error:
+            raise self.secure_stop_notify_error
         del self.callbacks[char]
 
     async def write_gatt_char(self, char: str, data: bytes, _response: bool) -> None:
@@ -2117,6 +2121,22 @@ async def test_a_failed_shutdown_stops_the_command_notifications(
         await lock.disconnect()
 
     assert client.events == [f"stop notify {READ_CHARACTERISTIC}"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_secure_stop_notify_stops_the_command_notifications() -> None:
+    """A failed secure stop_notify still stops the command session's notifications."""
+    lock, client = await _lock_on_two_channels()
+    client.secure_stop_notify_error = TimeoutError("stop failed")
+
+    await lock.disconnect()
+
+    assert client.events == [
+        f"write {SECURE_WRITE_CHARACTERISTIC}",
+        f"frame 8b on {SECURE_READ_CHARACTERISTIC}",
+        f"stop notify {SECURE_READ_CHARACTERISTIC}",
+        f"stop notify {READ_CHARACTERISTIC}",
+    ]
 
 
 def _failures(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
