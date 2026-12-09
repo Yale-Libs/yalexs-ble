@@ -223,8 +223,8 @@ CLOCK_OFFSET_BAD_ARGUMENTS = [
         id="a-nan-offset",
     ),
 ]
-# set_timezone_info payloads that are not 12 bytes of bytes, refused by Lock and
-# PushLock.
+# set_timezone_info payloads that are not 12 bytes of bytes or bytearray, refused by
+# Lock and PushLock.
 ZONE_PAYLOAD_BAD_ARGUMENTS = [
     pytest.param(
         "set_timezone_info",
@@ -332,6 +332,13 @@ def _recorder(received: list[tuple[bytes, bool]]) -> LogRecordCallback:
     return keep
 
 
+def _register_recorder(push_lock: PushLock) -> list[tuple[bytes, bool]]:
+    """Register a recorder on push_lock and return the list it records into."""
+    received: list[tuple[bytes, bool]] = []
+    push_lock.register_log_record_callback(_recorder(received))
+    return received
+
+
 def _ready_to_drain(push_lock: PushLock) -> None:
     """Set push_lock running so a cycle sends only the always-connected status poll."""
     push_lock._lock_info = TEST_LOCK_INFO
@@ -369,9 +376,8 @@ def _activity_push_lock(
     No drain has started.
     """
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:ff", always_connected=always_connected)
-    received: list[tuple[bytes, bool]] = []
     # Registered before the lock is up, so no drain starts here.
-    push_lock.register_log_record_callback(_recorder(received))
+    received = _register_recorder(push_lock)
     _ready_to_drain(push_lock)
     return push_lock, _mock_link(push_lock, replies, count), received
 

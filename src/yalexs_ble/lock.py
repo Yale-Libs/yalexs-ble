@@ -599,10 +599,12 @@ class Lock:
                 # Any other status type holds no lock state, so the reply
                 # publishes nothing; the call waiting for it returns its value.
                 return ()
-        elif state[0] == Magic.ACKNOWLEDGE:
-            if state[1] in (Commands.UNLOCK.value, Commands.LOCK.value):
-                # Operation ack; state arrives in the Magic.RESPONSE op-response
-                return ()
+        elif state[0] == Magic.ACKNOWLEDGE and state[1] in (
+            Commands.UNLOCK.value,
+            Commands.LOCK.value,
+        ):
+            # Operation ack; state arrives in the Magic.RESPONSE op-response
+            return ()
         return None
 
     def _internal_state_callback(self, state: bytes) -> None:
