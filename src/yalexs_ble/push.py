@@ -1337,7 +1337,7 @@ class PushLock:
     async def set_keycode_schedule(
         self, slot: int, credential_type: int = KEYCODE_CREDENTIAL_ALL
     ) -> None:
-        """Send the per-user schedule frame for a slot."""
+        """Send the schedule frame for a slot."""
         validate_keycode_slot(slot)
         validate_credential_type(credential_type)
         await self._run_on_lock(
