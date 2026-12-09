@@ -412,9 +412,11 @@ class Lock:
                 if state[4] == StatusType.LOCK_EVENTS_UNREAD.value:
                     # Answered through unread_event_count(); no state to publish.
                     return ()
-        elif state[0] == 0xAA:
-            if state[1] in (Commands.UNLOCK.value, Commands.LOCK.value):
-                return ()  # Operation ack; state arrives in the 0xBB op-response
+        elif state[0] == 0xAA and state[1] in (
+            Commands.UNLOCK.value,
+            Commands.LOCK.value,
+        ):
+            return ()  # Operation ack; state arrives in the 0xBB op-response
         return None
 
     def _internal_state_callback(self, state: bytes) -> None:
