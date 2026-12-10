@@ -11,9 +11,8 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar, cast
 
 from bleak.backends.scanner import AdvertisementData
-from bleak.exc import BleakDBusError, BleakError
+from bleak.exc import BleakError
 from bleak_retry_connector import (
-    BLEAK_RETRY_EXCEPTIONS,
     MAX_CONNECT_ATTEMPTS,
     BleakNotFoundError,
     BLEDevice,
@@ -28,6 +27,7 @@ from .const import (
     HAP_ENCRYPTED_FIRST_BYTE,
     HAP_FIRST_BYTE,
     MANUAL_INTERVENTION_STATUSES,
+    NEVER_TIME,
     SETUP_CONDITION_STATUSES,
     YALE_MFR_IDS,
     AuthState,
@@ -44,6 +44,8 @@ from .const import (
 )
 from .lock import Lock, validate_keycode_slot
 from .session import (
+    RETRY_BACKOFF_EXCEPTIONS,
+    RETRYABLE_EXCEPTIONS,
     AuthError,
     BluetoothError,
     DisconnectedError,
@@ -67,10 +69,6 @@ _ADV_LOGGER = logging.getLogger("yalexs_ble_adv")
 
 WrapFuncType = TypeVar("WrapFuncType", bound=Callable[..., Any])
 _T = TypeVar("_T")
-
-# A monotonic timestamp ~one day in the past, used as a "never happened /
-# no deadline" sentinel. Makes no assumption about the clock's epoch.
-NEVER_TIME = time.monotonic() - 86400.0
 
 DEFAULT_ATTEMPTS = 4
 
@@ -159,12 +157,6 @@ POSITION_READINGS = MANUAL_INTERVENTION_STATUSES | {
 TRANSITIONAL_READINGS = frozenset(
     {LockStatus.LOCKING, LockStatus.UNLOCKING, LockStatus.UNLATCHING}
 )
-
-RETRY_BACKOFF_EXCEPTIONS = (BleakDBusError, DisconnectedError)
-
-RETRY_EXCEPTIONS = (ResponseError, *BLEAK_RETRY_EXCEPTIONS)
-
-RETRYABLE_EXCEPTIONS = (*RETRY_BACKOFF_EXCEPTIONS, *RETRY_EXCEPTIONS)
 
 # 255 seems to be broadcast randomly when
 # there is no update from the lock.

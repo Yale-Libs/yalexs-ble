@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from enum import Enum, IntEnum, IntFlag
 from typing import NotRequired, Self, TypedDict, TypeVar, cast
+
+# A monotonic timestamp ~one day in the past, used as a "never happened /
+# no deadline" sentinel. Makes no assumption about the clock's epoch.
+NEVER_TIME = time.monotonic() - 86400.0
 
 COMMAND_SERVICE_UUID = "0000fe24-0000-1000-8000-00805f9b34fb"
 WRITE_CHARACTERISTIC = "bd4ac611-0b45-11e3-8ffd-0800200c9a66"
