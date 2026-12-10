@@ -1020,6 +1020,10 @@ class Lock:
             except Exception:
                 await self._wait_for_disconnect_after_failed_write()
                 raise
+        elif self.client and not self._link_up and not self._failed_write_disconnects:
+            # Bleak's BlueZ backend holds a dropped client's D-Bus connection
+            # until disconnect() is called.
+            await self._request_disconnect()
         await self._wait_for_disconnect_after_failed_write()
 
     @property

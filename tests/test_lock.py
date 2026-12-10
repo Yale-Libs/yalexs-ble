@@ -2347,3 +2347,56 @@ async def test_an_unanswered_poll_holds_the_shutdown_until_its_timeout() -> None
     ]
     assert client.events.count(f"write {WRITE_CHARACTERISTIC}") == 1
     client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_releases_a_client_the_lock_dropped() -> None:
+    """A client the lock disconnected is still disconnected to free its resources."""
+    lock = _make_lock()
+    client = MagicMock(is_connected=False, disconnect=AsyncMock())
+    lock.client = client
+
+    with patch.object(lock, "_shutdown_connection", AsyncMock()) as shutdown:
+        await lock.disconnect()
+
+    client.disconnect.assert_awaited_once()
+    shutdown.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_of_a_dropped_client_tolerates_a_bleak_error() -> None:
+    """A BleakError releasing a dropped client does not escape disconnect()."""
+    lock = _make_lock()
+    lock.client = MagicMock(
+        is_connected=False, disconnect=AsyncMock(side_effect=BleakError("gone"))
+    )
+
+    await lock.disconnect()
+
+    lock.client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_without_a_client_does_nothing() -> None:
+    """disconnect() before any connection returns without touching a session."""
+    lock = _make_lock()
+    lock.client = None
+
+    with patch.object(lock, "_shutdown_connection", AsyncMock()) as shutdown:
+        await lock.disconnect()
+
+    shutdown.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_of_a_connected_client_shuts_the_session_down_first() -> None:
+    """A connected client has its secure session shut down, then is disconnected."""
+    lock = _make_lock()
+    client = MagicMock(is_connected=True, disconnect=AsyncMock())
+    lock.client = client
+
+    with patch.object(lock, "_shutdown_connection", AsyncMock()) as shutdown:
+        await lock.disconnect()
+
+    shutdown.assert_awaited_once()
+    client.disconnect.assert_awaited_once()

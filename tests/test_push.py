@@ -9559,7 +9559,7 @@ async def test_a_disconnect_interrupting_the_shutdown_write_sends_one_request() 
     ("failed_write", "log"),
     [
         (
-            True,
+            "running",
             [
                 "connect",
                 "disconnect request",
@@ -9568,22 +9568,53 @@ async def test_a_disconnect_interrupting_the_shutdown_write_sends_one_request() 
                 "returned",
             ],
         ),
-        (False, ["connect", "the lock ends the link", "returned", "released"]),
+        (
+            None,
+            [
+                "connect",
+                "the lock ends the link",
+                "disconnect request",
+                "connected=False",
+                "released",
+                "returned",
+            ],
+        ),
+        (
+            "ended",
+            [
+                "connect",
+                "disconnect request",
+                "connected=False",
+                "returned",
+                "released",
+            ],
+        ),
     ],
-    ids=["failed-write-disconnect", "no-failed-write-disconnect"],
+    ids=[
+        "failed-write-disconnect",
+        "no-failed-write-disconnect",
+        "failed-write-disconnect-ended",
+    ],
 )
-async def test_disconnect_of_a_down_link_sends_no_request(
-    failed_write: bool, log: list[str]
+async def test_disconnect_of_a_down_link_sends_one_request_per_link(
+    failed_write: str | None, log: list[str]
 ) -> None:
-    """Lock.disconnect() of a down link sends no request and waits for a running one."""
+    """Lock.disconnect() of a down link sends one request per link.
+
+    It waits for a request still running.
+    """
     proxy = EspProxy()
     lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:EE:E4")
-    client.hold_after_answer = asyncio.Event()
+    held = asyncio.Event()
+    if failed_write != "ended":
+        client.hold_after_answer = held
     if failed_write:
         client.next_write_error[WRITE_CHARACTERISTIC] = _GATT_ERROR
         with pytest.raises(BleakError):
             await lock.lock_status()
         await asyncio.wait_for(client.down.wait(), 1)
+        if failed_write == "ended":
+            await asyncio.wait(lock._failed_write_disconnects, timeout=1)
     else:
         proxy.send_connected_false("the lock ends the link")
 
@@ -9591,7 +9622,7 @@ async def test_disconnect_of_a_down_link_sends_no_request(
     closing.add_done_callback(lambda _: proxy.log.append("returned"))
     await asyncio.wait({closing}, timeout=0.05)
     proxy.log.append("released")
-    client.hold_after_answer.set()
+    held.set()
     await closing
 
     assert proxy.log == log
