@@ -30,11 +30,13 @@ from .const import (
     BatteryState,
     Commands,
     DoorStatus,
+    ExchangeTimes,
     LockInfo,
     LockStateValue,
     LockStatus,
     OperationError,
     SettingType,
+    StatusReply,
     StatusType,
 )
 from .secure_session import SecureSession
@@ -221,6 +223,29 @@ def validate_keycode_slot(slot: int) -> None:
         raise ValueError(f"Keycode slot out of range (1-{KEYCODE_MAX_SLOT}): {slot}")
 
 
+def _validate_int(value: object, name: str) -> int:
+    """Return value, or raise TypeError for a bool or a value that is not an int."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} has type {type(value).__name__}, not int: {value!r}")
+    return value
+
+
+def _validate_unsigned(value: object, length: int, name: str) -> None:
+    """Raise TypeError for a bool or a non-int, and ValueError for a value outside
+    length unsigned bytes."""
+    maximum = (1 << 8 * length) - 1
+    if not 0 <= _validate_int(value, name) <= maximum:
+        word = {1: "one", 4: "four"}[length]
+        raise ValueError(
+            f"{name} is not an unsigned {word}-byte value (0 to 0x{maximum:X}): {value}"
+        )
+
+
+def validate_status_type(status_type: int) -> None:
+    """Raise TypeError or ValueError for a status type the frame cannot hold."""
+    _validate_unsigned(status_type, 1, "Status type")
+
+
 def _ack_matcher(opcode: int, operation_byte: int) -> Callable[[bytes], bool]:
     """Match the acknowledgment (0xAA + opcode + operation byte) of a command.
 
@@ -290,6 +315,11 @@ class Lock:
     def set_name(self, name: str) -> None:
         self.name = name
 
+    def mark_stopped(self) -> None:
+        """Make the session that sends commands refuse every later write."""
+        if self.session:
+            self.session.mark_stopped()
+
     def disconnected(self, *args: Any, **kwargs: Any) -> None:
         _LOGGER.debug("%s: Disconnected from lock callback", self.name)
         self._disconnected = True
@@ -317,7 +347,11 @@ class Lock:
                 max_attempts=max_attempts,
             )
         except (TimeoutError, BleakError) as err:
-            _LOGGER.error("%s: Failed to connect to the lock: %s", self.name, err)
+            _LOGGER.error(
+                "%s: Failed to connect to the lock: %s",
+                self.name,
+                util._exc_cause(err),
+            )
             raise
         _LOGGER.debug("%s: Connected", self.name)
 
@@ -415,15 +449,14 @@ class Lock:
                     return self._parse_lock_and_door_state(state)
                 if state[4] == StatusType.BATTERY.value:
                     return [self._parse_battery_state(state)]
-                if state[4] == StatusType.LOCK_EVENTS_UNREAD.value:
-                    # Answered through unread_event_count(); no state to publish.
-                    return ()
-            elif (
+                # Any other status type holds no lock state, so the reply
+                # publishes nothing; the call waiting for it returns its value.
+                return ()
+            if (
                 state[1] == Commands.WRITESETTING.value
                 or state[1] == Commands.READSETTING.value
-            ):
-                if state[4] == SettingType.AUTOLOCK.value:
-                    return [self._parse_auto_lock_state(state)]
+            ) and state[4] == SettingType.AUTOLOCK.value:
+                return [self._parse_auto_lock_state(state)]
         elif state[0] == 0xAA:
             if state[1] in (Commands.UNLOCK.value, Commands.LOCK.value):
                 return ()  # Operation ack; state arrives in the 0xBB op-response
@@ -460,16 +493,15 @@ class Lock:
         self.secure_session.set_key(self.key)
         handshake_keys = os.urandom(16)
 
-        # Send SEC_LOCK_TO_MOBILE_KEY_EXCHANGE
         cmd = self.secure_session.build_command(0x01)
         util._copy(cmd, handshake_keys[0x00:0x08], destLocation=0x04)
         response = await self.secure_session.execute(
-            cmd, "SEC_LOCK_TO_MOBILE_KEY_EXCHANGE"
+            cmd, "SEC_MOBILE_TO_LOCK_KEY_EXCHANGE"
         )
         if response[0x00] != 0x02:
             raise AuthError(
                 "Authentication error: key or slot (key index) is incorrect: "
-                "unexpected response to SEC_LOCK_TO_MOBILE_KEY_EXCHANGE: "
+                "unexpected response to SEC_MOBILE_TO_LOCK_KEY_EXCHANGE: "
                 + response.hex()
             )
 
@@ -540,7 +572,7 @@ class Lock:
                                 "%s: Failed to read characteristic %s: %s",
                                 self.name,
                                 char_uuid,
-                                err,
+                                util._exc_cause(err),
                             )
             except TimeoutError:
                 timed_out = True
@@ -808,7 +840,7 @@ class Lock:
         cmd_byte: int,
         command_name: str,
         response_matcher: Callable[[bytes], bool] | None = None,
-    ) -> bytes:
+    ) -> tuple[bytes, ExchangeTimes]:
         # The matcher is passed in rather than built here from opcode and
         # cmd_byte, because auto_lock_status uses this method too and has to
         # stay untyped: it completes on its acknowledgment so that a lock with
@@ -818,11 +850,13 @@ class Lock:
         assert self.session is not None  # nosec
         command = self.session.build_operation_command(opcode, cmd_byte)
         _LOGGER.debug("%s: send: [%s] [%s]", self.name, command.hex(), hex(cmd_byte))
-        response = await self.session.execute(command, command_name, response_matcher)
+        response, times = await self.session.execute_timed(
+            command, command_name, response_matcher
+        )
         _LOGGER.debug(
             "%s: response: [%s] [%s]", self.name, response.hex(), hex(cmd_byte)
         )
-        return response
+        return response, times
 
     def _parse_lock_and_door_state(
         self, response: bytes
@@ -908,7 +942,7 @@ class Lock:
     async def _poll_status(self, status_type: StatusType, name: str) -> bytes:
         """Send a GetStatus for status_type and return the reply of that subtype."""
         _LOGGER.debug("%s: Executing %s", self.name, name)
-        response = await self._execute_command(
+        response, _ = await self._execute_command(
             Commands.GETSTATUS,
             status_type,
             name,
@@ -935,6 +969,22 @@ class Lock:
     async def battery(self) -> BatteryState:
         response = await self._poll_status(StatusType.BATTERY, "battery")
         return self._parse_battery_state(response)
+
+    @raise_if_not_connected
+    async def get_status(self, status_type: int) -> StatusReply:
+        """Send a status poll and return its unsigned 32-bit value and its times."""
+        validate_status_type(status_type)
+        response, times = await self._execute_command(
+            Commands.GETSTATUS,
+            status_type,
+            "get_status",
+            _poll_response_matcher(Commands.GETSTATUS.value, status_type),
+        )
+        value = util._bytes_to_int(response[0x08:0x0C])
+        _LOGGER.debug(
+            "%s: Status type 0x%02X has the value 0x%08X", self.name, status_type, value
+        )
+        return StatusReply(value, times)
 
     @raise_if_not_connected
     async def auto_lock_status(self) -> None:
@@ -1020,16 +1070,13 @@ class Lock:
         except (AuthError, DisconnectedError):
             # Lock already disconnected us
             return
-        except (TimeoutError, BleakError, EOFError) as err:
+        except (TimeoutError, BleakError, EOFError, YaleXSBLEError) as err:
             if not util.is_disconnected_error(err):
                 _LOGGER.debug(
-                    "%s: Failed to cleanly disconnect from lock: %s", self.name, err
+                    "%s: Failed to cleanly disconnect from lock: %s",
+                    self.name,
+                    util._exc_cause(err),
                 )
-            return
-        except YaleXSBLEError as err:
-            _LOGGER.debug(
-                "%s: Failed to cleanly disconnect from lock: %s", self.name, err
-            )
             return
         if response and response[0] != 0x8B:
             _LOGGER.debug(
