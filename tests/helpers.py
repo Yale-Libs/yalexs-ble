@@ -1,0 +1,236 @@
+"""Frames and helpers shared by the lock and push tests."""
+
+import math
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from yalexs_ble.const import RESPONSE_FRAME_LEN, Commands, StatusType
+from yalexs_ble.util import _simple_checksum
+
+
+def bb_frame(opcode: int, byte_4: int, value: int) -> bytes:
+    """Build a 0xBB frame with the opcode, byte 4, and the value at bytes 8 to 11."""
+    frame = bytearray(RESPONSE_FRAME_LEN)
+    frame[0x00] = 0xBB
+    frame[0x01] = opcode
+    frame[0x04] = byte_4
+    frame[0x08:0x0C] = value.to_bytes(4, "little")
+    return checksummed(frame)
+
+
+def checksummed(frame: bytes | bytearray) -> bytes:
+    """Return frame with a valid simple checksum in byte 3."""
+    frame = bytearray(frame)
+    frame[0x03] = 0
+    frame[0x03] = _simple_checksum(frame)
+    return bytes(frame)
+
+
+def with_bad_checksum(frame: bytes) -> bytes:
+    """Return frame with the low bit of its checksum, byte 3, flipped."""
+    return bytes([*frame[:0x03], frame[0x03] ^ 0x01, *frame[0x04:]])
+
+
+# Built: an RTC answer holding 2026-10-31 12:00 UTC, 1793448000 s, at byte[8:12].
+RTC_FRAME = bb_frame(Commands.GETSTATUS.value, StatusType.RTC.value, 1793448000)
+
+
+def with_checksum(hex_str: str) -> bytes:
+    """Build a frame from hex with a valid simple checksum in byte 3."""
+    return checksummed(bytes.fromhex(hex_str))
+
+
+def call_method(
+    target: object, method: str, args: tuple[Any, ...] | dict[str, Any]
+) -> Any:
+    """Call a method with a tuple as positional or a dict as keyword arguments."""
+    if isinstance(args, dict):
+        return getattr(target, method)(**args)
+    return getattr(target, method)(*args)
+
+
+# A SetRTC acknowledgment captured on 2026-11-04 from a Yale lock.
+CLOCK_WRITE_ACK = bytes.fromhex("aa1000c7b376ea6a00000000000000000200")
+# The time CLOCK_WRITE_ACK answers.
+CLOCK_WRITE_TIME = 1793750707
+# Constructed TimeZone_Info frames. Every payload byte is distinct, so a payload
+# written at the wrong offset fails, and the reply holds 0x01 at byte 7 where the
+# payload and the acknowledgment hold 0xF7, so a return taken from the acknowledgment
+# fails.
+ZONE_PAYLOAD = bytes(range(0xF4, 0x100))
+ZONE_ACK = with_checksum(f"aa300000{ZONE_PAYLOAD.hex()}0200")
+ZONE_REPLY = with_checksum(
+    f"bb300000{ZONE_PAYLOAD[:3].hex()}01{ZONE_PAYLOAD[4:].hex()}0000"
+)
+
+# sync_rtc offsets that are not a finite int or float, refused by Lock and PushLock.
+CLOCK_OFFSET_BAD_ARGUMENTS = [
+    pytest.param(
+        "sync_rtc",
+        {"offset": "0.5"},
+        TypeError,
+        "Clock offset has type str, not int or float: '0.5'",
+        id="an-offset-that-is-a-str",
+    ),
+    pytest.param(
+        "sync_rtc",
+        {"offset": None},
+        TypeError,
+        "Clock offset has type NoneType, not int or float: None",
+        id="an-offset-that-is-none",
+    ),
+    pytest.param(
+        "sync_rtc",
+        {"offset": True},
+        TypeError,
+        "Clock offset has type bool, not int or float: True",
+        id="an-offset-that-is-a-bool",
+    ),
+    pytest.param(
+        "sync_rtc",
+        {"offset": math.inf},
+        ValueError,
+        "Clock offset is not finite: inf",
+        id="an-infinite-offset",
+    ),
+    pytest.param(
+        "sync_rtc",
+        {"offset": -math.inf},
+        ValueError,
+        "Clock offset is not finite: -inf",
+        id="a-negative-infinite-offset",
+    ),
+    pytest.param(
+        "sync_rtc",
+        {"offset": math.nan},
+        ValueError,
+        "Clock offset is not finite: nan",
+        id="a-nan-offset",
+    ),
+]
+# set_timezone_info payloads that are not 12 bytes of bytes or bytearray, refused by
+# Lock and PushLock.
+ZONE_PAYLOAD_BAD_ARGUMENTS = [
+    pytest.param(
+        "set_timezone_info",
+        (bytes(11),),
+        ValueError,
+        "Time zone payload is not 12 bytes: 11",
+        id="an-11-byte-payload",
+    ),
+    pytest.param(
+        "set_timezone_info",
+        (bytes(13),),
+        ValueError,
+        "Time zone payload is not 12 bytes: 13",
+        id="a-13-byte-payload",
+    ),
+    pytest.param(
+        "set_timezone_info",
+        ("abcdefghijkl",),
+        TypeError,
+        "Time zone payload has type str, not bytes or bytearray: 'abcdefghijkl'",
+        id="a-payload-that-is-a-str",
+    ),
+]
+# get_status status types that are not an int from 0 to 0xFF, refused by Lock and
+# PushLock.
+STATUS_TYPE_BAD_ARGUMENTS = [
+    pytest.param(
+        "get_status",
+        (-1,),
+        ValueError,
+        "Status type is not an unsigned one-byte value",
+        id="a-status-type-below-zero",
+    ),
+    pytest.param(
+        "get_status",
+        (0x100,),
+        ValueError,
+        "Status type is not an unsigned one-byte value",
+        id="a-status-type-past-one-byte",
+    ),
+    pytest.param(
+        "get_status",
+        (2.0,),
+        TypeError,
+        "Status type has type float, not int",
+        id="a-status-type-that-is-a-float",
+    ),
+    pytest.param(
+        "get_status",
+        (True,),
+        TypeError,
+        "Status type has type bool, not int",
+        id="a-status-type-that-is-a-bool",
+    ),
+    pytest.param(
+        "get_status",
+        (float(0x100),),
+        TypeError,
+        "Status type has type float, not int",
+        id="a-float-status-type-past-one-byte",
+    ),
+]
+# sync_rtc and set_rtc calls whose arguments their signatures do not take, refused by
+# Lock and PushLock.
+CLOCK_CALL_BAD_ARGUMENTS = [
+    pytest.param("sync_rtc", (0.5,), TypeError, None, id="an-offset-by-position"),
+    pytest.param(
+        "sync_rtc",
+        {"timestamp": CLOCK_WRITE_TIME},
+        TypeError,
+        None,
+        id="a-timestamp-to-sync-rtc",
+    ),
+    pytest.param("set_rtc", (), TypeError, None, id="no-timestamp"),
+    pytest.param(
+        "set_rtc",
+        {"timestamp": CLOCK_WRITE_TIME, "offset": 0.5},
+        TypeError,
+        None,
+        id="an-offset-to-set-rtc",
+    ),
+]
+# set_rtc timestamps that are not an int from 0 to 0xFFFFFFFF, refused by Lock and
+# PushLock.
+CLOCK_TIMESTAMP_BAD_ARGUMENTS = [
+    pytest.param(
+        "set_rtc",
+        (float(CLOCK_WRITE_TIME),),
+        TypeError,
+        f"Clock timestamp has type float, not int: {float(CLOCK_WRITE_TIME)}",
+        id="a-float",
+    ),
+    pytest.param(
+        "set_rtc",
+        (datetime.fromtimestamp(CLOCK_WRITE_TIME, UTC),),
+        TypeError,
+        "Clock timestamp has type datetime, not int",
+        id="a-datetime",
+    ),
+    pytest.param(
+        "set_rtc",
+        {"timestamp": True},
+        TypeError,
+        "Clock timestamp has type bool, not int: True",
+        id="a-bool",
+    ),
+    pytest.param(
+        "set_rtc",
+        {"timestamp": -1},
+        ValueError,
+        r"Clock timestamp is not an unsigned four-byte value \(0 to 0xFFFFFFFF\): -1$",
+        id="a-timestamp-below-zero",
+    ),
+    pytest.param(
+        "set_rtc",
+        (0x100000000,),
+        ValueError,
+        r"Clock timestamp is not an unsigned four-byte value \(0 to 0xFFFFFFFF\): "
+        r"4294967296$",
+        id="a-timestamp-past-four-bytes",
+    ),
+]

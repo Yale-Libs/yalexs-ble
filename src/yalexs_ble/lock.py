@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import bisect
 import logging
+import math
 import os
 from collections.abc import AsyncGenerator, Callable, Iterable
+from time import time
 from typing import Any, TypeVar, cast
 
 from bleak import BleakError
@@ -30,11 +32,14 @@ from .const import (
     BatteryState,
     Commands,
     DoorStatus,
+    ExchangeTimes,
     LockInfo,
     LockStateValue,
     LockStatus,
     OperationError,
+    RtcWrite,
     SettingType,
+    StatusReply,
     StatusType,
 )
 from .secure_session import SecureSession
@@ -63,6 +68,10 @@ UNLATCH_OPERATION_BYTE = 0x0A
 
 # Operation byte (byte[4]) that makes a Lock command securemode.
 SECUREMODE_OPERATION_BYTE = 0x04
+
+# The least time sync_rtc leaves between choosing its second and that second's
+# moment; chosen, not measured.
+RTC_SEND_LEAD = 0.005
 
 AA_BATTERY_VOLTAGE_TO_PERCENTAGE = (
     (1.55, 100),
@@ -192,6 +201,8 @@ NO_STATE_OPCODES = frozenset(
         Commands.KEYCODE_COMMIT.value,
         Commands.KEYCODE_GET.value,
         Commands.GETLOG.value,
+        Commands.SETRTC.value,
+        Commands.TIMEZONE_INFO.value,
     }
 )
 KEYCODE_ACCESS_ALWAYS = 0x80
@@ -219,6 +230,57 @@ def validate_keycode_slot(slot: int) -> None:
     """Raise ValueError for a keypad slot outside the lock's range."""
     if not 1 <= slot <= KEYCODE_MAX_SLOT:
         raise ValueError(f"Keycode slot out of range (1-{KEYCODE_MAX_SLOT}): {slot}")
+
+
+def _type_error(name: str, value: object, expected: str) -> TypeError:
+    """Return the TypeError for name's value, which is not of the expected type."""
+    return TypeError(
+        f"{name} has type {type(value).__name__}, not {expected}: {value!r}"
+    )
+
+
+def _validate_int(value: object, name: str) -> int:
+    """Return value, or raise TypeError for a bool or a value that is not an int."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _type_error(name, value, "int")
+    return value
+
+
+def _validate_unsigned(value: object, length: int, name: str) -> None:
+    """Raise TypeError for a bool or a non-int, and ValueError for a value outside
+    length unsigned bytes."""
+    maximum = (1 << 8 * length) - 1
+    if not 0 <= _validate_int(value, name) <= maximum:
+        word = {1: "one", 4: "four"}[length]
+        raise ValueError(
+            f"{name} is not an unsigned {word}-byte value (0 to 0x{maximum:X}): {value}"
+        )
+
+
+def validate_status_type(status_type: int) -> None:
+    """Raise TypeError or ValueError for a status type the frame cannot hold."""
+    _validate_unsigned(status_type, 1, "Status type")
+
+
+def validate_rtc_timestamp(timestamp: int) -> None:
+    """Raise TypeError or ValueError for a timestamp set_rtc does not accept."""
+    _validate_unsigned(timestamp, 4, "Clock timestamp")
+
+
+def validate_rtc_offset(offset: float) -> None:
+    """Raise TypeError or ValueError for an offset sync_rtc does not accept."""
+    if isinstance(offset, bool) or not isinstance(offset, int | float):
+        raise _type_error("Clock offset", offset, "int or float")
+    if not math.isfinite(offset):
+        raise ValueError(f"Clock offset is not finite: {offset}")
+
+
+def validate_timezone_info(payload: bytes | bytearray) -> None:
+    """Raise TypeError or ValueError for a time zone payload that is not 12 bytes."""
+    if not isinstance(payload, bytes | bytearray):
+        raise _type_error("Time zone payload", payload, "bytes or bytearray")
+    if len(payload) != 12:
+        raise ValueError(f"Time zone payload is not 12 bytes: {len(payload)}")
 
 
 def _ack_matcher(opcode: int, operation_byte: int) -> Callable[[bytes], bool]:
@@ -251,11 +313,21 @@ def _operation_response_matcher(opcode: int) -> Callable[[bytes], bool]:
     return _matches
 
 
+def _first_reply_matcher(opcode: int) -> Callable[[bytes], bool]:
+    """Match an 0xAA or 0xBB frame whose byte 1 is opcode, whatever byte 4 holds."""
+
+    def _matches(data: bytes) -> bool:
+        return len(data) > 0x01 and data[0x00] in (0xAA, 0xBB) and data[0x01] == opcode
+
+    return _matches
+
+
 class ActivityLogOverrunError(ResponseError):
     """The activity log did not end within the read cap."""
 
 
 _GETLOG_MATCHER = _poll_response_matcher(Commands.GETLOG.value)
+_SETRTC_REPLY_MATCHER = _first_reply_matcher(Commands.SETRTC.value)
 
 
 class Lock:
@@ -415,15 +487,14 @@ class Lock:
                     return self._parse_lock_and_door_state(state)
                 if state[4] == StatusType.BATTERY.value:
                     return [self._parse_battery_state(state)]
-                if state[4] == StatusType.LOCK_EVENTS_UNREAD.value:
-                    # Answered through unread_event_count(); no state to publish.
-                    return ()
-            elif (
+                # Any other status type holds no lock state, so the reply
+                # publishes nothing; the call waiting for it returns its value.
+                return ()
+            if (
                 state[1] == Commands.WRITESETTING.value
                 or state[1] == Commands.READSETTING.value
-            ):
-                if state[4] == SettingType.AUTOLOCK.value:
-                    return [self._parse_auto_lock_state(state)]
+            ) and state[4] == SettingType.AUTOLOCK.value:
+                return [self._parse_auto_lock_state(state)]
         elif state[0] == 0xAA:
             if state[1] in (Commands.UNLOCK.value, Commands.LOCK.value):
                 return ()  # Operation ack; state arrives in the 0xBB op-response
@@ -808,7 +879,7 @@ class Lock:
         cmd_byte: int,
         command_name: str,
         response_matcher: Callable[[bytes], bool] | None = None,
-    ) -> bytes:
+    ) -> tuple[bytes, ExchangeTimes]:
         # The matcher is passed in rather than built here from opcode and
         # cmd_byte, because auto_lock_status uses this method too and has to
         # stay untyped: it completes on its acknowledgment so that a lock with
@@ -818,11 +889,13 @@ class Lock:
         assert self.session is not None  # nosec
         command = self.session.build_operation_command(opcode, cmd_byte)
         _LOGGER.debug("%s: send: [%s] [%s]", self.name, command.hex(), hex(cmd_byte))
-        response = await self.session.execute(command, command_name, response_matcher)
+        response, times = await self.session.execute_timed(
+            command, command_name, response_matcher
+        )
         _LOGGER.debug(
             "%s: response: [%s] [%s]", self.name, response.hex(), hex(cmd_byte)
         )
-        return response
+        return response, times
 
     def _parse_lock_and_door_state(
         self, response: bytes
@@ -908,7 +981,7 @@ class Lock:
     async def _poll_status(self, status_type: StatusType, name: str) -> bytes:
         """Send a GetStatus for status_type and return the reply of that subtype."""
         _LOGGER.debug("%s: Executing %s", self.name, name)
-        response = await self._execute_command(
+        response, _ = await self._execute_command(
             Commands.GETSTATUS,
             status_type,
             name,
@@ -937,6 +1010,22 @@ class Lock:
         return self._parse_battery_state(response)
 
     @raise_if_not_connected
+    async def get_status(self, status_type: int) -> StatusReply:
+        """Send a status poll and return its unsigned 32-bit value and its times."""
+        validate_status_type(status_type)
+        response, times = await self._execute_command(
+            Commands.GETSTATUS,
+            status_type,
+            "get_status",
+            _poll_response_matcher(Commands.GETSTATUS.value, status_type),
+        )
+        value = util._bytes_to_int(response[0x08:0x0C])
+        _LOGGER.debug(
+            "%s: Status type 0x%02X has the value 0x%08X", self.name, status_type, value
+        )
+        return StatusReply(value, times)
+
+    @raise_if_not_connected
     async def auto_lock_status(self) -> None:
         """Request the auto-lock setting.
 
@@ -954,6 +1043,78 @@ class Lock:
             "auto_lock_status",
         )
         _LOGGER.debug("%s: Finished executing auto_lock_status", self.name)
+
+    @raise_if_not_connected
+    async def sync_rtc(self, *, offset: float = 0.0) -> RtcWrite:
+        """Set the lock's clock to the host's time plus offset seconds.
+
+        The lock takes whole seconds, so the write is sent at the moment that gives
+        the fraction. times holds when the request was written and when the reply
+        that completed the call was received.
+        """
+        validate_rtc_offset(offset)
+        assert self.session is not None  # nosec
+        session = self.session
+
+        async def fill_the_second_at_its_moment(command: bytearray) -> None:
+            seconds = math.ceil(time() + offset + RTC_SEND_LEAD)
+            while True:
+                _validate_unsigned(seconds, 4, "Clock time")
+                await asyncio.sleep(seconds - offset - time())
+                if not session.cooling_down():
+                    break
+                # A notification during the wait restarted the cooldown, so the
+                # write moves to the next second.
+                seconds += 1
+            command[0x04:0x08] = util._int_to_bytes(seconds, 4)
+            _LOGGER.debug(
+                "%s: Chose the second %d for the clock write", self.name, seconds
+            )
+
+        command = session.build_command(Commands.SETRTC)
+        _, times = await session.execute_timed(
+            command,
+            "sync_rtc",
+            _SETRTC_REPLY_MATCHER,
+            prepare=fill_the_second_at_its_moment,
+        )
+        return RtcWrite(util._bytes_to_int(command[0x04:0x08]), times)
+
+    @raise_if_not_connected
+    async def set_rtc(self, timestamp: int) -> RtcWrite:
+        """Set the lock's clock to timestamp, in seconds since 1970 UTC, as given.
+
+        times holds when the request was written and when the reply that completed
+        the call was received.
+        """
+        validate_rtc_timestamp(timestamp)
+        assert self.session is not None  # nosec
+        command = self.session.build_command(Commands.SETRTC)
+        command[0x04:0x08] = util._int_to_bytes(timestamp, 4)
+        _LOGGER.debug("%s: Setting the clock to %d", self.name, timestamp)
+        _, times = await self.session.execute_timed(
+            command, "set_rtc", _SETRTC_REPLY_MATCHER
+        )
+        return RtcWrite(timestamp, times)
+
+    @raise_if_not_connected
+    async def set_timezone_info(self, payload: bytes | bytearray) -> bytes:
+        """Send the lock's time zone and return the lock's reply.
+
+        payload is bytes 4 to 15 of the TimeZone_Info frame, sent as given; the
+        return is bytes 4 to 15 of the lock's reply, unchanged.
+        """
+        validate_timezone_info(payload)
+        _LOGGER.debug("%s: Setting the time zone to %s", self.name, payload.hex())
+        assert self.session is not None  # nosec
+        command = self.session.build_command(Commands.TIMEZONE_INFO)
+        command[0x04:0x10] = payload
+        response = await self.session.execute(
+            command,
+            "set_timezone_info",
+            _operation_response_matcher(Commands.TIMEZONE_INFO.value),
+        )
+        return response[0x04:0x10]
 
     @raise_if_not_connected
     async def get_log(self) -> bytes:
