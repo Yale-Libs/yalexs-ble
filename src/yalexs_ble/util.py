@@ -62,7 +62,7 @@ def encode_keycode_pin(pin: str) -> bytes:
 
 
 def decode_keycode_pin(data: bytes | bytearray) -> str | None:
-    """Unpack a BCD keypad PIN padded with 0xF; None for an empty slot.
+    """Unpack a BCD keypad PIN padded with 0xF; None for a field of padding only.
 
     Raises ValueError for a field that is not digits followed by padding.
     """
@@ -106,6 +106,16 @@ def is_disconnected_error(error: Exception) -> bool:
             or "Connection Rejected Due To Security Reasons" in err_str
         )
     )
+
+
+def _exc_cause(exc: BaseException) -> str:
+    """Return the exception's message, or its type name when it has none."""
+    return str(exc) or type(exc).__name__
+
+
+def _exc_detail(exc: BaseException) -> str:
+    """Return ": " and the exception's message, or "" when it has none."""
+    return f": {exc}" if str(exc) else ""
 
 
 @dataclass
