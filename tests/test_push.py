@@ -4428,14 +4428,20 @@ async def test_a_registration_into_an_empty_list_arms_a_new_backlog() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [ValueError("boom"), asyncio.CancelledError()],
+    ids=["exception", "cancelled"],
+)
 async def test_a_raising_callback_is_logged_and_the_drain_goes_on(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, error: BaseException
 ) -> None:
-    """A callback's exception is a warning; the others get every record."""
+    """A callback's exception or cancellation is a warning; the others get every
+    record."""
     push_lock, mock_lock, received = _activity_push_lock(
         [_RECORDS[0], _RECORDS[1], _GET_LOG_ERROR]
     )
-    failing = AsyncMock(side_effect=ValueError("boom"))
+    failing = AsyncMock(side_effect=error)
     push_lock._activity_drain._callbacks.insert(0, failing)
 
     with caplog.at_level(logging.DEBUG, logger="yalexs_ble.activity_drain"):
@@ -4455,6 +4461,33 @@ async def test_a_raising_callback_is_logged_and_the_drain_goes_on(
     ]
     assert all(r.exc_info for r in warnings)
     assert "Reading lock activity failed" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_stop_during_a_callback_ends_the_drain_before_the_next_callback(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A stop while a callback runs ends the drain; the next callback is not called."""
+    push_lock, mock_lock, received = _activity_push_lock([_RECORDS[0], _GET_LOG_ERROR])
+    called = asyncio.Event()
+
+    async def waiting(_record: LogRecord, _backlog: bool) -> None:
+        called.set()
+        await asyncio.Event().wait()
+
+    push_lock._activity_drain._callbacks.insert(0, waiting)
+
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.activity_drain"):
+        await _run_update(push_lock, mock_lock)
+        await asyncio.wait_for(called.wait(), 1)
+        task = push_lock._activity_drain._task
+        assert task is not None
+        push_lock._cancel()
+        await asyncio.wait({task}, timeout=1)
+
+    assert task.cancelled()
+    assert received == []
+    assert "Unexpected error in a log record callback" not in caplog.text
 
 
 async def _loop_clock_moves_on(seconds: float) -> None:
@@ -5845,10 +5878,6 @@ async def test_a_door_change_after_stop_starts_no_drain() -> None:
     mock_lock.get_log.assert_not_awaited()
 
 
-def _cancelling(_push_lock: PushLock) -> LogRecordCallback:
-    return AsyncMock(side_effect=asyncio.CancelledError())
-
-
 def _stopping(push_lock: PushLock) -> LogRecordCallback:
     async def stop(_record: LogRecord, _backlog: bool) -> None:
         push_lock._cancel()
@@ -5864,23 +5893,18 @@ def _stopping(push_lock: PushLock) -> LogRecordCallback:
         ([asyncio.CancelledError()], None, []),
         (
             [_RECORDS[0], _RECORDS[1], _GET_LOG_ERROR],
-            _cancelling,
-            [(_RECORDS[0], False)],
-        ),
-        (
-            [_RECORDS[0], _RECORDS[1], _GET_LOG_ERROR],
             _stopping,
             [(_RECORDS[0], False)],
         ),
     ],
-    ids=["read", "callback", "stop"],
+    ids=["read", "stop"],
 )
 async def test_activity_cancel_during_drain_keeps_the_flag(
     drain: list[Any],
     extra: Callable[[PushLock], LogRecordCallback] | None,
     expected: list[tuple[bytes, bool]],
 ) -> None:
-    """A cancellation in a read or a callback, or a stop, leaves the drain owed."""
+    """A cancellation in a read, or a stop, leaves the drain owed."""
     push_lock, mock_lock, received = _activity_push_lock(drain)
     if extra is not None:
         push_lock.register_log_record_callback(extra(push_lock))

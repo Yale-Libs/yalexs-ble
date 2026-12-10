@@ -230,6 +230,8 @@ class ActivityDrain:
         budget replies in a row hold no GetLogError whose dirty bit is clear.
         """
         replies = 0
+        drain_task = asyncio.current_task()
+        assert drain_task is not None  # nosec
         while read is not None:
             reply, started = read
             replies += 1
@@ -266,7 +268,13 @@ class ActivityDrain:
                 )
                 try:
                     await callback(record, backlog)
-                except Exception:  # pylint: disable=broad-except
+                except (Exception, asyncio.CancelledError) as err:  # pylint: disable=broad-except
+                    # A cancel request on the drain task ends the drain.
+                    if (
+                        isinstance(err, asyncio.CancelledError)
+                        and drain_task.cancelling()
+                    ):
+                        raise
                     _LOGGER.warning(
                         "%s: Unexpected error in a log record callback"
                         " (log_type 0x%02X)",
