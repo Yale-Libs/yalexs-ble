@@ -15097,68 +15097,8 @@ def _unread_counts(published: list[LockState]) -> list[int]:
     return counts
 
 
-_TOO_LARGE = UNREAD_COUNT_LIMIT + 1
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("raw", "replies", "counts"),
-    [
-        pytest.param(0, [_GET_LOG_ERROR], [0], id="empty"),
-        pytest.param(2, [*_RECORDS[:2], _GET_LOG_ERROR], [2], id="two"),
-        pytest.param(0xFFFFFFFF, [], [-1], id="negative"),
-        pytest.param(
-            UNREAD_COUNT_LIMIT,
-            [CLEAR_LOG_ACK, _count_reply(0), _GET_LOG_ERROR],
-            [UNREAD_COUNT_LIMIT, 0],
-            id="the-limit",
-        ),
-        pytest.param(
-            0x7FFFFFFF,
-            [CLEAR_LOG_ACK, _count_reply(0), _GET_LOG_ERROR],
-            [0x7FFFFFFF, 0],
-            id="largest-signed-count",
-        ),
-        pytest.param(
-            _TOO_LARGE,
-            [CLEAR_LOG_ACK, _count_reply(2), *_RECORDS[:2], _GET_LOG_ERROR],
-            [_TOO_LARGE, 2],
-            id="two-after-clear-log",
-        ),
-        pytest.param(
-            _TOO_LARGE,
-            [CLEAR_LOG_ACK, _count_reply(UNREAD_COUNT_LIMIT)],
-            [_TOO_LARGE, UNREAD_COUNT_LIMIT],
-            id="still-too-large-after-clear-log",
-        ),
-        pytest.param(
-            _TOO_LARGE,
-            [CLEAR_LOG_ACK, _count_reply(0xFFFFFFFF)],
-            [_TOO_LARGE, -1],
-            id="negative-after-clear-log",
-        ),
-    ],
-)
-async def test_with_activity_count_the_drain_publishes_each_count_as_read(
-    raw: int, replies: list[bytes], counts: list[int]
-) -> None:
-    """The drain publishes each count a status poll returns, then applies its limits."""
-    push_lock = _operational_push_lock(
-        "aa:bb:cc:dd:ee:c4", options={"activity_count": True}
-    )
-    _drain_on_a_real_session(push_lock, [_count_reply(raw), *replies])
-    published: list[LockState] = []
-    push_lock.register_callback(lambda state, info, conn: published.append(state))
-
-    push_lock.register_log_record_callback(AsyncMock())
-    await _drained(push_lock)
-
-    assert _unread_counts(published) == counts
-    assert push_lock.unread_event_count == counts[-1]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("option", [False, None])
+@pytest.mark.parametrize("option", [True, False, None])
 @pytest.mark.parametrize(
     ("replies", "commands", "records"),
     [
@@ -15182,13 +15122,14 @@ async def test_with_activity_count_the_drain_publishes_each_count_as_read(
         ),
     ],
 )
-async def test_without_activity_count_the_drain_publishes_no_count(
+async def test_the_drain_publishes_no_count(
     option: bool | None,
     replies: list[bytes],
     commands: list[tuple[int, int]],
     records: list[tuple[bytes, bool]],
 ) -> None:
-    """The drain reads and delivers as before, and the unread count stays None."""
+    """The backlog drain reads and delivers the records and does not publish the unread
+    count, whatever activity_count is."""
     push_lock = _operational_push_lock(
         "aa:bb:cc:dd:ee:c6", options={"activity_count": option}
     )

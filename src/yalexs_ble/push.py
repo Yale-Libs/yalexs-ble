@@ -2246,13 +2246,10 @@ class PushLock:
             if self._backlog_remaining is not None:
                 return await lock.get_log()
             first = await lock.unread_event_count()
-            self._publish_unread_event_count(first)
             if first < UNREAD_COUNT_LIMIT:
                 return _drainable_count(first)
             await lock.clear_log()
-            count = await lock.unread_event_count()
-            self._publish_unread_event_count(count)
-            _drainable_count(count)
+            count = _drainable_count(await lock.unread_event_count())
             _LOGGER.warning(
                 "%s: Activity log unread count %d is too large to read, so those"
                 " records are not read; the lock answered ClearLog and reports %d",
