@@ -8473,3 +8473,21 @@ async def test_an_op_response_the_lock_parses_holds_the_next_read_off():
     lock._parse_state(bytes(_with_checksum(_OP_RESPONSE_OK)))
 
     assert push_lock._earliest_update_time >= before + LOCK_STALE_STATE_DEBOUNCE_DELAY
+
+
+@pytest.mark.asyncio
+async def test_reconnect_releases_the_client_the_lock_dropped() -> None:
+    """The client a lock dropped is disconnected before a new one replaces it."""
+    push_lock = _operational_push_lock("aa:bb:cc:dd:ee:c1")
+    dropped = MagicMock(is_connected=False, disconnect=AsyncMock())
+    push_lock._client = dropped
+    new_client = MagicMock(is_connected=True, connect=AsyncMock())
+
+    with (
+        patch.object(push_lock, "_get_lock_instance", return_value=new_client),
+        patch.object(push_lock, "_reset_disconnect_timer"),
+    ):
+        assert await push_lock._ensure_connected() is new_client
+
+    dropped.disconnect.assert_awaited_once()
+    new_client.connect.assert_awaited_once()
