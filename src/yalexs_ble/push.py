@@ -1791,11 +1791,11 @@ class PushLock:
         async with self._operation_lock:
             if not self._activity_drain.has_readers:
                 return None
+            if (lock := self._client) is None:
+                raise DisconnectedError("Lock is not connected")
+            started = time.monotonic()
+            self._activity_drain_read_holds_lock = True
             try:
-                if (lock := self._client) is None:
-                    raise DisconnectedError("Lock is not connected")
-                started = time.monotonic()
-                self._activity_drain_read_holds_lock = True
                 result = await read(lock)
             finally:
                 self._activity_drain_read_holds_lock = False

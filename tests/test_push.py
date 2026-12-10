@@ -31,6 +31,7 @@ from yalexs_ble.activity_drain import (
 from yalexs_ble.activity_log import BatteryInfo, LogRecord, parse_log_event_packet
 from yalexs_ble.const import (
     ASSA_ABLOY_MFR_ID,
+    NEVER_TIME,
     YALE_MFR_ID,
     AuthState,
     AutoLockMode,
@@ -66,7 +67,6 @@ from yalexs_ble.push import (
     JAMMED_HOLD_TIME,
     KEEP_ALIVE_TIME,
     LOCK_STALE_STATE_DEBOUNCE_DELAY,
-    NEVER_TIME,
     OPERATION_IN_PROGRESS_DEFER_SECONDS,
     RECONNECT_BACKOFF_TIME,
     SLOW_LATENCY,
@@ -104,8 +104,7 @@ def _cancel_timers(push_lock: PushLock) -> None:
     push_lock._cancel_disconnect_timer()
     push_lock._cancel_keepalive_timer()
     push_lock._cancel_jam_hold_timer()
-    if push_lock._activity_drain._task is not None:
-        push_lock._activity_drain._task.cancel()
+    push_lock._activity_drain.cancel()
 
 
 @pytest.fixture(autouse=True)
@@ -4463,33 +4462,6 @@ async def test_a_raising_callback_is_logged_and_the_drain_goes_on(
     assert "Reading lock activity failed" not in caplog.text
 
 
-@pytest.mark.asyncio
-async def test_a_stop_during_a_callback_ends_the_drain_before_the_next_callback(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A stop while a callback runs ends the drain; the next callback is not called."""
-    push_lock, mock_lock, received = _activity_push_lock([_RECORDS[0], _GET_LOG_ERROR])
-    called = asyncio.Event()
-
-    async def waiting(_record: LogRecord, _backlog: bool) -> None:
-        called.set()
-        await asyncio.Event().wait()
-
-    push_lock._activity_drain._callbacks.insert(0, waiting)
-
-    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.activity_drain"):
-        await _run_update(push_lock, mock_lock)
-        await asyncio.wait_for(called.wait(), 1)
-        task = push_lock._activity_drain._task
-        assert task is not None
-        push_lock._cancel()
-        await asyncio.wait({task}, timeout=1)
-
-    assert task.cancelled()
-    assert received == []
-    assert "Unexpected error in a log record callback" not in caplog.text
-
-
 async def _loop_clock_moves_on(seconds: float) -> None:
     """Run every event loop timer due within seconds from now, with no real wait."""
     loop = asyncio.get_running_loop()
@@ -4504,7 +4476,8 @@ def _held_on_the_first_record(
     push_lock: PushLock,
     wrap: Callable[[LogRecordCallback], LogRecordCallback] = lambda held: held,
 ) -> tuple[asyncio.Event, asyncio.Event, list[str], LogRecordCallback]:
-    """Register a log record callback whose first call returns only once released."""
+    """Register a log record callback ahead of the others; its first call returns
+    only once released."""
     started = asyncio.Event()
     release = asyncio.Event()
     ended: list[str] = []
@@ -4521,7 +4494,7 @@ def _held_on_the_first_record(
         ended.append("returned")
 
     callback = wrap(held)
-    push_lock.register_log_record_callback(callback)
+    push_lock._activity_drain._callbacks.insert(0, callback)
     return started, release, ended, callback
 
 
@@ -4591,13 +4564,16 @@ async def test_a_callback_running_when_the_lock_stops_is_cancelled_with_no_warni
     with caplog.at_level(logging.WARNING, logger="yalexs_ble.activity_drain"):
         await _run_update(push_lock, mock_lock)
         await asyncio.wait_for(started.wait(), 1)
+        task = push_lock._activity_drain._task
+        assert task is not None
         push_lock._cancel()
-        await _drained(push_lock)
+        await asyncio.wait({task}, timeout=1)
         await _loop_clock_moves_on(LOG_RECORD_CALLBACK_WARNING_TIME + 1)
 
+    assert task.cancelled()
     assert ended == ["cancelled"]
     assert not caplog.records
-    assert received == [(_RECORDS[0], False)]
+    assert received == []
     assert mock_lock.get_log.await_count == 1
 
 
@@ -4969,12 +4945,13 @@ async def test_each_new_connection_starts_a_drain_at_once(
 ) -> None:
     """A new connection drains at once, reading the count only with a backlog armed."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:c6", always_connected=False)
-    received = _register_recorder(push_lock)
     first, first_written = _drain_on_a_real_session(
         push_lock, [_count_reply(1), _RECORDS[0], _GET_LOG_ERROR]
     )
     second, second_written = _drain_on_a_real_session(push_lock, [_GET_LOG_ERROR])
     push_lock._client = None
+    received = _register_recorder(push_lock)
+    assert push_lock._activity_drain._task is None
 
     with (
         caplog.at_level(logging.INFO, logger="yalexs_ble.activity_drain"),
@@ -4998,29 +4975,6 @@ async def test_each_new_connection_starts_a_drain_at_once(
     assert [r.getMessage() for r in caplog.records if r.levelno == logging.INFO] == [
         "Test Lock: Activity log unread count: 1",
     ]
-
-
-@pytest.mark.asyncio
-async def test_a_reader_registered_with_the_link_down_drains_on_connecting() -> None:
-    """A reader on a running lock with its link down drains only once it connects."""
-    push_lock = _named_push_lock("aa:bb:cc:dd:ee:d1", always_connected=False)
-    lock, written = _drain_on_a_real_session(
-        push_lock, [_count_reply(0), _RECORDS[0], _GET_LOG_ERROR]
-    )
-    push_lock._client = None
-
-    received = _register_recorder(push_lock)
-    assert push_lock._activity_drain._task is None
-
-    with (
-        patch.object(push_lock, "_get_lock_instance", return_value=lock),
-        patch.object(lock, "connect", AsyncMock()),
-    ):
-        await push_lock._ensure_connected()
-        await _drained(push_lock)
-
-    assert _commands(written) == [_COUNT_READ, _GET_LOG, _GET_LOG]
-    assert received == [(_RECORDS[0], False), (_GET_LOG_ERROR, False)]
 
 
 @pytest.mark.asyncio
@@ -5878,22 +5832,14 @@ async def test_a_door_change_after_stop_starts_no_drain() -> None:
     mock_lock.get_log.assert_not_awaited()
 
 
-def _stopping(push_lock: PushLock) -> LogRecordCallback:
-    async def stop(_record: LogRecord, _backlog: bool) -> None:
-        push_lock._cancel()
-        await asyncio.sleep(0)
-
-    return stop
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("drain", "extra", "expected"),
+    ("drain", "stop", "expected"),
     [
-        ([asyncio.CancelledError()], None, []),
+        ([asyncio.CancelledError()], False, []),
         (
             [_RECORDS[0], _RECORDS[1], _GET_LOG_ERROR],
-            _stopping,
+            True,
             [(_RECORDS[0], False)],
         ),
     ],
@@ -5901,13 +5847,18 @@ def _stopping(push_lock: PushLock) -> LogRecordCallback:
 )
 async def test_activity_cancel_during_drain_keeps_the_flag(
     drain: list[Any],
-    extra: Callable[[PushLock], LogRecordCallback] | None,
+    stop: bool,
     expected: list[tuple[bytes, bool]],
 ) -> None:
     """A cancellation in a read, or a stop, leaves the drain owed."""
     push_lock, mock_lock, received = _activity_push_lock(drain)
-    if extra is not None:
-        push_lock.register_log_record_callback(extra(push_lock))
+    if stop:
+
+        async def stopping(_record: LogRecord, _backlog: bool) -> None:
+            push_lock._cancel()
+            await asyncio.sleep(0)
+
+        push_lock.register_log_record_callback(stopping)
     await _update_and_drain(push_lock, mock_lock)
     task = push_lock._activity_drain._task
     assert task is not None
@@ -6166,16 +6117,19 @@ async def test_a_reader_registered_after_start_gets_the_backlog_drain_with_its_l
 
 
 @pytest.mark.asyncio
-async def test_the_capture_line_gets_the_published_lock_and_door_status() -> None:
+async def test_the_capture_line_gets_the_published_lock_and_door_status(
+    logger_levels: Callable[[str, int], None],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """Each capture line gets the published lock status and door status."""
+    logger_levels(_CAPTURE_LOGGER, logging.DEBUG)
     push_lock, mock_lock, _ = _activity_push_lock([_RECORDS[0], _GET_LOG_ERROR])
     push_lock._lock_state = _known_state(LockStatus.LOCKED, DoorStatus.OPENED)
 
-    with patch("yalexs_ble.activity_drain.activity_capture.log_record") as log_record:
-        await _update_and_drain(push_lock, mock_lock)
+    await _update_and_drain(push_lock, mock_lock)
 
-    assert [(c.args[5], c.args[6]) for c in log_record.call_args_list] == [
-        (LockStatus.LOCKED, DoorStatus.OPENED)
+    assert [(line["lock"], line["door"]) for line in _record_lines(caplog)] == [
+        ("LOCKED", "OPENED")
     ] * 2
 
 
