@@ -925,6 +925,9 @@ class PushLock:
                 assert self._client is not None  # type: ignore[unreachable] # nosec
                 self._reset_disconnect_timer()
                 return self._client
+            if (dropped := self._client) is not None:
+                # Release what the dropped client still holds.
+                await dropped.disconnect()
             self._client = self._get_lock_instance()
             max_attempts = 1 if self._first_update_future else MAX_CONNECT_ATTEMPTS
             try:

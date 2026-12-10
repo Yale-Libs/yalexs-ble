@@ -987,7 +987,19 @@ class Lock:
     async def disconnect(self) -> None:
         """Disconnect from the lock."""
         _LOGGER.debug("%s: Disconnecting from the lock", self.name)
-        if not self.client or not self.client.is_connected:
+        if not self.client:
+            return
+        if not self.client.is_connected:
+            # Bleak's BlueZ backend holds a dropped client's D-Bus connection
+            # until disconnect() is called.
+            try:
+                await self.client.disconnect()
+            except BleakError:
+                _LOGGER.debug(
+                    "%s: Failed to release dropped connection",
+                    self.name,
+                    exc_info=True,
+                )
             return
 
         try:
