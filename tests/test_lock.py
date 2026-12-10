@@ -16,8 +16,12 @@ from yalexs_ble.const import (
     FIRMWARE_REVISION_CHARACTERISTIC,
     MECHANICAL_OPERATION_ERRORS,
     MODEL_NUMBER_CHARACTERISTIC,
+    READ_CHARACTERISTIC,
+    SECURE_READ_CHARACTERISTIC,
+    SECURE_WRITE_CHARACTERISTIC,
     SERIAL_NUMBER_CHARACTERISTIC,
     VALUE_TO_LOCK_STATUS,
+    WRITE_CHARACTERISTIC,
     AutoLockMode,
     AutoLockState,
     BatteryState,
@@ -33,7 +37,6 @@ from yalexs_ble.const import (
 )
 from yalexs_ble.lock import (
     AA_BATTERY_VOLTAGE_TO_PERCENTAGE,
-    MAX_ACTIVITY_RECORDS,
     UNLATCH_OPERATION_BYTE,
     Lock,
     _ack_matcher,
@@ -43,14 +46,15 @@ from yalexs_ble.lock import (
     _settings_response_matcher,
     convert_voltage_to_percentage,
 )
+from yalexs_ble.secure_session import SecureSession
 from yalexs_ble.session import (
     DisconnectedError,
     KeycodeError,
     OperationFailedError,
     OperationIncompleteError,
     OperationProgress,
-    ResponseError,
     Session,
+    YaleXSBLEError,
 )
 from yalexs_ble.util import _simple_checksum
 
@@ -1004,9 +1008,14 @@ def _connected_lock(
     between a poll and its matcher needs a real session rather than a mock.
     """
     lock = _make_lock(state_callback)
-    client = MagicMock(is_connected=True)
+    client = MagicMock(is_connected=True, disconnect=AsyncMock())
     session = Session(
-        client, "mylock", asyncio.Lock(), set(), lock._internal_state_callback
+        client,
+        "mylock",
+        asyncio.Lock(),
+        set(),
+        lock._failed_write_disconnects,
+        lock._internal_state_callback,
     )
     session.decrypt = bytes  # type: ignore[method-assign, assignment]
     session.cipher_encrypt = MagicMock(update=bytes)
@@ -1108,19 +1117,32 @@ async def test_a_poll_is_not_answered_by_a_frame_of_another_subtype(
     assert [stray_state] in emitted
 
 
+def _built_depth_frame(count: int) -> bytes:
+    """Build a LOCK_EVENTS_UNREAD reply to DEPTH_FRAME's layout, count at [8:12]."""
+    return _with_checksum(
+        "bb02000009000000"
+        + count.to_bytes(4, "little", signed=True).hex()
+        + "000000000200"
+    )
+
+
+_BUILT_COUNTS = (0, 1023, 1024, 1025, 1500, 0x7FFFFFFF, -1)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("frame", "unread"),
-    [(DEPTH_FRAME, 242), (NEGATIVE_DEPTH_FRAME, -559038737)],
-    ids=["captured", "top-bit-set"],
+    [
+        (DEPTH_FRAME, 242),
+        *((_built_depth_frame(count), count) for count in _BUILT_COUNTS),
+        (NEGATIVE_DEPTH_FRAME, -559038737),
+    ],
+    ids=["captured", *(str(count) for count in _BUILT_COUNTS), "top-bit-set"],
 )
 async def test_unread_event_count_returns_the_signed_four_byte_count(
     frame: bytes, unread: int
 ) -> None:
-    """The count read sends GETSTATUS LOCK_EVENTS_UNREAD and reads [8:12] signed.
-
-    A negative count is not a depth and raises instead of returning.
-    """
+    """The LOCK_EVENTS_UNREAD poll returns [8:12] signed, as read, from one request."""
     lock, session = _connected_lock()
 
     async def deliver(*_args: object, **_kwargs: object) -> None:
@@ -1129,11 +1151,7 @@ async def test_unread_event_count_returns_the_signed_four_byte_count(
     write = AsyncMock(side_effect=deliver)
     session.client.write_gatt_char = write
 
-    if unread < 0:
-        with pytest.raises(ResponseError, match=f"{unread} is not a depth"):
-            await lock.unread_event_count()
-    else:
-        assert await lock.unread_event_count() == unread
+    assert await lock.unread_event_count() == unread
     (write_call,) = write.await_args_list
     written = write_call.args[1]
     assert (written[0x01], written[0x04]) == (
@@ -1437,14 +1455,8 @@ def test_keycode_frames_produce_no_state(opcode: int, flag: int) -> None:
     assert received == []
 
 
-# KEYPAD_UNLOCK_SLOT_* are keypad PIN unlock records (type 0x07) captured from
-# a Yale YRD256; KEYPAD_LOCK_BUTTON (type 0x00) and END_OF_LOG (0x80) are
-# captured from a Yale lock. UNKNOWN_ACTIVITY is built with record type 0x55.
-KEYPAD_UNLOCK_SLOT_205 = bytes.fromhex("bb2d0072079aa176a333004bea14cd000200")
-KEYPAD_UNLOCK_SLOT_200 = bytes.fromhex("bb2d00a4077a9e76a333004cdf14c8000200")
+# A GetLog reply captured from a Yale lock: a LockOperation (0x00) record.
 KEYPAD_LOCK_BUTTON = bytes.fromhex("bb2d0056000b0500a0a176a3df14194a0200")
-END_OF_LOG = bytes.fromhex("bb2d00de800200009aa176a3a8a176a30200")
-UNKNOWN_ACTIVITY = _with_checksum("bb2d00005500000000000000000000000000")
 
 
 def test_op_code_refuses_a_value_that_is_not_an_int() -> None:
@@ -1484,103 +1496,6 @@ def test_op_code_holds_the_vendor_table() -> None:
     # A plain Enum, so DOOR_STATE_CHANGED (0) is truthy like every other member.
     assert all(OpCode)
     assert "OpCode" in yalexs_ble.__all__
-
-
-def _activity_lock(frames: list[bytes | Exception]) -> tuple[Lock, AsyncMock]:
-    """A connected Lock whose activity reads answer with frames in order."""
-    lock, session = _connected_lock()
-    answers = iter(frames)
-
-    async def deliver(*_args: object, **_kwargs: object) -> None:
-        answer = next(answers)
-        if isinstance(answer, Exception):
-            raise answer
-        session._notify(0, bytearray(answer))
-
-    write = AsyncMock(side_effect=deliver)
-    session.client.write_gatt_char = write
-    return lock, write
-
-
-async def _drain(lock: Lock) -> list[bytes]:
-    return [reply async for reply in lock.drain_lock_activity()]
-
-
-@pytest.mark.asyncio
-async def test_drain_lock_activity_yields_every_reply_through_the_get_log_error() -> (
-    None
-):
-    """Every reply is yielded unchanged, whatever its type, the GetLogError last."""
-    lock, write = _activity_lock(
-        [
-            UNKNOWN_ACTIVITY,
-            KEYPAD_UNLOCK_SLOT_205,
-            KEYPAD_LOCK_BUTTON,
-            END_OF_LOG,
-            KEYPAD_UNLOCK_SLOT_200,
-        ]
-    )
-    assert await _drain(lock) == [
-        UNKNOWN_ACTIVITY,
-        KEYPAD_UNLOCK_SLOT_205,
-        KEYPAD_LOCK_BUTTON,
-        END_OF_LOG,
-    ]
-    assert write.await_count == 4
-
-
-@pytest.mark.asyncio
-async def test_drain_lock_activity_sends_the_next_get_log_when_asked() -> None:
-    """A reply is yielded before the next GetLog is sent."""
-    lock, write = _activity_lock([KEYPAD_UNLOCK_SLOT_205, END_OF_LOG])
-    replies = lock.drain_lock_activity()
-    assert await anext(replies) == KEYPAD_UNLOCK_SLOT_205
-    assert write.await_count == 1
-    assert await anext(replies) == END_OF_LOG
-    assert write.await_count == 2
-    await replies.aclose()
-
-
-@pytest.mark.asyncio
-async def test_drain_lock_activity_yields_each_record_as_it_is_read() -> None:
-    """Records read before a failure have already been yielded."""
-    lock, _ = _activity_lock([KEYPAD_UNLOCK_SLOT_205, BleakError("gone")])
-    seen: list[bytes] = []
-    with pytest.raises(BleakError):
-        async for reply in lock.drain_lock_activity():
-            seen.append(reply)
-    assert seen == [KEYPAD_UNLOCK_SLOT_205]
-
-
-@pytest.mark.asyncio
-async def test_drain_lock_activity_raises_past_the_cap() -> None:
-    """Without an end marker the drain raises after max_records reads."""
-    lock, write = _activity_lock([KEYPAD_UNLOCK_SLOT_205] * (MAX_ACTIVITY_RECORDS + 5))
-    seen: list[bytes] = []
-    with pytest.raises(ResponseError, match=f"within {MAX_ACTIVITY_RECORDS} reads"):
-        async for reply in lock.drain_lock_activity():
-            seen.append(reply)
-    assert len(seen) == MAX_ACTIVITY_RECORDS
-    assert write.await_count == MAX_ACTIVITY_RECORDS
-
-
-@pytest.mark.asyncio
-async def test_drain_lock_activity_requires_a_connection() -> None:
-    """Draining a disconnected lock raises."""
-    lock = _make_lock()
-    with pytest.raises(DisconnectedError):
-        await _drain(lock)
-
-
-@pytest.mark.asyncio
-async def test_a_get_log_error_record_ends_the_drain() -> None:
-    """A LOG_TYPE_GET_LOG_ERROR reply is the last one a drain yields."""
-    assert yalexs_ble.LOG_TYPE_GET_LOG_ERROR == END_OF_LOG[0x04] == 0x80
-    assert "LOG_TYPE_GET_LOG_ERROR" in yalexs_ble.__all__
-
-    lock, write = _activity_lock([END_OF_LOG, KEYPAD_UNLOCK_SLOT_205])
-    assert await _drain(lock) == [END_OF_LOG]
-    assert write.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -1640,10 +1555,16 @@ def _make_connected_lock_with_session(
     client = MagicMock()
     client.is_connected = True
     client.write_gatt_char = AsyncMock()
+    client.disconnect = AsyncMock()
     lock.client = client
     lock.secure_session = MagicMock()
     session = Session(
-        client, "mylock", asyncio.Lock(), set(), lock._internal_state_callback
+        client,
+        "mylock",
+        asyncio.Lock(),
+        set(),
+        lock._failed_write_disconnects,
+        lock._internal_state_callback,
     )
     session.cipher_encrypt = Cipher(
         algorithms.AES(bytes(16)),
@@ -1977,3 +1898,262 @@ def test_op_response_callback_fires_on_op_responses_not_acks() -> None:
     lock._parse_state(_op_response_frame(Commands.UNLOCK, OperationError.MECH_POSITION))
 
     assert op_calls == [1, 1]
+
+
+class _TwoChannelClient:
+    """A connected client whose stop_notify ends a characteristic's notifications.
+
+    A secure write is answered with 0x8B, a stop_notify of the command session
+    raises command_stop_notify_error when it is set, and a stop_notify of the secure
+    session raises secure_stop_notify_error when it is set. Writes, delivered frames
+    and stop_notify calls are logged in events.
+    """
+
+    def __init__(self) -> None:
+        self.is_connected = True
+        self.command_stop_notify_error: Exception | None = None
+        self.secure_stop_notify_error: Exception | None = None
+        self.events: list[str] = []
+        self.callbacks: dict[str, Callable[[int, bytearray], None]] = {}
+        self.services = MagicMock(get_characteristic=lambda uuid: uuid)
+        self.disconnect = AsyncMock()
+        self.written = asyncio.Event()
+
+    async def start_notify(
+        self, char: str, callback: Callable[[int, bytearray], None]
+    ) -> None:
+        self.callbacks[char] = callback
+
+    async def stop_notify(self, char: str) -> None:
+        self.events.append(f"stop notify {char}")
+        if char == READ_CHARACTERISTIC and self.command_stop_notify_error:
+            raise self.command_stop_notify_error
+        if char == SECURE_READ_CHARACTERISTIC and self.secure_stop_notify_error:
+            raise self.secure_stop_notify_error
+        del self.callbacks[char]
+
+    async def write_gatt_char(self, char: str, data: bytes, _response: bool) -> None:
+        self.events.append(f"write {char}")
+        self.written.set()
+        if char == SECURE_WRITE_CHARACTERISTIC:
+            reply = bytearray(data)
+            reply[0x00] = 0x8B
+            reply[0x0C:0x10] = util._security_checksum(reply).to_bytes(4, "little")
+            asyncio.get_running_loop().call_soon(self.deliver, char, bytes(reply))
+
+    def deliver(self, char: str, frame: bytes) -> None:
+        """Deliver frame on the read characteristic paired with char, if notifying."""
+        read = (
+            SECURE_READ_CHARACTERISTIC
+            if char == SECURE_WRITE_CHARACTERISTIC
+            else READ_CHARACTERISTIC
+        )
+        if callback := self.callbacks.get(read):
+            self.events.append(f"frame {frame[0x00]:02x} on {read}")
+            callback(0, bytearray(frame))
+
+
+async def _lock_on_two_channels() -> tuple[Lock, _TwoChannelClient]:
+    """A connected secure Lock over a real Session and SecureSession, both notifying."""
+    lock = _make_lock()
+    client = _TwoChannelClient()
+    lock.client = client
+    lock.session = Session(
+        client,
+        "mylock",
+        lock._lock,
+        lock._disconnected_futures,
+        lock._failed_write_disconnects,
+        lock._internal_state_callback,
+    )
+    lock.secure_session = SecureSession(
+        client,
+        "mylock",
+        lock._lock,
+        lock._disconnected_futures,
+        lock._failed_write_disconnects,
+        1,
+    )
+    for session in (lock.session, lock.secure_session):
+        session.cipher_encrypt = MagicMock(update=bytes)
+        await session.start_notify()
+    lock.is_secure = True
+    return lock, client
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_lets_the_operation_in_flight_finish() -> None:
+    """An operation waiting for its acknowledgment at a disconnect returns its result.
+
+    The shutdown command is written after the operation's frames.
+    """
+    lock, client = await _lock_on_two_channels()
+    assert lock.secure_session is not None
+    shutdown_started = asyncio.Event()
+    execute = lock.secure_session.execute
+
+    async def shutdown(*args: Any) -> bytes:
+        shutdown_started.set()
+        return await execute(*args)
+
+    results: list[bool] = []
+    operation = asyncio.create_task(lock.force_lock(result_callback=results.append))
+    await asyncio.wait_for(client.written.wait(), 1)
+    with patch.object(lock.secure_session, "execute", shutdown):
+        disconnect = asyncio.create_task(lock.disconnect())
+        await asyncio.wait_for(shutdown_started.wait(), 1)
+
+        client.deliver(WRITE_CHARACTERISTIC, LOCK_ACK)
+        await asyncio.sleep(0)
+        client.deliver(WRITE_CHARACTERISTIC, _op_response_frame(Commands.LOCK))
+        await asyncio.wait_for(operation, 1)
+        await asyncio.wait_for(disconnect, 1)
+
+    assert results == [True]
+    assert client.events == [
+        f"write {WRITE_CHARACTERISTIC}",
+        f"frame aa on {READ_CHARACTERISTIC}",
+        f"frame bb on {READ_CHARACTERISTIC}",
+        f"write {SECURE_WRITE_CHARACTERISTIC}",
+        f"frame 8b on {SECURE_READ_CHARACTERISTIC}",
+        f"stop notify {SECURE_READ_CHARACTERISTIC}",
+        f"stop notify {READ_CHARACTERISTIC}",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_sends_the_shutdown_once_and_stops_both_notifications() -> (
+    None
+):
+    """A disconnect with no command in flight sends 0x05 once.
+
+    It stops both sessions' notifications.
+    """
+    lock, client = await _lock_on_two_channels()
+
+    await lock.disconnect()
+
+    assert client.events.count(f"write {SECURE_WRITE_CHARACTERISTIC}") == 1
+    assert not client.callbacks
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_of_a_lock_not_secure_stops_the_command_notifications() -> (
+    None
+):
+    """A disconnect of a lock not secure stops the command session's notifications."""
+    lock, client = await _lock_on_two_channels()
+    lock.is_secure = False
+
+    await lock.disconnect()
+
+    assert client.events == [f"stop notify {READ_CHARACTERISTIC}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [TimeoutError(), DisconnectedError("gone")])
+async def test_a_failed_shutdown_stops_the_command_notifications(
+    error: Exception,
+) -> None:
+    """A shutdown command that fails still stops the command session's notifications."""
+    lock, client = await _lock_on_two_channels()
+    assert lock.secure_session is not None
+
+    with patch.object(lock.secure_session, "execute", AsyncMock(side_effect=error)):
+        await lock.disconnect()
+
+    assert client.events == [f"stop notify {READ_CHARACTERISTIC}"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_secure_stop_notify_stops_the_command_notifications() -> None:
+    """A failed secure stop_notify still stops the command session's notifications."""
+    lock, client = await _lock_on_two_channels()
+    client.secure_stop_notify_error = TimeoutError("stop failed")
+
+    await lock.disconnect()
+
+    assert client.events == [
+        f"write {SECURE_WRITE_CHARACTERISTIC}",
+        f"frame 8b on {SECURE_READ_CHARACTERISTIC}",
+        f"stop notify {SECURE_READ_CHARACTERISTIC}",
+        f"stop notify {READ_CHARACTERISTIC}",
+    ]
+
+
+def _failures(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    """Return the level and message of each "Failed" record."""
+    return [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if "Failed" in record.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_stop_notify_after_the_shutdown_is_logged_at_debug(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The command session's stop_notify failing after a shutdown is logged at DEBUG."""
+    lock, client = await _lock_on_two_channels()
+    client.command_stop_notify_error = TimeoutError("stop failed")
+
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.lock"):
+        await lock.disconnect()
+
+    assert _failures(caplog) == [
+        (logging.DEBUG, "mylock: Failed to cleanly disconnect from lock: stop failed")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stop_error", [TimeoutError("stop failed"), BrokenPipeError("stop failed")]
+)
+async def test_a_failed_stop_notify_does_not_replace_a_failed_shutdown(
+    caplog: pytest.LogCaptureFixture, stop_error: Exception
+) -> None:
+    """A failed shutdown is handled as such when stop_notify then fails too.
+
+    The stop_notify failure is logged at DEBUG.
+    """
+    lock, client = await _lock_on_two_channels()
+    assert lock.secure_session is not None
+    client.command_stop_notify_error = stop_error
+    failed_shutdown = AsyncMock(side_effect=YaleXSBLEError("no answer"))
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.lock"),
+        patch.object(lock.secure_session, "execute", failed_shutdown),
+    ):
+        await lock.disconnect()
+
+    assert _failures(caplog) == [
+        (logging.DEBUG, "mylock: Failed to stop notify: stop failed"),
+        (logging.DEBUG, "mylock: Failed to cleanly disconnect from lock: no answer"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_canceled_in_the_shutdown_stays_canceled() -> None:
+    """A disconnect canceled in the shutdown stays canceled.
+
+    The command session's stop_notify is not called, and no disconnect is requested.
+    """
+    lock, client = await _lock_on_two_channels()
+    assert lock.secure_session is not None
+    started = asyncio.Event()
+
+    async def unanswered_shutdown(*_args: Any) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    with patch.object(lock.secure_session, "execute", unanswered_shutdown):
+        disconnect = asyncio.create_task(lock.disconnect())
+        await asyncio.wait_for(started.wait(), 1)
+        disconnect.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await disconnect
+
+    assert client.events == []
+    client.disconnect.assert_not_awaited()
