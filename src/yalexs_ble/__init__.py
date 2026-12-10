@@ -38,16 +38,17 @@ from .activity_log import (
     parse_log_event_packet,
 )
 from .const import (
+    GET_LOG_ERROR_DIRTY_BIT,
     LOG_TYPE_GET_LOG_ERROR,
     MANUAL_INTERVENTION_STATUSES,
     AugustLockOperationSource,
     AugustLogType,
-    AutoLockMode,
     Brand,
     BulkOperationType,
     ConnectionInfo,
     CredType,
     DoorStatus,
+    ExchangeTimes,
     JamState,
     LockCred,
     LockInfo,
@@ -63,17 +64,23 @@ from .const import (
     OperatingMode,
     OperationError,
     OutOfScheduleType,
+    RtcWrite,
+    StatusReply,
+    StatusType,
     TamperType,
     YaleXSBLEDiscovery,
 )
 from .lock import Lock
-from .push import PushLock
+from .push import ConfigureReport, PushLock
 from .session import (
     AuthError,
     DisconnectedError,
     KeycodeError,
+    NotRunningError,
     OperationFailedError,
     OperationIncompleteError,
+    ResultUnknownError,
+    UnityParameterError,
     YaleXSBLEError,
 )
 from .util import (
@@ -88,13 +95,13 @@ from .util import (
 __version__ = "10.0.0"
 
 __all__ = [
+    "GET_LOG_ERROR_DIRTY_BIT",
     "LOG_TYPE_GET_LOG_ERROR",
     "MANUAL_INTERVENTION_STATUSES",
     "AllCodesDeleted",
     "AugustLockOperationSource",
     "AugustLogType",
     "AuthError",
-    "AutoLockMode",
     "BCMTest",
     "BatteryInfo",
     "Brand",
@@ -105,6 +112,7 @@ __all__ = [
     "CodeDeleted",
     "CodeDeletedv2",
     "CodeOperation",
+    "ConfigureReport",
     "ConnectionInfo",
     "CredType",
     "CredentialAdded",
@@ -115,6 +123,7 @@ __all__ = [
     "DisconnectedError",
     "DoorStateChanged",
     "DoorStatus",
+    "ExchangeTimes",
     "FactoryReset",
     "GetLogError",
     "HomekeyOperation",
@@ -144,6 +153,7 @@ __all__ = [
     "MatterEventType",
     "MatterMessage",
     "MatterRegistrationStatus",
+    "NotRunningError",
     "OpCode",
     "OperatingMode",
     "OperationError",
@@ -153,8 +163,13 @@ __all__ = [
     "OutOfScheduleType",
     "ProductMessage",
     "PushLock",
+    "ResultUnknownError",
+    "RtcWrite",
+    "StatusReply",
+    "StatusType",
     "Tamper",
     "TamperType",
+    "UnityParameterError",
     "ValidatedLockConfig",
     "YaleXSBLEDiscovery",
     "YaleXSBLEError",
