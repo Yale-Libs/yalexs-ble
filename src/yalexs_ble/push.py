@@ -1788,9 +1788,7 @@ class PushLock:
         self._apply_changes(lock_state, changes)
 
     def _publish_unread_event_count(self, count: int) -> None:
-        """Publish an unread count when activity_count is True and the count changed."""
-        if not self._activity_count:
-            return
+        """Publish an unread count when it differs from the published one."""
         lock_state = self._get_current_state()
         if lock_state.unread_event_count != count:
             self._apply_changes(lock_state, {"unread_event_count": count})
