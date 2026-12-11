@@ -74,6 +74,7 @@ from yalexs_ble.session import (
     AuthError,
     DisconnectedError,
     KeycodeError,
+    NoAdvertisementError,
     OperationFailedError,
     OperationIncompleteError,
     ResponseError,
@@ -3020,6 +3021,102 @@ async def test_a_one_byte_advertisement_schedules_an_update_on_change(
     push_lock.update_advertisement(ble_device, _advertisement({mfr_id: b"\x01"}))
     assert push_lock._last_adv_value == 1
     assert _update_scheduled(push_lock)
+
+
+def _on_a_device(push_lock: PushLock) -> PushLock:
+    """Give push_lock a BLEDevice at its address, and return it."""
+    push_lock.set_ble_device(BLEDevice(push_lock.address, "Test Lock", None))
+    return push_lock
+
+
+async def _start(push_lock: PushLock) -> None:
+    """Run start() for a lock the host's Bluetooth stack does not know."""
+    with patch("yalexs_ble.push.get_device", AsyncMock(return_value=None)):
+        await push_lock.start()
+
+
+async def _start_on_a_known_device(push_lock: PushLock) -> None:
+    """Run start() with get_device returning a device, so an update is scheduled."""
+    device = BLEDevice(push_lock.address, "Test Lock", None)
+    with patch("yalexs_ble.push.get_device", AsyncMock(return_value=device)):
+        await push_lock.start()
+
+
+def _first_link(push_lock: PushLock, connected: Callable[[], None]) -> MagicMock:
+    """A mock Lock for push_lock's next connect that answers a first update cycle."""
+    link = _answering_lock(push_lock)
+    link.is_connected = True
+    link.auto_lock_status = AsyncMock()
+    link.connect = AsyncMock(side_effect=lambda _max_attempts: connected())
+    link.lock_info = AsyncMock(return_value=TEST_LOCK_INFO)
+    link.battery = AsyncMock()
+    link.disconnect = AsyncMock()
+    return link
+
+
+@pytest.mark.asyncio
+async def test_a_first_update_that_times_out_ends_the_wait_with_its_error() -> None:
+    """A first update failing with TimeoutError ends the wait with that error."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EE:F3", always_connected=False)
+    update = AsyncMock(side_effect=TimeoutError("lock did not answer"))
+
+    with patch.object(push_lock, "_locked_update", update):
+        await _start_on_a_known_device(push_lock)
+        with pytest.raises(TimeoutError, match="lock did not answer"):
+            await push_lock.wait_for_first_update(5)
+
+    update.assert_awaited_once()
+    push_lock._cancel()
+    await asyncio.gather(*push_lock._background_tasks)
+
+
+@pytest.mark.asyncio
+async def test_a_second_wait_for_first_update_raises_already_waited() -> None:
+    """A second wait for the first update raises RuntimeError."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EE:F4", always_connected=False)
+    await _start(push_lock)
+    with pytest.raises(
+        NoAdvertisementError, match="No advertisement received before timeout"
+    ):
+        await push_lock.wait_for_first_update(0)
+
+    with pytest.raises(RuntimeError, match="Already waited for first update"):
+        await push_lock.wait_for_first_update(1)
+
+    push_lock._cancel()
+    await asyncio.gather(*push_lock._background_tasks)
+
+
+@pytest.mark.asyncio
+async def test_a_canceled_first_wait_ends_canceled_and_clears_the_future() -> None:
+    """A canceled first wait raises CancelledError and clears _first_update_future."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EE:E8", always_connected=False)
+    await _start(push_lock)
+    waiting = asyncio.create_task(push_lock.wait_for_first_update(5))
+    await asyncio.sleep(0)  # the wait awaits its future
+
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+
+    with pytest.raises(RuntimeError, match="Already waited for first update"):
+        await push_lock.wait_for_first_update(1)
+
+
+@pytest.mark.asyncio
+async def test_a_second_update_leaves_a_resolved_first_update_future_alone() -> None:
+    """A second update raises nothing and leaves the resolved future as it was."""
+    push_lock = _on_a_device(
+        _named_push_lock("AA:BB:CC:DD:EE:F5", always_connected=False)
+    )
+    await _start(push_lock)
+    link = _first_link(push_lock, lambda: None)
+
+    with patch.object(push_lock, "_get_lock_instance", return_value=link):
+        await push_lock._execute_deferred_update()
+        await push_lock._execute_deferred_update()
+
+    await asyncio.wait_for(push_lock.wait_for_first_update(1), 1)
 
 
 @pytest.mark.parametrize("mfr_id", [YALE_MFR_ID, ASSA_ABLOY_MFR_ID])
