@@ -9,7 +9,7 @@ from time import monotonic
 
 from async_interrupt import interrupt
 from bleak import BleakClient
-from bleak_retry_connector import BleakError
+from bleak_retry_connector import BLEAK_RETRY_EXCEPTIONS, BleakError
 from cryptography.hazmat.primitives.ciphers import (
     Cipher,
     CipherContext,
@@ -38,6 +38,14 @@ ACK_TIMEOUT = 8.0
 
 # Whole-operation budget, command write to op-response.
 OPERATION_RESPONSE_TIMEOUT = 12.0
+
+
+async def _disconnect_client(client: BleakClient, name: str, what: str) -> None:
+    """Disconnect client, logging a BLEAK_RETRY_EXCEPTIONS error it raises at DEBUG."""
+    try:
+        await client.disconnect()
+    except BLEAK_RETRY_EXCEPTIONS:
+        _LOGGER.debug("%s: %s", name, what, exc_info=True)
 
 
 class YaleXSBLEError(Exception):
@@ -122,6 +130,8 @@ class Session:
         name: str,
         lock: asyncio.Lock,
         disconnected_futures: set[asyncio.Future[None]],
+        failed_write_disconnects: set[asyncio.Task[None]],
+        closing: asyncio.Event,
         state_callback: Callable[[bytes], None] | None = None,
     ) -> None:
         """Init the session."""
@@ -151,6 +161,8 @@ class Session:
         self._result_callback: Callable[[bytes], None] | None = None
         self._state_callback = state_callback
         self._disconnected_futures = disconnected_futures
+        self._failed_write_disconnects = failed_write_disconnects
+        self._closing = closing
         self._first_request = True
         self._last_callback_time = -86400.0
         self._enable_cooldown = False
@@ -382,8 +394,23 @@ class Session:
         if (future := self._disarm_wait()) is not None and not future.done():
             future.set_result(decrypted_data)
 
-    async def _write_command(self, command: bytearray, command_name: str) -> None:
-        """Encrypt the command and write it; a write that fails ends the link."""
+    async def _write_command(
+        self,
+        command: bytearray,
+        command_name: str,
+        *,
+        closing_write: bool = False,
+        progress: OperationProgress | None = None,
+    ) -> None:
+        """Encrypt the command and write it.
+
+        A write that fails ends the link, unless closing_write is set.
+        """
+        if self._closing.is_set() and not closing_write:
+            raise DisconnectedError(f"{self.name}: closing")
+        if progress is not None:
+            # Set before the write: an errored write may still have delivered.
+            progress.write_attempted = True
         assert self.cipher_encrypt is not None, "Cipher not set"  # nosec
         # Each write is encrypted afresh, a retry included, because on the plain
         # session the lock's CBC context advances with each frame it decrypts.
@@ -400,10 +427,10 @@ class Session:
         except BaseException:
             # The lock may not have received this frame, and on the plain session
             # the next frame would then decrypt at the lock to other bytes.
-            if self.client.is_connected:
-                self._disconnect_task = self.loop.create_task(
-                    self._disconnect_after_failed_write()
-                )
+            if not closing_write and self.client.is_connected:
+                task = self.loop.create_task(self._disconnect_after_failed_write())
+                self._disconnect_task = task
+                self._failed_write_disconnects.add(task)
             raise
 
     async def _disconnect_after_failed_write(self) -> None:
@@ -411,14 +438,12 @@ class Session:
         _LOGGER.debug("%s: Disconnecting after a failed write", self.name)
         what = "Disconnect after a failed write raised"
         try:
-            await self.client.disconnect()
-        except BleakError:
-            _LOGGER.debug("%s: %s", self.name, what, exc_info=True)
+            await _disconnect_client(self.client, self.name, what)
         except Exception:
-            _LOGGER.exception("%s: %s", self.name, what)
+            _LOGGER.info("%s: %s", self.name, what, exc_info=True)
 
     def _check_link_for_write(self) -> None:
-        """Raise if the link is down or a write on this session has failed."""
+        """Raise if the link is down or a write on this session started a disconnect."""
         if not self.client.is_connected:
             raise DisconnectedError(f"{self.name}: disconnected")
         if self._disconnect_task is not None:
@@ -496,10 +521,8 @@ class Session:
         self._operation_progress = progress
         self._result_callback = result_callback
         try:
-            # Set before the call: an errored write may still have delivered.
-            progress.write_attempted = True
             async with util.asyncio_timeout(ACK_TIMEOUT):
-                await self._write_command(command, command_name)
+                await self._write_command(command, command_name, progress=progress)
             if write_success_callback is not None:
                 # Contained: the lock may already be running the operation.
                 try:
@@ -587,22 +610,9 @@ class Session:
             await self.client.start_notify(self.read_characteristic, callback)
             # Workaround for MacOS to allow restarting notify
         except ValueError:
-            await self.stop_notify()
             if not self.client.is_connected:
                 return
             await self.client.start_notify(self.read_characteristic, callback)
-
-    async def stop_notify(self) -> None:
-        """Stop notify."""
-        if not self.client.is_connected or not self._notifications_started:
-            return
-        _LOGGER.debug("%s: Stopping notify: %s", self.name, type(self))
-        try:
-            await self.client.stop_notify(self.read_characteristic)
-        except EOFError as err:
-            _LOGGER.debug("%s: D-Bus stopping notify: %s", self.name, err)
-        except BleakError as err:
-            _LOGGER.debug("%s: Bleak error stopping notify: %s", self.name, err)
 
     def _cooldown_remaining(self) -> float:
         """Return the seconds of cooldown left, 0 or less when none is running."""
@@ -674,6 +684,12 @@ class Session:
             raise
         finally:
             self._first_request = False
+
+    async def write_without_reply(self, command: bytearray, command_name: str) -> None:
+        """Write the close's command and await its ATT Write Response, not a frame."""
+        async with self._command_scope(command), self._lock:
+            self._check_link_for_write()
+            await self._write_command(command, command_name, closing_write=True)
 
     async def execute_operation(
         self,

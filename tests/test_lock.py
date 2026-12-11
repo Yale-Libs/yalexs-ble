@@ -16,8 +16,12 @@ from yalexs_ble.const import (
     FIRMWARE_REVISION_CHARACTERISTIC,
     MECHANICAL_OPERATION_ERRORS,
     MODEL_NUMBER_CHARACTERISTIC,
+    READ_CHARACTERISTIC,
+    SECURE_READ_CHARACTERISTIC,
+    SECURE_WRITE_CHARACTERISTIC,
     SERIAL_NUMBER_CHARACTERISTIC,
     VALUE_TO_LOCK_STATUS,
+    WRITE_CHARACTERISTIC,
     AutoLockMode,
     AutoLockState,
     BatteryState,
@@ -43,6 +47,7 @@ from yalexs_ble.lock import (
     _settings_response_matcher,
     convert_voltage_to_percentage,
 )
+from yalexs_ble.secure_session import SecureSession
 from yalexs_ble.session import (
     DisconnectedError,
     KeycodeError,
@@ -1011,7 +1016,13 @@ def _connected_lock(
     lock = _make_lock(state_callback)
     client = _connected_client()
     session = Session(
-        client, "mylock", asyncio.Lock(), set(), lock._internal_state_callback
+        client,
+        "mylock",
+        asyncio.Lock(),
+        set(),
+        lock._failed_write_disconnects,
+        lock._closing,
+        lock._internal_state_callback,
     )
     session.decrypt = bytes  # type: ignore[method-assign, assignment]
     session.cipher_encrypt = MagicMock(update=bytes)
@@ -1646,7 +1657,13 @@ def _make_connected_lock_with_session(
     lock.client = client
     lock.secure_session = MagicMock()
     session = Session(
-        client, "mylock", asyncio.Lock(), set(), lock._internal_state_callback
+        client,
+        "mylock",
+        asyncio.Lock(),
+        set(),
+        lock._failed_write_disconnects,
+        lock._closing,
+        lock._internal_state_callback,
     )
     session.cipher_encrypt = Cipher(
         algorithms.AES(bytes(16)),
@@ -1980,3 +1997,353 @@ def test_op_response_callback_fires_on_op_responses_not_acks() -> None:
     lock._parse_state(_op_response_frame(Commands.UNLOCK, OperationError.MECH_POSITION))
 
     assert op_calls == [1, 1]
+
+
+class _TwoChannelClient:
+    """A connected client whose stop_notify ends a characteristic's notifications.
+
+    A secure write is answered with 0x8B unless answer_secure_writes is False.
+    Writes, delivered frames and stop_notify calls are logged in events.
+    """
+
+    def __init__(self) -> None:
+        self.is_connected = True
+        self.answer_secure_writes = True
+        self.events: list[str] = []
+        self.callbacks: dict[str, Callable[[int, bytearray], None]] = {}
+        self.services = MagicMock(get_characteristic=lambda uuid: uuid)
+        self.disconnect = AsyncMock()
+        self.written = asyncio.Event()
+
+    async def start_notify(
+        self, char: str, callback: Callable[[int, bytearray], None]
+    ) -> None:
+        self.callbacks[char] = callback
+
+    async def stop_notify(self, char: str) -> None:
+        self.events.append(f"stop notify {char}")
+        del self.callbacks[char]
+
+    async def write_gatt_char(self, char: str, data: bytes, _response: bool) -> None:
+        self.events.append(f"write {char}")
+        self.written.set()
+        if char == SECURE_WRITE_CHARACTERISTIC and self.answer_secure_writes:
+            reply = bytearray(data)
+            reply[0x00] = 0x8B
+            reply[0x0C:0x10] = util._security_checksum(reply).to_bytes(4, "little")
+            asyncio.get_running_loop().call_soon(self.deliver, char, bytes(reply))
+
+    def deliver(self, char: str, frame: bytes) -> None:
+        """Deliver frame on the read characteristic paired with char, if notifying."""
+        read = (
+            SECURE_READ_CHARACTERISTIC
+            if char == SECURE_WRITE_CHARACTERISTIC
+            else READ_CHARACTERISTIC
+        )
+        if callback := self.callbacks.get(read):
+            self.events.append(f"frame {frame[0x00]:02x} on {read}")
+            callback(0, bytearray(frame))
+
+
+async def _lock_on_two_channels() -> tuple[Lock, _TwoChannelClient]:
+    """A connected secure Lock over a real Session and SecureSession, both notifying."""
+    lock = _make_lock()
+    client = _TwoChannelClient()
+    lock.client = client
+    lock.session = Session(
+        client,
+        "mylock",
+        lock._lock,
+        lock._disconnected_futures,
+        lock._failed_write_disconnects,
+        lock._closing,
+        lock._internal_state_callback,
+    )
+    lock.secure_session = SecureSession(
+        client,
+        "mylock",
+        lock._lock,
+        lock._disconnected_futures,
+        lock._failed_write_disconnects,
+        lock._closing,
+        1,
+    )
+    for session in (lock.session, lock.secure_session):
+        session.cipher_encrypt = MagicMock(update=bytes)
+        await session.start_notify()
+    lock.is_secure = True
+    return lock, client
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_lets_the_operation_in_flight_finish() -> None:
+    """An operation waiting for its acknowledgment at a disconnect returns its result.
+
+    The shutdown command is written after the operation's frames.
+    """
+    lock, client = await _lock_on_two_channels()
+    client.answer_secure_writes = False
+    assert lock.secure_session is not None
+    shutdown_started = asyncio.Event()
+    write_without_reply = lock.secure_session.write_without_reply
+
+    async def shutdown(*args: Any) -> None:
+        shutdown_started.set()
+        await write_without_reply(*args)
+
+    results: list[bool] = []
+    operation = asyncio.create_task(lock.force_lock(result_callback=results.append))
+    await asyncio.wait_for(client.written.wait(), 1)
+    with patch.object(lock.secure_session, "write_without_reply", shutdown):
+        disconnect = asyncio.create_task(lock.disconnect())
+        await asyncio.wait_for(shutdown_started.wait(), 1)
+
+        client.deliver(WRITE_CHARACTERISTIC, LOCK_ACK)
+        await asyncio.sleep(0)
+        client.deliver(WRITE_CHARACTERISTIC, _op_response_frame(Commands.LOCK))
+        await asyncio.wait_for(operation, 1)
+        await asyncio.wait_for(disconnect, 1)
+
+    assert results == [True]
+    assert client.events == [
+        f"write {WRITE_CHARACTERISTIC}",
+        f"frame aa on {READ_CHARACTERISTIC}",
+        f"frame bb on {READ_CHARACTERISTIC}",
+        f"write {SECURE_WRITE_CHARACTERISTIC}",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_interrupt_exchanges_ends_the_waiting_exchanges_and_nothing_else() -> (
+    None
+):
+    """interrupt_exchanges() resolves the waiting exchanges' futures and leaves
+    an ended one, the link's state and the disconnect callback alone.
+    """
+    disconnect_callback = MagicMock()
+    lock = Lock(
+        lambda: BLEDevice("aa:bb:cc:dd:ee:ff", "lock"),
+        "0800200c9a66",
+        1,
+        "mylock",
+        lambda _: None,
+        disconnect_callback=disconnect_callback,
+    )
+    loop = asyncio.get_running_loop()
+    futures = {loop.create_future(), loop.create_future()}
+    ended = loop.create_future()
+    ended.cancel()
+    lock._disconnected_futures.update(futures | {ended})
+
+    lock.interrupt_exchanges()
+
+    assert [future.result() for future in futures] == [None, None]
+    assert lock._disconnected_futures == futures | {ended}
+    assert lock._disconnected is False
+    disconnect_callback.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_sends_the_shutdown_once_then_one_request() -> None:
+    """A disconnect with no command in flight writes 0x05 once, then one request.
+
+    Neither session's notifications are stopped.
+    """
+    lock, client = await _lock_on_two_channels()
+    client.disconnect.side_effect = lambda: client.events.append("disconnect")
+
+    await lock.disconnect()
+
+    assert [e for e in client.events if not e.startswith("frame")] == [
+        f"write {SECURE_WRITE_CHARACTERISTIC}",
+        "disconnect",
+    ]
+    client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_answered_only_at_the_write_level_does_not_wait() -> None:
+    """A shutdown write the lock never answers with a frame ends at the write.
+
+    Lock.disconnect() then sends one request.
+    """
+    lock, client = await _lock_on_two_channels()
+    client.answer_secure_writes = False
+
+    await asyncio.wait_for(lock.disconnect(), 0.5)
+
+    assert client.events.count(f"write {SECURE_WRITE_CHARACTERISTIC}") == 1
+    client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_write_without_reply_on_a_down_link_raises_and_writes_nothing() -> None:
+    """write_without_reply with the link down raises DisconnectedError, unwritten."""
+    lock, client = await _lock_on_two_channels()
+    assert lock.secure_session is not None
+    client.is_connected = False
+
+    with pytest.raises(DisconnectedError):
+        await lock.secure_session.write_without_reply(
+            lock.secure_session.build_command(0x05), "shutdown"
+        )
+
+    assert client.events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [BleakError("gatt error"), asyncio.CancelledError()],
+    ids=["bleak", "cancel"],
+)
+async def test_write_without_reply_that_raises_starts_no_failed_write_disconnect(
+    error: BaseException,
+) -> None:
+    """A write_without_reply raising with the link up does not start a disconnect."""
+    lock, client = await _lock_on_two_channels()
+    assert lock.secure_session is not None
+
+    with (
+        patch.object(client, "write_gatt_char", AsyncMock(side_effect=error)),
+        pytest.raises(type(error)),
+    ):
+        await lock.secure_session.write_without_reply(
+            lock.secure_session.build_command(0x05), "shutdown"
+        )
+
+    assert lock.secure_session._disconnect_task is None
+    assert lock._failed_write_disconnects == set()
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_of_a_lock_not_secure_writes_no_shutdown() -> None:
+    """A disconnect of a lock not secure does not write 0x05 and sends one request."""
+    lock, client = await _lock_on_two_channels()
+    lock.is_secure = False
+
+    await lock.disconnect()
+
+    assert client.events == []
+    client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_write_that_ends_with_the_connection_disconnects_once() -> (
+    None
+):
+    """A 0x05 write that fails as the link goes down ends in one request.
+
+    Neither session's notifications are stopped.
+    """
+    lock, client = await _lock_on_two_channels()
+
+    async def write_as_the_link_drops(*_args: Any) -> None:
+        client.is_connected = False
+        raise BleakError("disconnected")
+
+    with patch.object(client, "write_gatt_char", write_as_the_link_drops):
+        await asyncio.wait_for(lock.disconnect(), 1)
+
+    client.disconnect.assert_awaited_once()
+    assert client.events == []
+    assert lock._failed_write_disconnects == set()
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_write_error_outside_the_end_errors_is_raised_after_the_request() -> (  # noqa: E501
+    None
+):
+    """A 0x05 write error outside _SHUTDOWN_END_ERRORS is raised after one request."""
+    lock, client = await _lock_on_two_channels()
+    write_error = RuntimeError("write fault")
+
+    with (
+        patch.object(client, "write_gatt_char", AsyncMock(side_effect=write_error)),
+        pytest.raises(RuntimeError) as raised,
+    ):
+        await asyncio.wait_for(lock.disconnect(), 1)
+
+    assert raised.value is write_error
+    client.disconnect.assert_awaited_once()
+    assert client.events == []
+
+
+@pytest.mark.asyncio
+async def test_a_poll_in_flight_at_a_disconnect_is_not_retried() -> None:
+    """A poll whose answer is rejected during a disconnect raises, unretried.
+
+    The 0x05 write and one request follow it.
+    """
+    lock, client = await _lock_on_two_channels()
+
+    poll = asyncio.create_task(lock.lock_status())
+    await asyncio.wait_for(client.written.wait(), 1)
+    disconnect = asyncio.create_task(lock.disconnect())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert lock._closing.is_set()
+    assert client.events == [f"write {WRITE_CHARACTERISTIC}"]
+
+    client.deliver(WRITE_CHARACTERISTIC, bytes(5))
+    with pytest.raises(DisconnectedError):
+        await asyncio.wait_for(poll, 1)
+    await asyncio.wait_for(disconnect, 1)
+
+    assert client.events.count(f"write {WRITE_CHARACTERISTIC}") == 1
+    assert lock._failed_write_disconnects == set()
+    assert client.events.count(f"write {SECURE_WRITE_CHARACTERISTIC}") == 1
+    client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_read_queued_behind_the_shutdown_is_refused() -> None:
+    """A status poll started while the 0x05 write is in flight is refused unwritten."""
+    lock, client = await _lock_on_two_channels()
+    secure_write_started = asyncio.Event()
+    release = asyncio.Event()
+    write_gatt_char = client.write_gatt_char
+
+    async def held_secure_write(char: str, data: bytes, response: bool) -> None:
+        if char == SECURE_WRITE_CHARACTERISTIC:
+            secure_write_started.set()
+            await release.wait()
+        await write_gatt_char(char, data, response)
+
+    with patch.object(client, "write_gatt_char", held_secure_write):
+        disconnect = asyncio.create_task(lock.disconnect())
+        await asyncio.wait_for(secure_write_started.wait(), 1)
+        poll = asyncio.create_task(lock.lock_status())
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(DisconnectedError):
+            await asyncio.wait_for(poll, 1)
+        await asyncio.wait_for(disconnect, 1)
+
+    assert f"write {WRITE_CHARACTERISTIC}" not in client.events
+    client.disconnect.assert_awaited_once()
+    assert lock._failed_write_disconnects == set()
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_poll_holds_the_shutdown_until_its_timeout() -> None:
+    """A poll in flight at a disconnect that gets no answer holds the 0x05 write.
+
+    The poll raises TimeoutError, then 0x05 is written and one request sent.
+    """
+    lock, client = await _lock_on_two_channels()
+
+    with patch("yalexs_ble.session.RESPONSE_TIMEOUT", 0.05):
+        poll = asyncio.create_task(lock.lock_status())
+        await asyncio.wait_for(client.written.wait(), 1)
+        disconnect = asyncio.create_task(lock.disconnect())
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(poll, 1)
+        await asyncio.wait_for(disconnect, 1)
+
+    assert client.events[:2] == [
+        f"write {WRITE_CHARACTERISTIC}",
+        f"write {SECURE_WRITE_CHARACTERISTIC}",
+    ]
+    assert client.events.count(f"write {WRITE_CHARACTERISTIC}") == 1
+    client.disconnect.assert_awaited_once()
