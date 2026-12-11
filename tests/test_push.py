@@ -13834,6 +13834,7 @@ async def test_three_timed_out_count_polls_stand_the_poll_down_for_a_day(
         _patched_clock() as clock,
     ):
         for _ in range(ACTIVITY_LOG_POLL_FAILURE_THRESHOLD):
+            stood_down_at = clock[0]
             await _run_update(push_lock, mock_lock)
             clock[0] += ACTIVITY_LOG_POLL_INTERVAL
         # A full interval after the third timeout, the poll is still stood down.
@@ -13842,7 +13843,7 @@ async def test_three_timed_out_count_polls_stand_the_poll_down_for_a_day(
             mock_lock.unread_event_count.await_count
             == ACTIVITY_LOG_POLL_FAILURE_THRESHOLD
         )
-        clock[0] += ACTIVITY_LOG_POLL_FAILURE_BACKOFF - ACTIVITY_LOG_POLL_INTERVAL
+        clock[0] = stood_down_at + ACTIVITY_LOG_POLL_FAILURE_BACKOFF
         await _run_update(push_lock, mock_lock)
 
     assert mock_lock.unread_event_count.await_count == 4
@@ -14056,6 +14057,7 @@ async def test_three_failed_count_polls_of_any_mix_stand_the_poll_down(
         _patched_clock() as clock,
     ):
         for failure in failures:
+            stood_down_at = clock[0]
             if failure == "rejected":
                 with pytest.raises(ResponseError):
                     await push_lock._poll_activity_log_depth(mock_lock)
@@ -14063,7 +14065,7 @@ async def test_three_failed_count_polls_of_any_mix_stand_the_poll_down(
                 await push_lock._poll_activity_log_depth(mock_lock)
             clock[0] += ACTIVITY_LOG_POLL_INTERVAL
         await push_lock._poll_activity_log_depth(mock_lock)
-        clock[0] += ACTIVITY_LOG_POLL_FAILURE_BACKOFF - ACTIVITY_LOG_POLL_INTERVAL
+        clock[0] = stood_down_at + ACTIVITY_LOG_POLL_FAILURE_BACKOFF
         await push_lock._poll_activity_log_depth(mock_lock)
 
     assert mock_lock.unread_event_count.await_count == 4
@@ -14088,6 +14090,7 @@ async def test_the_count_poll_deadline_and_failures_survive_a_reconnect(
         _patched_clock() as clock,
     ):
         for _ in range(ACTIVITY_LOG_POLL_FAILURE_THRESHOLD):
+            stood_down_at = clock[0]
             await push_lock._poll_activity_log_depth(mock_lock)
             clock[0] += ACTIVITY_LOG_POLL_INTERVAL
         with patch.object(push_lock, "_get_lock_instance", return_value=mock_lock):
@@ -14098,7 +14101,7 @@ async def test_the_count_poll_deadline_and_failures_survive_a_reconnect(
             mock_lock.unread_event_count.await_count
             == ACTIVITY_LOG_POLL_FAILURE_THRESHOLD
         )
-        clock[0] += ACTIVITY_LOG_POLL_FAILURE_BACKOFF - ACTIVITY_LOG_POLL_INTERVAL
+        clock[0] = stood_down_at + ACTIVITY_LOG_POLL_FAILURE_BACKOFF
         await push_lock._poll_activity_log_depth(mock_lock)
 
     assert _count_poll_lines(caplog, logging.WARNING) == [
