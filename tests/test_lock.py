@@ -2394,9 +2394,14 @@ async def test_disconnect_of_a_connected_client_shuts_the_session_down_first() -
     lock = _make_lock()
     client = MagicMock(is_connected=True, disconnect=AsyncMock())
     lock.client = client
+    shutdown = AsyncMock()
+    parent = MagicMock()
+    parent.attach_mock(shutdown, "shutdown")
+    parent.attach_mock(client.disconnect, "disconnect")
 
-    with patch.object(lock, "_shutdown_connection", AsyncMock()) as shutdown:
+    with patch.object(lock, "_shutdown_connection", shutdown):
         await lock.disconnect()
 
     shutdown.assert_awaited_once()
     client.disconnect.assert_awaited_once()
+    assert [name for name, _, _ in parent.mock_calls] == ["shutdown", "disconnect"]
