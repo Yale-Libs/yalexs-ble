@@ -1056,10 +1056,15 @@ async def test_a_lease_that_ends_by_an_error_records_no_answer() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_stop_during_an_exchange_lets_the_shutdown_write_follow_it() -> None:
-    """The take-back ends the exchange's wait, so the shutdown is written."""
-    push_lock, lock, _session, client = _leasing_lock("aa:bb:cc:dd:ee:df")
-    written: list[str] = []
+@pytest.mark.parametrize(
+    "stop_in_the_write", [False, True], ids=["stop-in-the-wait", "stop-in-the-write"]
+)
+async def test_an_exchange_open_at_a_stop_ends_with_its_answer_before_the_shutdown(
+    stop_in_the_write: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An exchange open at a stop ends with its answer, then the shutdown is written."""
+    push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ee:df")
+    written: list[object] = []
 
     async def shutdown(_command: bytearray, name: str) -> None:
         async with lock._lock:
@@ -1071,18 +1076,50 @@ async def test_a_stop_during_an_exchange_lets_the_shutdown_write_follow_it() -> 
         write_without_reply=AsyncMock(side_effect=shutdown),
     )
 
-    written_once = asyncio.Event()
-    client.write_gatt_char = AsyncMock(side_effect=lambda *_: written_once.set())
+    write_started = asyncio.Event()
+    write_released = asyncio.Event()
 
-    with _connected_to(push_lock, lock):
-        lease = asyncio.create_task(push_lock.lease_lock("test_lease", _in_an_exchange))
-        await asyncio.wait_for(written_once.wait(), 1)
+    async def write(_char: object, frame: bytes, _response: bool) -> None:
+        written.append(frame[:2])
+        write_started.set()
+        if stop_in_the_write:
+            await write_released.wait()
+
+    client.write_gatt_char = AsyncMock(side_effect=write)
+    replies: list[bytes] = []
+    ended: list[type[BaseException]] = []
+
+    async def operation(leased: LeasedLock) -> None:
+        reply, _ = await leased.exchange(_LEASE_COMMAND, reply=_REPLY, timeout=5.0)
+        replies.append(reply)
+        try:
+            await _never_returns()
+        except asyncio.CancelledError:
+            ended.append(asyncio.CancelledError)
+            raise
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.lock"),
+        _connected_to(push_lock, lock),
+    ):
+        lease = asyncio.create_task(push_lock.lease_lock("test_lease", operation))
+        await asyncio.wait_for(write_started.wait(), 1)
         push_lock._cancel()
         with pytest.raises(ResultUnknownError, match="stopped during test_lease"):
             await asyncio.wait_for(lease, 1)
-    await _teardowns_ended(push_lock)
+        write_released.set()
+        await asyncio.sleep(0)
+        assert replies == []
+        session._notify(0, bytearray(_LEASE_REPLY))
+        await _teardowns_ended(push_lock)
 
-    assert written == ["shutdown"]
+    assert not lock._leased
+    assert replies == [_LEASE_REPLY]
+    assert ended == [asyncio.CancelledError]
+    assert written == [_LEASE_COMMAND[:2], "shutdown"]
+    assert not lock._failed_write_disconnects
+    assert session._disconnect_task is None
+    assert _unknown_state_levels(caplog) == [logging.DEBUG]
     client.disconnect.assert_awaited_once()
 
 
@@ -1586,16 +1623,10 @@ async def test_an_exchange_open_in_another_task_when_its_operation_returns_is_ca
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("max_time", "stops", "raised"),
-    [(0.05, False, TimeoutError), (10.0, True, ResultUnknownError)],
-    ids=["at-the-longest-time", "at-a-stop"],
-)
-async def test_an_exchange_open_in_another_task_is_cancelled_at_a_take_back(
-    max_time: float, stops: bool, raised: type[Exception]
-) -> None:
-    """An exchange open in another task gets CancelledError when the lease is taken
-    back."""
+async def test_an_exchange_open_in_another_task_is_cancelled_at_the_longest_time() -> (
+    None
+):
+    """An exchange open in another task is cancelled at the lease's longest time."""
     push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ee:fc")
     written = _first_write_unanswered(session, client)
     opened: list[asyncio.Task[Any]] = []
@@ -1603,17 +1634,13 @@ async def test_an_exchange_open_in_another_task_is_cancelled_at_a_take_back(
     with _connected_to(push_lock, lock):
         lease = asyncio.create_task(
             push_lock.lease_lock(
-                "test_lease", _opening_an_exchange(opened), max_time=max_time
+                "test_lease", _opening_an_exchange(opened), max_time=0.05
             )
         )
         await asyncio.wait_for(written.wait(), 1)
-        if stops:
-            push_lock._cancel()
         await asyncio.wait(opened, timeout=1)
-        with pytest.raises(raised):
+        with pytest.raises(TimeoutError):
             await asyncio.wait_for(lease, 1)
-    if stops:
-        await _teardowns_ended(push_lock)
 
     assert opened[0].cancelled()
 
@@ -1639,6 +1666,140 @@ async def test_an_exchange_open_in_another_task_is_cancelled_with_its_caller() -
     assert opened[0].cancelled()
 
 
+@pytest.mark.asyncio
+async def test_an_exchange_open_in_another_task_at_a_stop_ends_at_its_current_attempt(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An exchange a stop finds open in another task ends with its answer."""
+    push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ef:11")
+    written = _first_write_unanswered(session, client)
+    opened: list[asyncio.Task[Any]] = []
+    holders: list[asyncio.Task[Any]] = []
+    refuse = asyncio.Event()
+
+    async def operation(leased: LeasedLock) -> None:
+        holder = asyncio.current_task()
+        assert holder is not None
+        holders.append(holder)
+        opened.append(
+            asyncio.create_task(
+                leased.exchange(_LEASE_COMMAND, reply=_REPLY, timeout=5.0)
+            )
+        )
+        await refuse.wait()
+        raise _RefusedError("the lock refused it")
+
+    with caplog.at_level(logging.DEBUG), _connected_to(push_lock, lock):
+        lease = asyncio.create_task(push_lock.lease_lock("test_lease", operation))
+        await asyncio.wait_for(written.wait(), 1)
+        push_lock._cancel()
+        with pytest.raises(ResultUnknownError):
+            await asyncio.wait_for(lease, 1)
+        refuse.set()
+        await asyncio.wait(holders, timeout=1)
+        assert not opened[0].done()
+        session._notify(0, bytearray(_LEASE_REPLY))
+        await asyncio.wait(opened, timeout=1)
+    await _teardowns_ended(push_lock)
+
+    assert not opened[0].cancelled()
+    assert opened[0].result()[0] == _LEASE_REPLY
+    assert _operation_error_lines(caplog) == [_OPERATION_ERROR_LINE]
+
+
+@pytest.mark.asyncio
+async def test_a_command_answered_by_an_invalid_frame_at_a_stop_is_written_once() -> (
+    None
+):
+    """A resend after a stop is refused, so the command is written once."""
+    push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ef:13")
+    written = _first_write_unanswered(session, client)
+    opened: list[asyncio.Task[Any]] = []
+
+    with _connected_to(push_lock, lock):
+        lease = asyncio.create_task(
+            push_lock.lease_lock("test_lease", _opening_an_exchange(opened))
+        )
+        await asyncio.wait_for(written.wait(), 1)
+        push_lock._cancel()
+        with pytest.raises(ResultUnknownError):
+            await asyncio.wait_for(lease, 1)
+        session._notify(0, bytearray(_CORRUPT_LEASE_REPLY))
+        with pytest.raises(DisconnectedError, match=r"closing$"):
+            await asyncio.wait_for(opened[0], 1)
+    await _teardowns_ended(push_lock)
+
+    client.write_gatt_char.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_between_exchanges_releases_the_lock_at_once() -> None:
+    """With no exchange open, a stop cancels operation and hands the frames back."""
+    push_lock, lock, _session, _client = _leasing_lock("aa:bb:cc:dd:ef:69")
+    entered = asyncio.Event()
+    holders: list[asyncio.Task[Any]] = []
+
+    async def operation(_leased: LeasedLock) -> None:
+        holder = asyncio.current_task()
+        assert holder is not None
+        holders.append(holder)
+        entered.set()
+        await _never_returns()
+
+    with _connected_to(push_lock, lock):
+        lease = asyncio.create_task(push_lock.lease_lock("test_lease", operation))
+        await asyncio.wait_for(entered.wait(), 1)
+        push_lock._cancel()
+        with pytest.raises(ResultUnknownError):
+            await asyncio.wait_for(lease, 1)
+        await asyncio.wait(holders, timeout=1)
+    await _teardowns_ended(push_lock)
+
+    assert holders[0].cancelled()
+    assert not lock._leased
+
+
+@pytest.mark.asyncio
+async def test_a_cleanup_error_after_an_exchange_open_at_a_stop_is_logged_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A cleanup error after an exchange open at a stop is logged once."""
+    push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ef:6b")
+    written = _first_write_unanswered(session, client)
+    done = asyncio.Event()
+
+    class _CleanupError(Exception):
+        pass
+
+    async def operation(leased: LeasedLock) -> None:
+        await leased.exchange(_LEASE_COMMAND, reply=_REPLY, timeout=5.0)
+        try:
+            await _never_returns()
+        finally:
+            done.set()
+            raise _CleanupError("cleanup")
+
+    with caplog.at_level(logging.DEBUG), _connected_to(push_lock, lock):
+        lease = asyncio.create_task(push_lock.lease_lock("test_lease", operation))
+        await asyncio.wait_for(written.wait(), 1)
+        push_lock._cancel()
+        with pytest.raises(ResultUnknownError):
+            await asyncio.wait_for(lease, 1)
+        session._notify(0, bytearray(_LEASE_REPLY))
+        await asyncio.wait_for(done.wait(), 1)
+        await spin_until(lambda: _operation_error_lines(caplog))
+    await _teardowns_ended(push_lock)
+
+    assert _operation_error_lines(caplog) == [
+        (
+            logging.DEBUG,
+            "Test Lock: The cancelled operation of the lease test_lease raised "
+            "_CleanupError: cleanup",
+        )
+    ]
+    assert not [m for m in caplog.messages if "exchange of the lease" in m]
+
+
 async def _through_gather(task: asyncio.Task[Any]) -> None:
     await asyncio.gather(task)
 
@@ -1649,6 +1810,87 @@ async def _through_shield(task: asyncio.Task[Any]) -> None:
 
 async def _directly(task: asyncio.Task[Any]) -> None:
     await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "through", [_directly, _through_gather], ids=["await", "gather"]
+)
+@pytest.mark.parametrize(
+    "answer", [_LEASE_REPLY, _CORRUPT_LEASE_REPLY], ids=["answered", "invalid"]
+)
+async def test_operation_awaiting_an_exchange_open_at_a_stop_is_cancelled_when_it_ends(
+    through: Any, answer: bytes
+) -> None:
+    """An operation awaiting its exchange's task at a stop is cancelled when it ends."""
+    push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ef:6c")
+    written = _first_write_unanswered(session, client)
+    opened: list[asyncio.Task[Any]] = []
+    holders: list[asyncio.Task[Any]] = []
+
+    async def operation(leased: LeasedLock) -> None:
+        holder = asyncio.current_task()
+        assert holder is not None
+        holders.append(holder)
+        opened.append(
+            asyncio.ensure_future(leased.exchange(_LEASE_COMMAND, reply=_REPLY))
+        )
+        with suppress(Exception):
+            await through(opened[0])
+        await _never_returns()
+
+    with _connected_to(push_lock, lock):
+        lease = asyncio.create_task(push_lock.lease_lock("test_lease", operation))
+        await asyncio.wait_for(written.wait(), 1)
+        push_lock._cancel()
+        with pytest.raises(ResultUnknownError):
+            await asyncio.wait_for(lease, 1)
+        session._notify(0, bytearray(answer))
+        await asyncio.wait(holders, timeout=1)
+    await _teardowns_ended(push_lock)
+
+    assert holders[0].cancelled()
+    assert not opened[0].cancelled()
+
+
+@pytest.mark.asyncio
+async def test_an_unawaited_exchange_open_at_a_stop_has_its_error_logged_at_debug(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An unawaited exchange task's error at a stop is logged at debug."""
+    push_lock, lock, session, client = _leasing_lock("aa:bb:cc:dd:ef:70")
+    written = _first_write_unanswered(session, client)
+    opened: list[asyncio.Task[Any]] = []
+
+    with (
+        _loop_errors() as contexts,
+        caplog.at_level(logging.DEBUG),
+        _connected_to(push_lock, lock),
+    ):
+        lease = asyncio.create_task(
+            push_lock.lease_lock("test_lease", _opening_an_exchange(opened))
+        )
+        await asyncio.wait_for(written.wait(), 1)
+        push_lock._cancel()
+        with pytest.raises(ResultUnknownError):
+            await asyncio.wait_for(lease, 1)
+        session._notify(0, bytearray(_CORRUPT_LEASE_REPLY))
+        await asyncio.wait(opened, timeout=1)
+        opened.clear()
+    await _teardowns_ended(push_lock)
+
+    assert contexts == []
+    assert [
+        (r.levelno, r.getMessage())
+        for r in caplog.records
+        if "exchange of the lease" in r.getMessage()
+    ] == [
+        (
+            logging.DEBUG,
+            "Test Lock: The exchange of the lease test_lease left open at a stop "
+            "raised DisconnectedError: Test Lock: closing",
+        )
+    ]
 
 
 @pytest.mark.asyncio

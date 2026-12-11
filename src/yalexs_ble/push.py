@@ -2358,7 +2358,7 @@ class PushLock:
             self._update_task.cancel()
         self._cancel_keepalive_timer()
         if (leased := self._active_lease()) is not None:
-            leased._take_back("at a stop")
+            leased._take_back("at a stop", keep_open_exchange=True)
         if not self._operation_in_flight:
             # Kept while a command is in flight so a jam reported during it
             # still ends its attempts; the stopped exit resets it instead.

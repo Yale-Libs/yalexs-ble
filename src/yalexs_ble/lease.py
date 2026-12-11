@@ -65,6 +65,11 @@ class LeasedLock:
         self._operation_cancelled = False
         # The task an open exchange runs in.
         self._exchange_task: asyncio.Task[Any] | None = None
+        # Set when a stop ends the lease with an exchange open: the lease does not
+        # cancel that exchange, and releases the lock once it ends.
+        self._release_after_exchange = False
+        # Whether a done callback logs the error operation's task ends with.
+        self._operation_error_watched = False
         # When the watchdog takes the lease back; None while an exchange is open.
         self._watchdog_end: float | None = None
         self._restart_watchdog()
@@ -111,7 +116,11 @@ class LeasedLock:
                 )
             finally:
                 self._exchange_task = None
-                if not self._ended:
+                if self._release_after_exchange:
+                    # After this task's step, so a cancel of operation is not passed
+                    # on to an exchange task it awaits.
+                    self._loop.call_soon(self._release)
+                elif not self._ended:
                     self._restart_watchdog()
 
     async def _run(
@@ -138,7 +147,12 @@ class LeasedLock:
                 and (held := self._operation) is not None
                 and not self._operation_cancelled
             ):
-                self._log_operation_error(held)
+                if held.done():
+                    self._log_operation_error(held)
+                else:
+                    # A stop left an exchange open: the lease cancels this task
+                    # when that exchange ends.
+                    self._watch_operation_error(held)
         if outcome_kept:
             return task.result()
         raise_if_stopped(self._name)
@@ -157,11 +171,11 @@ class LeasedLock:
         if self._watchdog_end == end:
             self._take_back(f"after {self._watchdog} seconds with no exchange")
 
-    def _take_back(self, reason: str) -> None:
+    def _take_back(self, reason: str, *, keep_open_exchange: bool = False) -> None:
         """End the lease and wake the library's wait, unless operation has ended."""
         if self._operation_done():
             return
-        self._end()
+        self._end(keep_open_exchange=keep_open_exchange)
         self._taken_back.set_result(reason)
 
     def _hold(self, task: asyncio.Future[Any]) -> None:
@@ -178,17 +192,30 @@ class LeasedLock:
         """Return whether operation's task is done; False until the lease has it."""
         return self._operation is not None and self._operation.done()
 
-    def _end(self) -> None:
-        """End the lease and cancel its tasks.
+    def _end(self, *, keep_open_exchange: bool = False) -> None:
+        """End the lease and release the lock.
 
-        Later exchanges raise, and neither timer takes the lease back.
+        Later exchanges raise, and neither timer takes the lease back. With
+        keep_open_exchange, an open exchange is not cancelled, and the lock is
+        released when it ends.
         """
         if self._ended:
             return
         self._ended = True
-        self._lock._leased = False
         self._watchdog_end = None
         self._max_time_timer.cancel()
+        if keep_open_exchange and (task := self._exchange_task) is not None:
+            self._release_after_exchange = True
+            if task is not self._operation:
+                # That task may have no awaiter, so a done callback retrieves its error.
+                task.add_done_callback(self._log_exchange_error)
+            return
+        self._release()
+
+    def _release(self) -> None:
+        """Hand the lock's frames back to the library, and cancel operation's task
+        and an exchange open in another task."""
+        self._lock._leased = False
         self._cancel_operation()
         if (task := self._exchange_task) is not None and task is not self._operation:
             task.cancel()
@@ -198,16 +225,32 @@ class LeasedLock:
         # Not awaited, so the holder's cleanup cannot hold _operation_lock.
         if (task := self._operation) is not None and task.cancel():
             self._operation_cancelled = True
+            self._watch_operation_error(task)
+
+    def _watch_operation_error(self, task: asyncio.Future[Any]) -> None:
+        """Log at debug, once task is done, the error it ended with."""
+        if not self._operation_error_watched:
+            self._operation_error_watched = True
             task.add_done_callback(self._log_operation_error)
 
     def _log_operation_error(self, task: asyncio.Future[Any]) -> None:
         """Log at debug the error operation's task ended with, if it ended with one."""
+        self._log_task_error(
+            task,
+            "%s: The cancelled operation of the lease %s raised %s"
+            if self._operation_cancelled
+            else "%s: The operation of the lease %s raised %s",
+        )
+
+    def _log_exchange_error(self, task: asyncio.Future[Any]) -> None:
+        """Log at debug the error an exchange left open at a stop ended with."""
+        self._log_task_error(
+            task, "%s: The exchange of the lease %s left open at a stop raised %s"
+        )
+
+    def _log_task_error(self, task: asyncio.Future[Any], message: str) -> None:
+        """Log message at debug with the error task ended with, if it ended with one."""
         if not task.cancelled() and (err := task.exception()) is not None:
             _LOGGER.debug(
-                "%s: The cancelled operation of the lease %s raised %s"
-                if self._operation_cancelled
-                else "%s: The operation of the lease %s raised %s",
-                self._lock_name(),
-                self._name,
-                _exc_type_and_cause(err),
+                message, self._lock_name(), self._name, _exc_type_and_cause(err)
             )
