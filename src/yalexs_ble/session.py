@@ -64,7 +64,7 @@ class KeycodeError(YaleXSBLEError):
 
 
 class NotRunningError(YaleXSBLEError):
-    """The PushLock was not running, so the call's command was not sent."""
+    """The PushLock was not running when sending a command or at its first update."""
 
 
 class ResultUnknownError(YaleXSBLEError):

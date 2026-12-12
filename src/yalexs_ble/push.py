@@ -6,7 +6,7 @@ import functools
 import logging
 import struct
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar, cast
 
@@ -452,6 +452,8 @@ _UNLATCH_OPERATION = _LockOperation(
     functools.partial(_project_lock_status, LockStatus.UNLATCHING),
     LockStatus.UNLATCHED,
 )
+# The name of a lock operation in the errors for a PushLock that is not running.
+_OPERATION_CALL_NAME = "Lock operation"
 
 
 class PushLock:
@@ -1002,17 +1004,15 @@ class PushLock:
         self._operation_outcome = None
         self._operation_answered = False
         self._operation_failure = None
-        self._command_may_have_reached_lock = False
         self._operation_in_flight = True
         # Taken under the operation lock, so a command queued behind another
         # counts from when it runs.
         self._operation_issued_at = time.monotonic()
         try:
-            await self._execute_lock_operation(operation)
-        except Exception as err:
+            with self._call_scope(_OPERATION_CALL_NAME):
+                await self._execute_lock_operation(operation)
+        except Exception:
             self._operation_outcome = LockStatus.UNKNOWN
-            if isinstance(err, DisconnectedError) and not self._running:
-                raise self._stopped_error("Lock operation") from err
             raise
         finally:
             self._finalize_operation()
@@ -1208,11 +1208,11 @@ class PushLock:
     @retry_bluetooth_connection_error(lock_operation=True)
     async def _execute_lock_operation(self, operation: _LockOperation) -> None:
         """Execute a lock operation."""
-        self._raise_if_stopped("Lock operation")
+        self._raise_if_stopped(_OPERATION_CALL_NAME)
         op_attr = operation.op_attr
         _LOGGER.debug("%s: Starting %s", self.name, op_attr)
         try:
-            lock = await self._connect_for("Lock operation")
+            lock = await self._connect_for(_OPERATION_CALL_NAME)
             self._end_a_retry_under_precedence(self._operation_failure)
             self._cancel_future_update()
             # Opened before the write: a status handled while the write is
@@ -1373,14 +1373,9 @@ class PushLock:
         self, name: str, operation: Callable[[Lock], Awaitable[_T]]
     ) -> _T:
         """Run a command that moves no motor; a failure is logged once at debug."""
-        self._command_may_have_reached_lock = False
         try:
-            try:
+            with self._call_scope(name):
                 outcome = await self._attempt_on_lock(name, operation)
-            except DisconnectedError as err:
-                if self._running:
-                    raise
-                raise self._stopped_error(name) from err
             if isinstance(outcome, TimeoutError):
                 raise TimeoutError(  # noqa: TRY301
                     f"{self.name}: lock did not answer {name}"
@@ -1410,6 +1405,18 @@ class PushLock:
         self._complete_operation(time.monotonic())
         return result
 
+    @contextlib.contextmanager
+    def _call_scope(self, name: str) -> Iterator[None]:
+        """Start a call at name; on a stopped PushLock, a DisconnectedError raised in
+        it becomes the stopped error for name."""
+        self._command_may_have_reached_lock = False
+        try:
+            yield
+        except DisconnectedError as err:
+            if self._running:
+                raise
+            raise self._stopped_error(name) from err
+
     async def _connect_for(self, name: str) -> Lock:
         """Connect for an attempt at name, raising the stopped error for a stop during
         the connect; past here its command may reach the lock."""
@@ -1426,12 +1433,14 @@ class PushLock:
     def _stopped_error(self, name: str) -> NotRunningError | ResultUnknownError:
         """Return the error for a call stopped before or during name."""
         if not self._command_may_have_reached_lock:
-            return NotRunningError(
-                f"{self.name}: {name} not possible because not running"
-            )
+            return self._not_running_error(name)
         return ResultUnknownError(
             f"{self.name}: stopped during {name}; its result is unknown"
         )
+
+    def _not_running_error(self, name: str) -> NotRunningError:
+        """Return the error for name on a PushLock that is not running."""
+        return NotRunningError(f"{self.name}: {name} not possible because not running")
 
     def _complete_operation(self, now: float) -> None:
         """Mark an operation as complete and reset timers."""
@@ -2182,9 +2191,7 @@ class PushLock:
     async def wait_for_first_update(self, timeout: float) -> None:
         """Wait for the first update."""
         if not self._running:
-            raise NotRunningError(
-                f"{self.name}: wait_for_first_update not possible because not running"
-            )
+            raise self._not_running_error("wait_for_first_update")
         if (future := self._first_update_future) is None:
             raise RuntimeError("Already waited for first update")
         try:
