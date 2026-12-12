@@ -16,6 +16,7 @@ from tests.helpers import (
     RTC_FRAME,
     STATUS_TYPE_BAD_ARGUMENTS,
     bb_frame,
+    connected_client,
     no_message_and_message,
 )
 from yalexs_ble import util
@@ -137,13 +138,7 @@ async def test_a_connect_that_fails_names_its_cause(
     error: TimeoutError, cause: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A connect that fails logs its cause at ERROR."""
-    lock = Lock(
-        lambda: BLEDevice("aa:bb:cc:dd:ee:ff", "lock", details=None),
-        "0800200c9a66",
-        1,
-        "mylock",
-        lambda _: None,
-    )
+    lock = _make_lock()
 
     with (
         patch("yalexs_ble.lock.establish_connection", AsyncMock(side_effect=error)),
@@ -430,10 +425,11 @@ def _make_lock(
     state_callback: Callable[[Iterable[LockStateValue]], None] = lambda _: None,
     *,
     op_response_callback: Callable[[], None] | None = None,
+    key: str = "0800200c9a66",
 ) -> Lock:
     return Lock(
-        lambda: BLEDevice("aa:bb:cc:dd:ee:ff", "lock"),
-        "0800200c9a66",
+        lambda: BLEDevice("aa:bb:cc:dd:ee:ff", "lock", details=None),
+        key,
         1,
         "mylock",
         state_callback,
@@ -1113,11 +1109,6 @@ def host_clock(monkeypatch: pytest.MonkeyPatch) -> HostClock:
     return clock
 
 
-def _connected_client(**attributes: object) -> MagicMock:
-    """Return a connected mock client whose disconnect can be awaited."""
-    return MagicMock(is_connected=True, disconnect=AsyncMock(), **attributes)
-
-
 def _connected_lock(
     state_callback: Callable[[Iterable[LockStateValue]], None] = lambda _: None,
 ) -> tuple[Lock, Session]:
@@ -1127,7 +1118,7 @@ def _connected_lock(
     between a poll and its matcher needs a real session rather than a mock.
     """
     lock = _make_lock(state_callback)
-    client = _connected_client()
+    client = connected_client()
     session = Session(
         client, "mylock", asyncio.Lock(), set(), lock._internal_state_callback
     )
@@ -1794,7 +1785,7 @@ def _make_connected_lock_with_session(
 ) -> Lock:
     """Connected Lock over a real Session: pass-through decrypt, real encryptor."""
     lock = _make_lock(state_callback)
-    client = _connected_client(write_gatt_char=AsyncMock())
+    client = connected_client(write_gatt_char=AsyncMock())
     lock.client = client
     lock.secure_session = MagicMock()
     session = Session(
@@ -2214,20 +2205,14 @@ async def test_a_wrong_reply_to_the_key_exchange_raises_auth_error_naming_the_co
 ) -> None:
     """A key exchange answered by a frame other than 0x02 raises AuthError."""
     key = bytes(range(16))
-    lock = Lock(
-        lambda: BLEDevice("aa:bb:cc:dd:ee:ff", "lock", details=None),
-        key.hex(),
-        1,
-        "mylock",
-        lambda _: None,
-    )
+    lock = _make_lock(key=key.hex())
     # A constructed SEC_INITIALIZATION_RESPONSE, valid but not the key exchange reply.
     reply = bytearray(RESPONSE_FRAME_LEN)
     reply[0x00] = 0x04
     reply[0x0C:0x10] = util._security_checksum(reply).to_bytes(4, "little")
     encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()  # nosec
     on_air = encryptor.update(bytes(reply[0x00:0x10])) + bytes(reply[0x10:])
-    client = MagicMock(is_connected=True, start_notify=AsyncMock())
+    client = connected_client(start_notify=AsyncMock())
 
     async def deliver(*_args: object, **_kwargs: object) -> None:
         notify = client.start_notify.call_args.args[1]

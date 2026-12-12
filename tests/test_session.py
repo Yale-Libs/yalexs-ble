@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.ciphers import (
     modes,
 )
 
+from tests.helpers import connected_client
 from yalexs_ble import util
 from yalexs_ble.const import Commands, OperationError, SettingType
 from yalexs_ble.lock import (
@@ -52,17 +53,12 @@ READ_MATCHER = _settings_response_matcher(
 CORRUPT_ANSWER = bytes.fromhex("bb0400002800000008070807000000000000")
 
 
-def _connected_client(**attributes: object) -> MagicMock:
-    """Return a connected mock client whose disconnect can be awaited."""
-    return MagicMock(is_connected=True, disconnect=AsyncMock(), **attributes)
-
-
 def _make_session(received: list[bytes], key: bytes | None = None) -> Session:
     """Create a Session with a mock client.
 
     Pass-through crypto by default; with ``key``, the real CBC contexts.
     """
-    client = _connected_client()
+    client = connected_client()
     session = Session(client, "testlock", asyncio.Lock(), set(), received.append)
     if key is None:
         session.decrypt = bytes  # type: ignore[method-assign, assignment]
@@ -501,7 +497,7 @@ def _lock_decryptor(mode: modes.CBC | modes.ECB) -> Callable[[bytes], bytes]:
 
 def _make_secure_session() -> SecureSession:
     """Create a SecureSession keyed with SESSION_KEY on a mock client."""
-    session = SecureSession(_connected_client(), "testlock", asyncio.Lock(), set(), 1)
+    session = SecureSession(connected_client(), "testlock", asyncio.Lock(), set(), 1)
     session.set_key(SESSION_KEY)
     return session
 
@@ -690,7 +686,7 @@ def _make_operation_session(
     Only cipher_encrypt is set (execute_operation asserts it); cipher_decrypt
     is left None so notify frames pass through Session.decrypt unmodified.
     """
-    client = _connected_client(write_gatt_char=AsyncMock())
+    client = connected_client(write_gatt_char=AsyncMock())
     session = Session(client, "mylock", asyncio.Lock(), set(), state_callback)
     session.cipher_encrypt = _session_cipher().encryptor()
     return session, client

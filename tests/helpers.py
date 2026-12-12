@@ -1,4 +1,6 @@
-"""Frames and helpers shared by the lock and push tests."""
+"""Frames and helpers shared by the lock, push and session tests."""
+
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -15,6 +17,11 @@ def bb_frame(opcode: int, byte_4: int, value: int) -> bytes:
     frame[0x08:0x0C] = value.to_bytes(4, "little")
     frame[0x03] = _simple_checksum(frame)
     return bytes(frame)
+
+
+def connected_client(**attributes: object) -> MagicMock:
+    """Return a connected mock client whose disconnect can be awaited."""
+    return MagicMock(is_connected=True, disconnect=AsyncMock(), **attributes)
 
 
 def no_message_and_message(
