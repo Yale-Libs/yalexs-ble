@@ -6025,13 +6025,18 @@ async def test_a_command_within_the_precedence_time_gets_its_first_attempt() -> 
     assert push_lock.lock_status == LockStatus.JAMMED
 
 
+def _connected_client() -> MagicMock:
+    """Return a connected mock client whose disconnect can be awaited."""
+    return MagicMock(is_connected=True, disconnect=AsyncMock())
+
+
 @pytest.mark.asyncio
 async def test_a_failure_under_precedence_tears_the_link_down_before_the_exit() -> None:
     """An always-connected lock's link is torn down before the exit's debounce poll."""
     push_lock = _operational_push_lock("aa:bb:cc:dd:ee:b7")
     push_lock._always_connected = True
     push_lock._lock_state = _known_state(LockStatus.UNLOCKED)
-    client = MagicMock(is_connected=True, disconnect=AsyncMock())
+    client = _connected_client()
     push_lock._client = client
 
     async def force_lock(write_success_callback, result_callback):
@@ -6077,7 +6082,7 @@ async def test_a_failure_under_precedence_drops_the_idle_timer_and_the_link() ->
         push_lock._update_any_state([LockStatus.JAMMED])
         raise TimeoutError("no acknowledgment")
 
-    client = MagicMock(is_connected=True, disconnect=AsyncMock())
+    client = _connected_client()
     client.force_lock = force_lock
     push_lock._client = client
 
@@ -6166,7 +6171,7 @@ def _lock_on_a_real_session(push_lock: PushLock) -> tuple[Lock, Session, MagicMo
     """
     push_lock._ble_device = MagicMock()
     lock = push_lock._get_lock_instance()
-    client = MagicMock(is_connected=True, disconnect=AsyncMock())
+    client = _connected_client()
     session = Session(
         client, push_lock.name, asyncio.Lock(), set(), lock._internal_state_callback
     )
