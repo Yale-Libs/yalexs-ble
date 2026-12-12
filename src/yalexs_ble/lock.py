@@ -1068,7 +1068,8 @@ class Lock:
             response = await self.secure_session.execute(cmd, "shutdown")
             await self.secure_session.stop_notify()
         except (AuthError, DisconnectedError):
-            # Lock already disconnected us
+            # Lock already disconnected us, or a failed write on this session is
+            # ending the link
             return
         except (TimeoutError, BleakError, EOFError, YaleXSBLEError) as err:
             if not util.is_disconnected_error(err):

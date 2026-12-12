@@ -423,14 +423,13 @@ class Session:
     async def _disconnect_after_failed_write(self) -> None:
         """Disconnect the client so the next connection starts a fresh cipher."""
         _LOGGER.debug("%s: Disconnecting after a failed write", self.name)
+        what = "Disconnect after a failed write raised"
         try:
             await self.client.disconnect()
         except BleakError:
-            _LOGGER.debug(
-                "%s: Disconnect after a failed write raised", self.name, exc_info=True
-            )
+            _LOGGER.debug("%s: %s", self.name, what, exc_info=True)
         except Exception:
-            _LOGGER.exception("%s: Disconnect after a failed write raised", self.name)
+            _LOGGER.exception("%s: %s", self.name, what)
 
     def _check_link_for_write(self) -> None:
         """Raise if the link is down, stopped, or a write on this session has failed."""
@@ -638,9 +637,10 @@ class Session:
         self, answer: asyncio.Future[bytes] | None = None
     ) -> None:
         """Wait out the cooldown, unless answer is done first."""
-        while (answer is None or not answer.done()) and (
-            remaining := self._cooldown_remaining()
-        ) > 0:
+        while answer is None or not answer.done():
+            remaining = self._cooldown_remaining()
+            if remaining <= 0:
+                return
             _LOGGER.debug("%s: Waiting %s for lock to settle", self.name, remaining)
             # If we send commands to fast the lock may crash and stop
             # advertising. This is a workaround to avoid that since

@@ -1113,6 +1113,11 @@ def host_clock(monkeypatch: pytest.MonkeyPatch) -> HostClock:
     return clock
 
 
+def _connected_client(**attributes: object) -> MagicMock:
+    """Return a connected mock client whose disconnect can be awaited."""
+    return MagicMock(is_connected=True, disconnect=AsyncMock(), **attributes)
+
+
 def _connected_lock(
     state_callback: Callable[[Iterable[LockStateValue]], None] = lambda _: None,
 ) -> tuple[Lock, Session]:
@@ -1122,7 +1127,7 @@ def _connected_lock(
     between a poll and its matcher needs a real session rather than a mock.
     """
     lock = _make_lock(state_callback)
-    client = MagicMock(is_connected=True, disconnect=AsyncMock())
+    client = _connected_client()
     session = Session(
         client, "mylock", asyncio.Lock(), set(), lock._internal_state_callback
     )
@@ -1789,10 +1794,7 @@ def _make_connected_lock_with_session(
 ) -> Lock:
     """Connected Lock over a real Session: pass-through decrypt, real encryptor."""
     lock = _make_lock(state_callback)
-    client = MagicMock()
-    client.is_connected = True
-    client.write_gatt_char = AsyncMock()
-    client.disconnect = AsyncMock()
+    client = _connected_client(write_gatt_char=AsyncMock())
     lock.client = client
     lock.secure_session = MagicMock()
     session = Session(
