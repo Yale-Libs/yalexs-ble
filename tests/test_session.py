@@ -1847,9 +1847,12 @@ def _lose_the_link(client: MagicMock) -> Callable[..., Awaitable[None]]:
     return write
 
 
+REFUSED_AFTER_A_FAILED_WRITE = r"^testlock: a write on this session failed$"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("run", "write", "raised", "raised_next", "writes", "disconnects"),
+    ("run", "write", "raised", "raised_next", "writes", "disconnects", "next_match"),
     [
         pytest.param(
             _poll,
@@ -1858,6 +1861,7 @@ def _lose_the_link(client: MagicMock) -> Callable[..., Awaitable[None]]:
             DisconnectedError,
             1,
             1,
+            REFUSED_AFTER_A_FAILED_WRITE,
             id="poll-write-raises",
         ),
         pytest.param(
@@ -1867,6 +1871,7 @@ def _lose_the_link(client: MagicMock) -> Callable[..., Awaitable[None]]:
             DisconnectedError,
             1,
             1,
+            REFUSED_AFTER_A_FAILED_WRITE,
             id="poll-write-hangs",
         ),
         pytest.param(
@@ -1876,6 +1881,7 @@ def _lose_the_link(client: MagicMock) -> Callable[..., Awaitable[None]]:
             DisconnectedError,
             1,
             1,
+            REFUSED_AFTER_A_FAILED_WRITE,
             id="operation-write-raises",
         ),
         pytest.param(
@@ -1885,6 +1891,7 @@ def _lose_the_link(client: MagicMock) -> Callable[..., Awaitable[None]]:
             TimeoutError,
             2,
             0,
+            None,
             id="poll-answer-missing",
         ),
         pytest.param(
@@ -1894,6 +1901,7 @@ def _lose_the_link(client: MagicMock) -> Callable[..., Awaitable[None]]:
             DisconnectedError,
             1,
             0,
+            r"^testlock: disconnected$",
             id="poll-link-down-during-write",
         ),
     ],
@@ -1905,6 +1913,7 @@ async def test_a_write_that_raises_or_hangs_ends_the_link_only_while_it_is_up(
     raised_next: type[BaseException],
     writes: int,
     disconnects: int,
+    next_match: str | None,
 ) -> None:
     """A write that raises or hangs ends a live link and the next command is refused."""
     session = _make_session([])
@@ -1913,7 +1922,7 @@ async def test_a_write_that_raises_or_hangs_ends_the_link_only_while_it_is_up(
     with patch.object(util, "asyncio_timeout", _short_timeout):
         with pytest.raises(raised):
             await run(session)
-        with pytest.raises(raised_next):
+        with pytest.raises(raised_next, match=next_match):
             await run(session)
     await asyncio.sleep(0)
 
