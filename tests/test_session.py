@@ -2013,6 +2013,30 @@ async def test_a_closing_session_refuses_a_write_before_encrypting_it() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_refused_operation_write_is_not_an_attempted_write() -> None:
+    """A closing session's refused operation write raises DisconnectedError and
+    leaves write_attempted False.
+    """
+    session, client = _make_operation_session()
+    session._closing.set()
+    progress = OperationProgress()
+
+    with pytest.raises(DisconnectedError):
+        await session.execute_operation(
+            session.build_operation_command(Commands.UNLOCK, 0x0A),
+            "force_unlatch",
+            ack_matcher=_ack_matcher(0x0A, 0x0A),
+            response_matcher=_operation_response_matcher(0x0A),
+            response_timeout=OPERATION_RESPONSE_TIMEOUT,
+            progress=progress,
+            retry_after_write=False,
+        )
+
+    client.write_gatt_char.assert_not_awaited()
+    assert progress.write_attempted is False
+
+
+@pytest.mark.asyncio
 async def test_a_closing_session_writes_the_close_s_own_frame() -> None:
     """A closing session still writes the close's own frame."""
     session = _make_session([])

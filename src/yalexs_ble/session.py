@@ -404,6 +404,7 @@ class Session:
         command_name: str,
         *,
         closing_write: bool = False,
+        progress: OperationProgress | None = None,
     ) -> None:
         """Encrypt the command and write it.
 
@@ -411,6 +412,9 @@ class Session:
         """
         if self._closing.is_set() and not closing_write:
             raise DisconnectedError(f"{self.name}: closing")
+        if progress is not None:
+            # Set before the write: an errored write may still have delivered.
+            progress.write_attempted = True
         assert self.cipher_encrypt is not None, "Cipher not set"  # nosec
         # Each write is encrypted afresh, a retry included, because on the plain
         # session the lock's CBC context advances with each frame it decrypts.
@@ -525,10 +529,8 @@ class Session:
         self._operation_progress = progress
         self._result_callback = result_callback
         try:
-            # Set before the call: an errored write may still have delivered.
-            progress.write_attempted = True
             async with util.asyncio_timeout(ACK_TIMEOUT):
-                await self._write_command(command, command_name)
+                await self._write_command(command, command_name, progress=progress)
             if write_success_callback is not None:
                 # Contained: the lock may already be running the operation.
                 try:
