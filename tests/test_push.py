@@ -8690,6 +8690,28 @@ async def test_a_failed_write_disconnect_that_ends_during_the_shutdown_leaves_on
 
 
 @pytest.mark.asyncio
+async def test_a_lock_marked_closing_refuses_both_sessions_writes() -> None:
+    """A Lock marked closing refuses a write on either session it connected."""
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:F0:96")
+    written: list[str] = []
+    real_write = client.write_gatt_char
+
+    async def write(char: Any, data: bytes, _response: bool) -> None:
+        written.append(char.uuid)
+        await real_write(char, data, _response)
+
+    client.write_gatt_char = write  # type: ignore[method-assign]
+    lock.mark_closing()
+    with pytest.raises(DisconnectedError, match=r"^Test Lock: closing$"):
+        await lock.lock_status()
+    assert lock.secure_session is not None
+    with pytest.raises(DisconnectedError, match=r"^Test Lock: closing$"):
+        await lock.secure_session.execute(lock.secure_session.build_command(0x01), "x")
+    assert written == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("waited", "ends_link", "disconnect_calls", "log"),
     [
