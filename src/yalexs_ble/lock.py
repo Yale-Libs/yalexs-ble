@@ -1073,8 +1073,7 @@ class Lock:
     def is_connected(self) -> bool:
         """Return True if the lock is connected."""
         return bool(
-            self.client
-            and self.client.is_connected
+            self._link_up
             and self.session
             and self.secure_session
             and not self._disconnected
