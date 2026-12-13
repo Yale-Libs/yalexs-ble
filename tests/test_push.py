@@ -11512,6 +11512,31 @@ async def test_supported_options_names_exactly_the_option_keys() -> None:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "calls"),
+    [
+        pytest.param("clock", ("sync_rtc", "set_rtc", "set_timezone_info"), id="clock"),
+        pytest.param("parameters", ("get_parameter", "set_parameter"), id="parameters"),
+        pytest.param("status", ("get_status",), id="status"),
+        pytest.param(
+            "unity_parameters",
+            ("get_unity_parameter", "set_unity_parameter"),
+            id="unity_parameters",
+        ),
+        pytest.param("secure_mode", ("securemode",), id="secure_mode"),
+        pytest.param("unlatch", ("unlatch",), id="unlatch"),
+    ],
+)
+async def test_an_option_key_that_advertises_calls_names_push_lock_calls(
+    key: str, calls: tuple[str, ...]
+) -> None:
+    """An option key that advertises calls is supported and names PushLock calls."""
+    assert key in PushLock.supported_options()
+    for name in calls:
+        assert callable(getattr(PushLock, name, None)), name
+
+
 # The keys whose value no library code acts on.
 _STORED_KEYS = (
     "clock",
