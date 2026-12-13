@@ -3,12 +3,16 @@ from __future__ import annotations
 import asyncio
 import bisect
 import logging
+import math
 import os
 from collections.abc import AsyncGenerator, Callable, Iterable
+from time import time
 from typing import Any, TypeVar, cast
 
 from bleak import BleakError
+from bleak.backends import BleakBackend
 from bleak_retry_connector import (
+    BLEAK_RETRY_EXCEPTIONS,
     MAX_CONNECT_ATTEMPTS,
     BleakClientWithServiceCache,
     BLEDevice,
@@ -28,10 +32,13 @@ from .const import (
     BatteryState,
     Commands,
     DoorStatus,
+    ExchangeTimes,
     LockInfo,
     LockStateValue,
     LockStatus,
     OperationError,
+    RtcWrite,
+    StatusReply,
     StatusType,
 )
 from .secure_session import SecureSession
@@ -46,6 +53,7 @@ from .session import (
     Session,
     UnityParameterError,
     YaleXSBLEError,
+    _disconnect_client,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -61,6 +69,10 @@ UNLATCH_OPERATION_BYTE = 0x0A
 
 # Operation byte (byte[4]) that makes a Lock command securemode.
 SECUREMODE_OPERATION_BYTE = 0x04
+
+# The least time sync_rtc leaves between choosing its second and that second's
+# moment; chosen, not measured.
+RTC_SEND_LEAD = 0.005
 
 AA_BATTERY_VOLTAGE_TO_PERCENTAGE = (
     (1.55, 100),
@@ -183,6 +195,8 @@ NO_STATE_OPCODES = frozenset(
         Commands.KEYCODE_COMMIT.value,
         Commands.KEYCODE_GET.value,
         Commands.GETLOG.value,
+        Commands.SETRTC.value,
+        Commands.TIMEZONE_INFO.value,
         Commands.READSETTING.value,
         Commands.WRITESETTING.value,
         Commands.SETUNITY.value,
@@ -216,10 +230,17 @@ def validate_keycode_slot(slot: int) -> None:
         raise ValueError(f"Keycode slot out of range (1-{KEYCODE_MAX_SLOT}): {slot}")
 
 
+def _type_error(name: str, value: object, expected: str) -> TypeError:
+    """Return the TypeError for name's value, which is not of the expected type."""
+    return TypeError(
+        f"{name} has type {type(value).__name__}, not {expected}: {value!r}"
+    )
+
+
 def _validate_int(value: object, name: str) -> int:
     """Return value, or raise TypeError for a bool or a value that is not an int."""
     if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} has type {type(value).__name__}, not int: {value!r}")
+        raise _type_error(name, value, "int")
     return value
 
 
@@ -247,6 +268,32 @@ def validate_parameter_value(value: int) -> None:
 def validate_unity_parameter_value(value: int) -> None:
     """Raise TypeError or ValueError for a Unity parameter value a byte cannot hold."""
     _validate_unsigned(value, 1, "Unity parameter value")
+
+
+def validate_status_type(status_type: int) -> None:
+    """Raise TypeError or ValueError for a status type the frame cannot hold."""
+    _validate_unsigned(status_type, 1, "Status type")
+
+
+def validate_rtc_timestamp(timestamp: int) -> None:
+    """Raise TypeError or ValueError for a timestamp set_rtc does not accept."""
+    _validate_unsigned(timestamp, 4, "Clock timestamp")
+
+
+def validate_rtc_offset(offset: float) -> None:
+    """Raise TypeError or ValueError for an offset sync_rtc does not accept."""
+    if isinstance(offset, bool) or not isinstance(offset, int | float):
+        raise _type_error("Clock offset", offset, "int or float")
+    if not math.isfinite(offset):
+        raise ValueError(f"Clock offset is not finite: {offset}")
+
+
+def validate_timezone_info(payload: bytes | bytearray) -> None:
+    """Raise TypeError or ValueError for a time zone payload that is not 12 bytes."""
+    if not isinstance(payload, bytes | bytearray):
+        raise _type_error("Time zone payload", payload, "bytes or bytearray")
+    if len(payload) != 12:
+        raise ValueError(f"Time zone payload is not 12 bytes: {len(payload)}")
 
 
 def _ack_matcher(opcode: int, operation_byte: int) -> Callable[[bytes], bool]:
@@ -279,11 +326,22 @@ def _operation_response_matcher(opcode: int) -> Callable[[bytes], bool]:
     return _matches
 
 
+def _first_reply_matcher(opcode: int) -> Callable[[bytes], bool]:
+    """Match an 0xAA or 0xBB frame whose byte 1 is opcode, whatever byte 4 holds."""
+
+    def _matches(data: bytes) -> bool:
+        return len(data) > 0x01 and data[0x00] in (0xAA, 0xBB) and data[0x01] == opcode
+
+    return _matches
+
+
 class ActivityLogOverrunError(ResponseError):
     """The activity log did not end within the read cap."""
 
 
 _GETLOG_MATCHER = _poll_response_matcher(Commands.GETLOG.value)
+_SETRTC_REPLY_MATCHER = _first_reply_matcher(Commands.SETRTC.value)
+_SHUTDOWN_END_ERRORS = (*BLEAK_RETRY_EXCEPTIONS, YaleXSBLEError)
 
 
 class Lock:
@@ -312,8 +370,14 @@ class Lock:
         # Called on every LOCK/UNLOCK op-response, ours or not.
         self._op_response_callback = op_response_callback
         self._disconnected = False
+        self._connect_unfinished = False
         self._disconnect_callback = disconnect_callback
         self._disconnected_futures: set[asyncio.Future[None]] = set()
+        self._failed_write_disconnects: set[asyncio.Task[None]] = set()
+        self._closing = asyncio.Event()
+        # Set once a disconnect request on a BlueZ client has raised.
+        self._disconnect_request_raised = False
+        self._second_disconnect: asyncio.Task[None] | None = None
 
     def set_name(self, name: str) -> None:
         self.name = name
@@ -321,12 +385,22 @@ class Lock:
     def disconnected(self, *args: Any, **kwargs: Any) -> None:
         _LOGGER.debug("%s: Disconnected from lock callback", self.name)
         self._disconnected = True
+        self.interrupt_exchanges()
+        self._disconnected_futures.clear()
+        if self._disconnect_request_raised and self._second_disconnect is None:
+            self._start_second_disconnect()
+        if self._disconnect_callback:
+            self._disconnect_callback()
+
+    def mark_closing(self) -> None:
+        """Refuse every later write of either session but the close's own."""
+        self._closing.set()
+
+    def interrupt_exchanges(self) -> None:
+        """End every exchange waiting on either session with DisconnectedError."""
         for future in self._disconnected_futures:
             if not future.done():
                 future.set_result(None)
-        self._disconnected_futures.clear()
-        if self._disconnect_callback:
-            self._disconnect_callback()
 
     async def connect(self, max_attempts: int = MAX_CONNECT_ATTEMPTS) -> None:
         """Connect to the lock."""
@@ -334,6 +408,7 @@ class Lock:
             "%s: Connecting to the lock",
             self.name,
         )
+        self._connect_unfinished = True
         try:
             self.client = await establish_connection(
                 BleakClientWithServiceCache,
@@ -345,7 +420,13 @@ class Lock:
                 max_attempts=max_attempts,
             )
         except (TimeoutError, BleakError) as err:
-            _LOGGER.error("%s: Failed to connect to the lock: %s", self.name, err)
+            # The caller gets the failure and decides whether to retry, so it
+            # is logged at debug.
+            _LOGGER.debug(
+                "%s: Failed to connect to the lock: %s",
+                self.name,
+                util._exc_cause(err),
+            )
             raise
         _LOGGER.debug("%s: Connected", self.name)
 
@@ -354,14 +435,20 @@ class Lock:
             self.name,
             self._lock,
             self._disconnected_futures,
+            self._failed_write_disconnects,
+            self._closing,
             self._internal_state_callback,
+            self._after_failed_disconnect,
         )
         self.secure_session = SecureSession(
             self.client,
             self.name,
             self._lock,
             self._disconnected_futures,
+            self._failed_write_disconnects,
+            self._closing,
             self.key_index,
+            self._after_failed_disconnect,
         )
         session = self.session
         secure_session = self.secure_session
@@ -386,6 +473,7 @@ class Lock:
                 await self._handle_missing_characteristic(error_desc)
             raise
         await self.session.start_notify()
+        self._connect_unfinished = False
 
     async def _handle_missing_characteristic(self, char_uuid: str) -> None:
         """Handle missing characteristic."""
@@ -443,9 +531,9 @@ class Lock:
                     return self._parse_lock_and_door_state(state)
                 if state[4] == StatusType.BATTERY.value:
                     return [self._parse_battery_state(state)]
-                if state[4] == StatusType.LOCK_EVENTS_UNREAD.value:
-                    # Answered through unread_event_count(); no state to publish.
-                    return ()
+                # Any other status type holds no lock state, so the reply
+                # publishes nothing; the call waiting for it returns its value.
+                return ()
         elif state[0] == 0xAA and state[1] in (
             Commands.UNLOCK.value,
             Commands.LOCK.value,
@@ -473,16 +561,15 @@ class Lock:
         self.secure_session.set_key(self.key)
         handshake_keys = os.urandom(16)
 
-        # Send SEC_LOCK_TO_MOBILE_KEY_EXCHANGE
         cmd = self.secure_session.build_command(0x01)
         util._copy(cmd, handshake_keys[0x00:0x08], destLocation=0x04)
         response = await self.secure_session.execute(
-            cmd, "SEC_LOCK_TO_MOBILE_KEY_EXCHANGE"
+            cmd, "SEC_MOBILE_TO_LOCK_KEY_EXCHANGE"
         )
         if response[0x00] != 0x02:
             raise AuthError(
                 "Authentication error: key or slot (key index) is incorrect: "
-                "unexpected response to SEC_LOCK_TO_MOBILE_KEY_EXCHANGE: "
+                "unexpected response to SEC_MOBILE_TO_LOCK_KEY_EXCHANGE: "
                 + response.hex()
             )
 
@@ -553,7 +640,7 @@ class Lock:
                                 "%s: Failed to read characteristic %s: %s",
                                 self.name,
                                 char_uuid,
-                                err,
+                                util._exc_cause(err),
                             )
             except TimeoutError:
                 timed_out = True
@@ -781,15 +868,17 @@ class Lock:
         cmd_byte: int,
         command_name: str,
         response_matcher: Callable[[bytes], bool],
-    ) -> bytes:
+    ) -> tuple[bytes, ExchangeTimes]:
         assert self.session is not None  # nosec
         command = self.session.build_operation_command(opcode, cmd_byte)
         _LOGGER.debug("%s: send: [%s] [%s]", self.name, command.hex(), hex(cmd_byte))
-        response = await self.session.execute(command, command_name, response_matcher)
+        response, times = await self.session.execute_timed(
+            command, command_name, response_matcher
+        )
         _LOGGER.debug(
             "%s: response: [%s] [%s]", self.name, response.hex(), hex(cmd_byte)
         )
-        return response
+        return response, times
 
     def _parse_lock_and_door_state(
         self, response: bytes
@@ -849,7 +938,7 @@ class Lock:
     async def _poll_status(self, status_type: StatusType, name: str) -> bytes:
         """Send a GetStatus for status_type and return the reply of that subtype."""
         _LOGGER.debug("%s: Executing %s", self.name, name)
-        response = await self._execute_command(
+        response, _ = await self._execute_command(
             Commands.GETSTATUS,
             status_type,
             name,
@@ -882,7 +971,7 @@ class Lock:
         """Read one parameter and return the value the lock reports."""
         validate_parameter_id(parameter)
         _LOGGER.debug("%s: Reading parameter 0x%02X", self.name, parameter)
-        response = await self._execute_command(
+        response, _ = await self._execute_command(
             Commands.READSETTING,
             parameter,
             "get_parameter",
@@ -929,7 +1018,7 @@ class Lock:
         """
         validate_parameter_id(parameter)
         _LOGGER.debug("%s: Reading Unity parameter 0x%02X", self.name, parameter)
-        response = await self._execute_command(
+        response, _ = await self._execute_command(
             Commands.GETUNITY,
             parameter,
             "get_unity_parameter",
@@ -978,6 +1067,94 @@ class Lock:
         return response[0x05]
 
     @raise_if_not_connected
+    async def get_status(self, status_type: int) -> StatusReply:
+        """Send a status poll and return its unsigned 32-bit value and its times."""
+        validate_status_type(status_type)
+        response, times = await self._execute_command(
+            Commands.GETSTATUS,
+            status_type,
+            "get_status",
+            _poll_response_matcher(Commands.GETSTATUS.value, status_type),
+        )
+        value = util._bytes_to_int(response[0x08:0x0C])
+        _LOGGER.debug(
+            "%s: Status type 0x%02X has the value 0x%08X", self.name, status_type, value
+        )
+        return StatusReply(value, times)
+
+    @raise_if_not_connected
+    async def sync_rtc(self, *, offset: float = 0.0) -> RtcWrite:
+        """Set the lock's clock to the host's time plus offset seconds.
+
+        The lock takes whole seconds, so the write is sent at the moment that gives
+        the fraction. times holds when the request was written and when the reply
+        that completed the call was received.
+        """
+        validate_rtc_offset(offset)
+        assert self.session is not None  # nosec
+        session = self.session
+
+        async def fill_the_second_at_its_moment(command: bytearray) -> None:
+            seconds = math.ceil(time() + offset + RTC_SEND_LEAD)
+            while True:
+                _validate_unsigned(seconds, 4, "Clock time")
+                await asyncio.sleep(seconds - offset - time())
+                if not session.cooling_down():
+                    break
+                # A notification during the wait restarted the cooldown, so the
+                # write moves to the next second.
+                seconds += 1
+            command[0x04:0x08] = util._int_to_bytes(seconds, 4)
+            _LOGGER.debug(
+                "%s: Chose the second %d for the clock write", self.name, seconds
+            )
+
+        command = session.build_command(Commands.SETRTC)
+        _, times = await session.execute_timed(
+            command,
+            "sync_rtc",
+            _SETRTC_REPLY_MATCHER,
+            prepare=fill_the_second_at_its_moment,
+        )
+        return RtcWrite(util._bytes_to_int(command[0x04:0x08]), times)
+
+    @raise_if_not_connected
+    async def set_rtc(self, timestamp: int) -> RtcWrite:
+        """Set the lock's clock to timestamp, in seconds since 1970 UTC, as given.
+
+        times holds when the request was written and when the reply that completed
+        the call was received.
+        """
+        validate_rtc_timestamp(timestamp)
+        assert self.session is not None  # nosec
+        command = self.session.build_command(Commands.SETRTC)
+        command[0x04:0x08] = util._int_to_bytes(timestamp, 4)
+        _LOGGER.debug("%s: Setting the clock to %d", self.name, timestamp)
+        _, times = await self.session.execute_timed(
+            command, "set_rtc", _SETRTC_REPLY_MATCHER
+        )
+        return RtcWrite(timestamp, times)
+
+    @raise_if_not_connected
+    async def set_timezone_info(self, payload: bytes | bytearray) -> bytes:
+        """Send the lock's time zone and return the lock's reply.
+
+        payload is bytes 4 to 15 of the TimeZone_Info frame, sent as given; the
+        return is bytes 4 to 15 of the lock's reply, unchanged.
+        """
+        validate_timezone_info(payload)
+        _LOGGER.debug("%s: Setting the time zone to %s", self.name, payload.hex())
+        assert self.session is not None  # nosec
+        command = self.session.build_command(Commands.TIMEZONE_INFO)
+        command[0x04:0x10] = payload
+        response = await self.session.execute(
+            command,
+            "set_timezone_info",
+            _operation_response_matcher(Commands.TIMEZONE_INFO.value),
+        )
+        return response[0x04:0x10]
+
+    @raise_if_not_connected
     async def get_log(self) -> bytes:
         """Pop the oldest record from the lock's activity log."""
         assert self.session is not None  # nosec
@@ -1007,64 +1184,107 @@ class Lock:
         )
 
     async def disconnect(self) -> None:
-        """Disconnect from the lock."""
+        """Disconnect from the lock; wait for any disconnect a failed write started."""
+        self.mark_closing()
         _LOGGER.debug("%s: Disconnecting from the lock", self.name)
-        if not self.client or not self.client.is_connected:
-            return
-
-        try:
-            await self._shutdown_connection()
-        except BleakError:
-            _LOGGER.debug(
-                "%s: Failed to shutdown connection to lock", self.name, exc_info=True
-            )
-        finally:
+        # Once a failed write has started a disconnect, the answer to a second request
+        # can end the next client's link to the address.
+        if self._link_up and not self._failed_write_disconnects:
             try:
-                await self.client.disconnect()
-            except BleakError:
-                _LOGGER.debug(
-                    "%s: Failed to disconnect from lock", self.name, exc_info=True
-                )
+                try:
+                    await self._shutdown_connection()
+                finally:
+                    if not self._failed_write_disconnects:
+                        await self._request_disconnect()
+            except Exception:
+                await self._wait_for_disconnect_after_failed_write()
+                raise
+        elif self.client and not self._link_up and not self._failed_write_disconnects:
+            # Bleak's BlueZ backend holds a dropped client's D-Bus connection
+            # until disconnect() is called.
+            await self._request_disconnect()
+        await self._wait_for_disconnect_after_failed_write()
+
+    @property
+    def _link_up(self) -> bool:
+        """Return True if the BLE client's link is up."""
+        return bool(self.client and self.client.is_connected)
+
+    async def _request_disconnect(self) -> None:
+        """Request a disconnect, logging a BLEAK_RETRY_EXCEPTIONS error it raises."""
+        assert self.client is not None  # nosec
+        await _disconnect_client(
+            self.client,
+            self.name,
+            "Failed to disconnect from lock",
+            self._after_failed_disconnect,
+        )
+
+    async def _after_failed_disconnect(self) -> None:
+        """Disconnect a BlueZ client once more after a disconnect request on it raised.
+
+        The call is made once the link reads down: at once, or from disconnected().
+        """
+        assert self.client is not None  # nosec
+        if (
+            self._disconnect_request_raised
+            or self.client.backend_id != BleakBackend.BLUEZ_DBUS
+        ):
+            return
+        self._disconnect_request_raised = True
+        if not self._link_up:
+            await self._start_second_disconnect()
+
+    def _start_second_disconnect(self) -> asyncio.Task[None]:
+        """Start the one further disconnect of a client whose request raised."""
+        task = asyncio.get_running_loop().create_task(self._disconnect_again())
+        self._second_disconnect = task
+        return task
+
+    async def _disconnect_again(self) -> None:
+        """Disconnect the client again, logging any error it raises."""
+        assert self.client is not None  # nosec
+        _LOGGER.debug("%s: Disconnecting again after a failed disconnect", self.name)
+        what = "Disconnect after a failed disconnect raised"
+        try:
+            await _disconnect_client(self.client, self.name, what)
+        except Exception:
+            _LOGGER.info("%s: %s", self.name, what, exc_info=True)
+
+    async def _wait_for_disconnect_after_failed_write(self) -> None:
+        """Wait for running failed-write disconnects; disconnect a link they left up."""
+        if not self._failed_write_disconnects:
+            return
+        if pending := {t for t in self._failed_write_disconnects if not t.done()}:
+            await asyncio.wait(pending)
+        if self._link_up:
+            await self._request_disconnect()
 
     async def _shutdown_connection(self) -> None:
         """Shutdown the connection."""
         _LOGGER.debug("%s: Shutting down the connection", self.name)
-        if self.session:
-            await self.session.stop_notify()
         if not self.is_secure or not self.secure_session or self._disconnected:
             return
         cmd = self.secure_session.build_command(0x05)
         cmd[0x11] = 0x00
-        response = None
         try:
-            response = await self.secure_session.execute(cmd, "shutdown")
-            await self.secure_session.stop_notify()
-        except (AuthError, DisconnectedError):
-            # Lock already disconnected us
-            return
-        except (TimeoutError, BleakError, EOFError) as err:
-            if not util.is_disconnected_error(err):
-                _LOGGER.debug(
-                    "%s: Failed to cleanly disconnect from lock: %s", self.name, err
-                )
-            return
-        except YaleXSBLEError as err:
+            await self.secure_session.write_without_reply(cmd, "shutdown")
+        # The lock ends the link on the shutdown command, so a link error here is the
+        # write's normal end.
+        except _SHUTDOWN_END_ERRORS as err:
             _LOGGER.debug(
-                "%s: Failed to cleanly disconnect from lock: %s", self.name, err
-            )
-            return
-        if response and response[0] != 0x8B:
-            _LOGGER.debug(
-                "%s: Unexpected response to DISCONNECT: %s", self.name, response.hex()
+                "%s: Shutdown write ended: %s",
+                self.name,
+                util._exc_cause(err),
             )
 
     @property
     def is_connected(self) -> bool:
-        """Return True if the lock is connected."""
+        """Return True if the lock is connected and its last connect() completed."""
         return bool(
-            self.client
-            and self.client.is_connected
+            self._link_up
             and self.session
             and self.secure_session
             and not self._disconnected
+            and not self._connect_unfinished
         )
