@@ -11273,13 +11273,19 @@ async def test_a_stopped_lock_arms_no_disconnect_timer(
             1,
         ),
         (
+            BleakNotFoundError(),
+            "Test Lock: Failed to connect to the lock: BleakNotFoundError",
+            False,
+            1,
+        ),
+        (
             BleakConnectionError("Failed to connect after 4 attempt(s): Disconnected"),
             "Test Lock: Bluetooth error updating",
             True,
             DEFAULT_ATTEMPTS,
         ),
     ],
-    ids=["not-found", "connection-error"],
+    ids=["not-found", "not-found-without-message", "connection-error"],
 )
 async def test_an_update_that_cannot_connect_logs_one_error_from_the_cycle(
     error: Exception,

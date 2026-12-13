@@ -2208,7 +2208,9 @@ class PushLock:
             wrapped_bleak_exc = BluetoothError(str(ex))
             wrapped_bleak_exc.__cause__ = ex
             self._set_update_state(wrapped_bleak_exc)
-            _LOGGER.error("%s: Failed to connect to the lock: %s", self.name, ex)
+            _LOGGER.error(
+                "%s: Failed to connect to the lock: %s", self.name, _exc_cause(ex)
+            )
         except BleakError as ex:
             wrapped_bleak_exc = BluetoothError(str(ex))
             wrapped_bleak_exc.__cause__ = ex
