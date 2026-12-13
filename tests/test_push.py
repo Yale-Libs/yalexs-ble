@@ -10710,7 +10710,7 @@ async def test_a_stop_after_an_operation_connected_refuses_its_command() -> None
 
 
 @pytest.mark.asyncio
-async def test_a_stop_that_refuses_an_unlatch_ends_it_not_running() -> None:
+async def test_a_stop_that_refuses_an_unlatch_ends_it_result_unknown() -> None:
     address = "AA:BB:CC:DD:EF:6A"
     proxy = EspProxy()
     writes: list[tuple[str, int]] = []
