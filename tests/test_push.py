@@ -3099,6 +3099,40 @@ def _first_link(push_lock: PushLock, connected: Callable[[], None]) -> MagicMock
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "restarted_wait_first", [True, False], ids=["waiting", "after"]
+)
+async def test_a_first_wait_ending_after_a_restart_leaves_the_restart_its_update(
+    restarted_wait_first: bool,
+) -> None:
+    """A first wait timing out after a restart leaves the restarted wait its update."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EF:6B", always_connected=False)
+    link = _first_link(push_lock, lambda: None)
+
+    with patch.object(push_lock, "_get_lock_instance", return_value=link):
+        await _start_on_a_known_device(push_lock)
+        first_wait = asyncio.create_task(push_lock.wait_for_first_update(0.02))
+        await asyncio.sleep(0)  # the first wait awaits its future
+        push_lock._cancel()  # before ADV_UPDATE_COALESCE_SECONDS, so no update ran
+        await _start_on_a_known_device(push_lock)
+        restarted_future = push_lock._first_update_future
+        if restarted_wait_first:
+            restarted_wait = asyncio.create_task(push_lock.wait_for_first_update(1))
+            await asyncio.sleep(0)  # the restarted wait awaits its future
+        await asyncio.wait({first_wait})
+        assert push_lock._first_update_future is restarted_future
+        if not restarted_wait_first:
+            restarted_wait = asyncio.create_task(push_lock.wait_for_first_update(1))
+        await restarted_wait
+
+    link.connect.assert_awaited_once()
+    with pytest.raises(NoAdvertisementError):
+        await first_wait
+    push_lock._cancel()
+    await asyncio.gather(*push_lock._background_tasks)
+
+
+@pytest.mark.asyncio
 async def test_a_first_update_that_times_out_ends_the_wait_with_its_error() -> None:
     """A first update failing with TimeoutError ends the wait with that error."""
     push_lock = _named_push_lock("AA:BB:CC:DD:EE:F3", always_connected=False)

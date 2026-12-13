@@ -2297,7 +2297,9 @@ class PushLock:
                 "No advertisement received before timeout"
             ) from ex
         finally:
-            self._first_update_future = None
+            # A start() after a stop can store a new future here while this waits.
+            if self._first_update_future is future:  # pragma: no branch
+                self._first_update_future = None
 
     def _hold_update(self) -> None:
         """Hold update cycles off for the stale-state debounce from now."""
