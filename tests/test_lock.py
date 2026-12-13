@@ -43,6 +43,7 @@ from yalexs_ble.lock import (
     _settings_response_matcher,
     convert_voltage_to_percentage,
 )
+from yalexs_ble.secure_session import SecureSession
 from yalexs_ble.session import (
     DisconnectedError,
     KeycodeError,
@@ -1990,6 +1991,41 @@ def test_op_response_callback_fires_on_op_responses_not_acks() -> None:
     lock._parse_state(_op_response_frame(Commands.UNLOCK, OperationError.MECH_POSITION))
 
     assert op_calls == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_write_error_outside_the_end_errors_is_raised_after_the_request() -> (  # noqa: E501
+    None
+):
+    """An uncaught shutdown write error is raised once its disconnect ends."""
+    lock, _ = _connected_lock()
+    client = lock.client
+    assert isinstance(client, MagicMock)
+    secure_session = SecureSession(
+        client, "mylock", asyncio.Lock(), set(), lock._failed_write_disconnects, 1
+    )
+    secure_session.cipher_encrypt = MagicMock(update=bytes)
+    lock.secure_session = secure_session
+    lock.is_secure = True
+    write_error = RuntimeError("write fault")
+    client.write_gatt_char = AsyncMock(side_effect=write_error)
+    released = asyncio.Event()
+
+    async def disconnect() -> None:
+        await released.wait()
+        client.is_connected = False
+
+    client.disconnect = AsyncMock(side_effect=disconnect)
+
+    closing = asyncio.create_task(lock.disconnect())
+    await asyncio.wait({closing}, timeout=0.05)
+    assert not closing.done()
+    released.set()
+    with pytest.raises(RuntimeError) as raised:
+        await asyncio.wait_for(closing, 1)
+
+    assert raised.value is write_error
+    client.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio
