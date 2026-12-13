@@ -9,6 +9,7 @@ from time import monotonic, time
 
 from async_interrupt import interrupt
 from bleak import BleakClient
+from bleak.exc import BleakDBusError
 from bleak_retry_connector import BLEAK_RETRY_EXCEPTIONS, BleakError
 from cryptography.hazmat.primitives.ciphers import (
     Cipher,
@@ -105,6 +106,13 @@ class UnityParameterError(YaleXSBLEError):
 
 class DisconnectedError(YaleXSBLEError):
     """Disconnected during response."""
+
+
+RETRY_BACKOFF_EXCEPTIONS = (BleakDBusError, DisconnectedError)
+
+RETRY_EXCEPTIONS = (ResponseError, *BLEAK_RETRY_EXCEPTIONS)
+
+RETRYABLE_EXCEPTIONS = (*RETRY_BACKOFF_EXCEPTIONS, *RETRY_EXCEPTIONS)
 
 
 class NoAdvertisementError(YaleXSBLEError):

@@ -64,7 +64,6 @@ from yalexs_ble.const import (
 )
 from yalexs_ble.lock import (
     AA_BATTERY_VOLTAGE_TO_PERCENTAGE,
-    MAX_ACTIVITY_RECORDS,
     RTC_SEND_LEAD,
     UNLATCH_OPERATION_BYTE,
     Lock,
@@ -86,7 +85,6 @@ from yalexs_ble.session import (
     OperationFailedError,
     OperationIncompleteError,
     OperationProgress,
-    ResponseError,
     ResultUnknownError,
     Session,
     UnityParameterError,
@@ -497,15 +495,19 @@ def test_parameter_response_matcher_takes_value_frame_not_ack() -> None:
     assert not other_id_matcher(SETTINGS_WRITE_RESPONSE)
 
 
-def test_first_reply_matcher_takes_the_aa_or_bb_frame_of_its_opcode() -> None:
+@pytest.mark.parametrize("opcode", [Commands.SETRTC.value, Commands.CLEARLOG.value])
+def test_first_reply_matcher_takes_the_aa_or_bb_frame_of_its_opcode(
+    opcode: int,
+) -> None:
     """The matcher takes an 0xAA or 0xBB frame with its opcode and no other."""
-    matches = _first_reply_matcher(Commands.SETRTC.value)
+    matches = _first_reply_matcher(opcode)
     # Constructed frames; the matcher reads bytes 0 and 1 only.
     status_push = bytes.fromhex("bb0200000200000003000000000000000000")
-    command = bytes.fromhex("ee1000000000000000000000000000000200")
+    trailer = bytes(14) + bytes.fromhex("0200")
+    command = bytes([0xEE, opcode]) + trailer
 
-    assert matches(bytes.fromhex("aa1000000000000000000000000000000200"))
-    assert matches(bytes.fromhex("bb1000000000000000000000000000000000"))
+    assert matches(bytes([0xAA, opcode]) + trailer)
+    assert matches(bytes([0xBB, opcode]) + bytes(16))
     assert not matches(LOCK_ACK)
     assert not matches(status_push)
     assert not matches(command)
@@ -850,7 +852,7 @@ SECUREMODE_ACK = bytes.fromhex("aa0b00450400000000000000000000000200")
 # A LOCK_EVENTS_UNREAD reply captured on 2026-07-26 from a Yale lock: 242 records.
 DEPTH_FRAME = bytes.fromhex("bb02004609000000f2000000000000000200")
 # Built to the same layout with 0xDEADBEEF in the count at byte[8:12].
-NEGATIVE_DEPTH_FRAME = with_checksum("bb02000009000000efbeadde000000000200")
+TOP_BIT_DEPTH_FRAME = with_checksum("bb02000009000000efbeadde000000000200")
 # The answer to status type 0x08, captured on 2026-07-26 from a Yale lock: the
 # filler 0xDEADBEEF at byte[8:12].
 LOCK_EVENTS_FRAME = bytes.fromhex("bb02000108000000efbeadde000000000200")
@@ -1064,28 +1066,35 @@ async def test_a_poll_is_not_answered_by_a_frame_of_another_subtype(
     assert [stray_state] in emitted
 
 
+def _built_depth_frame(count: int) -> bytes:
+    """Build a LOCK_EVENTS_UNREAD reply to DEPTH_FRAME's layout, count at [8:12]."""
+    return with_checksum(
+        "bb02000009000000" + count.to_bytes(4, "little").hex() + "000000000200"
+    )
+
+
+_BUILT_COUNTS = (0, 1023, 1024, 1025, 1500, 0x7FFFFFFF, 0xFFFFFFFF)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("frame", "unread"),
-    [(DEPTH_FRAME, 242), (NEGATIVE_DEPTH_FRAME, -559038737)],
-    ids=["captured", "top-bit-set"],
+    [
+        (DEPTH_FRAME, 242),
+        *((_built_depth_frame(count), count) for count in _BUILT_COUNTS),
+        (TOP_BIT_DEPTH_FRAME, 0xDEADBEEF),
+    ],
+    ids=["captured", *(str(count) for count in _BUILT_COUNTS), "top-bit-set"],
 )
-async def test_unread_event_count_returns_the_signed_four_byte_count(
+async def test_unread_event_count_returns_the_unsigned_four_byte_count(
     frame: bytes, unread: int
 ) -> None:
-    """The count read sends GETSTATUS LOCK_EVENTS_UNREAD and reads [8:12] signed.
-
-    A negative count is not a depth and raises instead of returning.
-    """
+    """The LOCK_EVENTS_UNREAD poll returns [8:12] unsigned, from one request."""
     lock, session = _connected_lock()
     write = _answered_by(session, frame)
     session.client.write_gatt_char = write
 
-    if unread < 0:
-        with pytest.raises(ResponseError, match=f"{unread} is not a depth"):
-            await lock.unread_event_count()
-    else:
-        assert await lock.unread_event_count() == unread
+    assert await lock.unread_event_count() == unread
     (write_call,) = write.await_args_list
     written = write_call.args[1]
     assert (written[0x01], written[0x04]) == (
@@ -1315,6 +1324,7 @@ async def test_set_keycode_pin_validation(pin: str) -> None:
         ("sync_rtc", ()),
         ("set_rtc", (1003,)),
         ("set_timezone_info", (bytes(12),)),
+        ("clear_log", ()),
     ],
 )
 async def test_lock_commands_require_a_connection(
@@ -1361,7 +1371,7 @@ def test_keycode_get_matcher_requires_the_echoed_slot() -> None:
         # settings frames and Unity acknowledgments.
         *(
             bytes([flag]) + _result(opcode, 0x06, 200)[1:]
-            for opcode in (0x27, 0x28, 0x2B, 0x2C, 0x39, 0x2D)
+            for opcode in (0x27, 0x28, 0x2B, 0x2C, 0x39, 0x2D, 0x06)
             for flag in (0xBB, 0xAA)
         ),
         SETTINGS_READ_ACK,
@@ -1400,14 +1410,8 @@ def test_undecoded_status_frames_produce_no_state(
     assert "Unknown state" not in caplog.text
 
 
-# KEYPAD_UNLOCK_SLOT_* are keypad PIN unlock records (type 0x07) captured from
-# a Yale YRD256; KEYPAD_LOCK_BUTTON (type 0x00) and END_OF_LOG (0x80) are
-# captured from a Yale lock. UNKNOWN_ACTIVITY is built with record type 0x55.
-KEYPAD_UNLOCK_SLOT_205 = bytes.fromhex("bb2d0072079aa176a333004bea14cd000200")
-KEYPAD_UNLOCK_SLOT_200 = bytes.fromhex("bb2d00a4077a9e76a333004cdf14c8000200")
+# A GetLog reply captured from a Yale lock: a LockOperation (0x00) record.
 KEYPAD_LOCK_BUTTON = bytes.fromhex("bb2d0056000b0500a0a176a3df14194a0200")
-END_OF_LOG = bytes.fromhex("bb2d00de800200009aa176a3a8a176a30200")
-UNKNOWN_ACTIVITY = with_checksum("bb2d00005500000000000000000000000000")
 
 
 def test_op_code_refuses_a_value_that_is_not_an_int() -> None:
@@ -1449,103 +1453,6 @@ def test_op_code_holds_the_vendor_table() -> None:
     assert "OpCode" in yalexs_ble.__all__
 
 
-def _activity_lock(frames: list[bytes | Exception]) -> tuple[Lock, AsyncMock]:
-    """A connected Lock whose activity reads answer with frames in order."""
-    lock, session = _connected_lock()
-    answers = iter(frames)
-
-    async def deliver(*_args: object, **_kwargs: object) -> None:
-        answer = next(answers)
-        if isinstance(answer, Exception):
-            raise answer
-        session._notify(0, bytearray(answer))
-
-    write = AsyncMock(side_effect=deliver)
-    session.client.write_gatt_char = write
-    return lock, write
-
-
-async def _drain(lock: Lock) -> list[bytes]:
-    return [reply async for reply in lock.drain_lock_activity()]
-
-
-@pytest.mark.asyncio
-async def test_drain_lock_activity_yields_every_reply_through_the_get_log_error() -> (
-    None
-):
-    """Every reply is yielded unchanged, whatever its type, the GetLogError last."""
-    lock, write = _activity_lock(
-        [
-            UNKNOWN_ACTIVITY,
-            KEYPAD_UNLOCK_SLOT_205,
-            KEYPAD_LOCK_BUTTON,
-            END_OF_LOG,
-            KEYPAD_UNLOCK_SLOT_200,
-        ]
-    )
-    assert await _drain(lock) == [
-        UNKNOWN_ACTIVITY,
-        KEYPAD_UNLOCK_SLOT_205,
-        KEYPAD_LOCK_BUTTON,
-        END_OF_LOG,
-    ]
-    assert write.await_count == 4
-
-
-@pytest.mark.asyncio
-async def test_drain_lock_activity_sends_the_next_get_log_when_asked() -> None:
-    """A reply is yielded before the next GetLog is sent."""
-    lock, write = _activity_lock([KEYPAD_UNLOCK_SLOT_205, END_OF_LOG])
-    replies = lock.drain_lock_activity()
-    assert await anext(replies) == KEYPAD_UNLOCK_SLOT_205
-    assert write.await_count == 1
-    assert await anext(replies) == END_OF_LOG
-    assert write.await_count == 2
-    await replies.aclose()
-
-
-@pytest.mark.asyncio
-async def test_drain_lock_activity_yields_each_record_as_it_is_read() -> None:
-    """Records read before a failure have already been yielded."""
-    lock, _ = _activity_lock([KEYPAD_UNLOCK_SLOT_205, BleakError("gone")])
-    seen: list[bytes] = []
-    with pytest.raises(BleakError):
-        async for reply in lock.drain_lock_activity():
-            seen.append(reply)
-    assert seen == [KEYPAD_UNLOCK_SLOT_205]
-
-
-@pytest.mark.asyncio
-async def test_drain_lock_activity_raises_past_the_cap() -> None:
-    """Without an end marker the drain raises after max_records reads."""
-    lock, write = _activity_lock([KEYPAD_UNLOCK_SLOT_205] * (MAX_ACTIVITY_RECORDS + 5))
-    seen: list[bytes] = []
-    with pytest.raises(ResponseError, match=f"within {MAX_ACTIVITY_RECORDS} reads"):
-        async for reply in lock.drain_lock_activity():
-            seen.append(reply)
-    assert len(seen) == MAX_ACTIVITY_RECORDS
-    assert write.await_count == MAX_ACTIVITY_RECORDS
-
-
-@pytest.mark.asyncio
-async def test_drain_lock_activity_requires_a_connection() -> None:
-    """Draining a disconnected lock raises."""
-    lock = _make_lock()
-    with pytest.raises(DisconnectedError):
-        await _drain(lock)
-
-
-@pytest.mark.asyncio
-async def test_a_get_log_error_record_ends_the_drain() -> None:
-    """A LOG_TYPE_GET_LOG_ERROR reply is the last one a drain yields."""
-    assert yalexs_ble.LOG_TYPE_GET_LOG_ERROR == END_OF_LOG[0x04] == 0x80
-    assert "LOG_TYPE_GET_LOG_ERROR" in yalexs_ble.__all__
-
-    lock, write = _activity_lock([END_OF_LOG, KEYPAD_UNLOCK_SLOT_205])
-    assert await _drain(lock) == [END_OF_LOG]
-    assert write.await_count == 1
-
-
 @pytest.mark.asyncio
 async def test_get_log_sends_getlog_and_returns_the_matched_reply() -> None:
     """One GETLOG is sent and the reply its matcher takes is returned unchanged."""
@@ -1559,6 +1466,69 @@ async def test_get_log_requires_a_connection() -> None:
     """Reading a record from a disconnected lock raises."""
     with pytest.raises(DisconnectedError):
         await _make_lock().get_log()
+
+
+# A ClearLog acknowledgment captured on 2026-11-19 from a Yale lock.
+CLEAR_LOG_ACK = bytes.fromhex("aa06004e0000000000000000000000000200")
+# A constructed ClearLog 0xBB reply.
+CLEAR_LOG_RESPONSE = with_checksum("bb0600000000000000000000000000000000")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param(CLEAR_LOG_ACK, id="aa-frame"),
+        pytest.param(CLEAR_LOG_RESPONSE, id="bb-frame"),
+    ],
+)
+async def test_clear_log_writes_one_clear_log_frame_and_returns_on_its_reply(
+    reply: bytes,
+) -> None:
+    """The ClearLog frame holds 0x06 at byte 1 and zero from byte 4 to 15."""
+    lock, session = _connected_lock()
+    write = _answered_by(session, reply)
+    session.client.write_gatt_char = write
+
+    await lock.clear_log()
+
+    (write_call,) = write.await_args_list
+    # A constructed ClearLog frame.
+    assert write_call.args[1] == with_checksum("ee0600000000000000000000000000000200")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "frames",
+    [
+        pytest.param([], id="no-frame"),
+        pytest.param(
+            [
+                # Constructed status push reporting UNLOCKED.
+                with_checksum("bb0200000200000003000000000000000000"),
+                LOCK_ACK,
+            ],
+            id="frames-of-other-opcodes",
+        ),
+    ],
+)
+async def test_clear_log_unanswered_raises_timeout_error_and_keeps_the_connection(
+    frames: list[bytes],
+) -> None:
+    """Without a ClearLog reply, the frame is written once and the link is kept."""
+    lock, session = _connected_lock()
+    write = _answered_by(session, *frames)
+    session.client.write_gatt_char = write
+
+    with (
+        patch("yalexs_ble.util.asyncio_timeout", lambda _: asyncio.timeout(0.01)),
+        pytest.raises(TimeoutError),
+    ):
+        await lock.clear_log()
+
+    write.assert_awaited_once()
+    session.client.disconnect.assert_not_awaited()
+    assert lock.is_connected
 
 
 def test_ack_matcher_matches_only_the_written_operation() -> None:

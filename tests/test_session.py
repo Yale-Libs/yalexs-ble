@@ -24,13 +24,14 @@ from yalexs_ble.lock import (
     _operation_response_matcher,
     _parameter_response_matcher,
 )
-from yalexs_ble.push import RETRYABLE_EXCEPTIONS, SLOW_TIMEOUT
+from yalexs_ble.push import SLOW_TIMEOUT
 from yalexs_ble.secure_session import SecureSession
 from yalexs_ble.session import (
     ACK_TIMEOUT,
     COOLDOWN_TIME,
     OPERATION_RESPONSE_TIMEOUT,
     RESPONSE_FRAME_LEN,
+    RETRYABLE_EXCEPTIONS,
     AuthError,
     DisconnectedError,
     KeycodeError,
