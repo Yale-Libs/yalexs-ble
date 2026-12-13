@@ -10740,14 +10740,77 @@ async def _update_ignoring_its_cancel(
     """Set push_lock's update task to one that ends only once released is set."""
 
     async def update() -> None:
-        with suppress(asyncio.CancelledError):
-            await asyncio.Event().wait()
-        await released.wait()
+        while not released.is_set():
+            with suppress(asyncio.CancelledError):
+                await released.wait()
         raise asyncio.CancelledError
 
     update_task = push_lock._update_task = asyncio.create_task(update())
     await asyncio.sleep(0)
     return update_task
+
+
+async def _update_swallowing_one_cancel(push_lock: PushLock) -> asyncio.Task[None]:
+    """Set push_lock's update task to one that swallows its first cancel only."""
+
+    async def update() -> None:
+        with suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+        await asyncio.Event().wait()
+
+    update_task = push_lock._update_task = asyncio.create_task(update())
+    await asyncio.sleep(0)
+    return update_task
+
+
+@pytest.mark.asyncio
+async def test_a_stop_cancels_an_update_whose_wait_is_already_done(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An update whose wait is done when stop() is called ends canceled, unwritten."""
+    push_lock = _backoff_lock("AA:BB:CC:DD:EF:69", always_connected=False)
+    push_lock._lock_info = TEST_LOCK_INFO
+    lock, _session, client = _lock_on_a_real_session(push_lock)
+    client.write_gatt_char = AsyncMock()
+    connected: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    async def ensure_connected() -> Lock:
+        await connected
+        return lock
+
+    with (
+        caplog.at_level(logging.ERROR),
+        patch.object(push_lock, "_ensure_connected", side_effect=ensure_connected),
+    ):
+        update_task = push_lock._update_task = asyncio.create_task(
+            push_lock._execute_deferred_update()
+        )
+        await asyncio.sleep(0)
+        connected.set_result(None)
+        (teardown,) = _stop(push_lock)
+        await asyncio.wait_for(teardown, 1)
+        await asyncio.wait({update_task}, timeout=1)
+
+    assert update_task.cancelled()
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+    client.write_gatt_char.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_ends_an_update_that_swallowed_the_first_cancel(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The teardown's own cancel ends an update that swallowed the stop's cancel."""
+    push_lock, client = _running_with_a_held_lock("AA:BB:CC:DD:EF:6C")
+    update_task = await _update_swallowing_one_cancel(push_lock)
+
+    with caplog.at_level(logging.WARNING, logger="yalexs_ble.push"):
+        (teardown,) = _stop(push_lock)
+        await asyncio.wait_for(teardown, 1)
+
+    assert update_task.cancelled()
+    client.disconnect.assert_awaited_once()
+    assert _warnings(caplog) == []
 
 
 @pytest.mark.asyncio

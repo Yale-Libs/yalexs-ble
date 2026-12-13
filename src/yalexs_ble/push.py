@@ -2254,6 +2254,8 @@ class PushLock:
             self._connect_task.cancel()
         self._running = False
         self._cancel_future_update()
+        if self._update_task is not None:
+            self._update_task.cancel()
         self._cancel_keepalive_timer()
         if not self._operation_in_flight:
             # Kept while a command is in flight so a jam reported during it
