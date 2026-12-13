@@ -1392,7 +1392,10 @@ class PushLock:
     async def _connect_for(self, name: str) -> Lock:
         """Connect for an attempt at name, raising the stopped error for a stop during
         the connect; past here its command may reach the lock."""
-        lock = await self._ensure_connected()
+        try:
+            lock = await self._ensure_connected()
+        except NotRunningError as err:
+            raise self._stopped_error(name) from err
         self._raise_if_stopped(name)
         self._command_may_have_reached_lock = True
         return lock

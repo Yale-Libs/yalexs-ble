@@ -3134,6 +3134,55 @@ async def test_a_call_stopped_during_a_later_connect_is_unknown(
     getattr(mock_lock, attr).assert_awaited_once()
 
 
+@pytest.mark.asyncio
+async def test_a_stop_during_a_call_s_first_connect_ends_it_not_running() -> None:
+    """A stop during a call's first connect raises NotRunningError naming the call."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EF:70", always_connected=False)
+    link, connecting = _link_held_in_connect()
+
+    with patch.object(push_lock, "_get_lock_instance", return_value=link):
+        await _start_on_a_known_device(push_lock)
+        call = asyncio.create_task(push_lock.clear_keycode(1))
+        await asyncio.wait_for(connecting.wait(), 1)
+        push_lock._cancel()
+        with pytest.raises(
+            NotRunningError,
+            match="clear_keycode not possible because not running",
+        ):
+            await asyncio.wait_for(call, 1)
+
+    link.clear_keycode.assert_not_awaited()
+    push_lock._cancel()
+    await asyncio.gather(*push_lock._background_tasks)
+
+
+@pytest.mark.asyncio
+async def test_a_stop_during_a_reconnect_after_an_attempt_ends_it_result_unknown() -> (
+    None
+):
+    """A stop during the reconnect after a failed attempt raises ResultUnknownError."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EF:71", always_connected=False)
+    first = _first_link(push_lock, lambda: None)
+    first.clear_keycode = AsyncMock(side_effect=BleakError("link dropped"))
+    held, connecting = _link_held_in_connect()
+
+    with patch.object(push_lock, "_get_lock_instance", side_effect=[first, held]):
+        await _start_on_a_known_device(push_lock)
+        call = asyncio.create_task(push_lock.clear_keycode(1))
+        await asyncio.wait_for(connecting.wait(), 1)
+        push_lock._cancel()
+        with pytest.raises(
+            ResultUnknownError,
+            match="stopped during clear_keycode; its result is unknown",
+        ):
+            await asyncio.wait_for(call, 1)
+
+    first.clear_keycode.assert_awaited_once()
+    held.clear_keycode.assert_not_awaited()
+    push_lock._cancel()
+    await asyncio.gather(*push_lock._background_tasks)
+
+
 @contextmanager
 def _stopped_during_the_cooldown_wait(
     push_lock: PushLock, session: Session
@@ -10418,7 +10467,7 @@ async def test_a_stop_during_a_failed_connect_sends_its_lock_one_close(
             connecting = asyncio.create_task(_restart_and_update(address)())
             await _release_once_it_waits(proxy, released, connecting)
         if operation is not None:
-            with pytest.raises(NotRunningError, match="Connect not possible"):
+            with pytest.raises(NotRunningError, match="Lock operation not possible"):
                 await asyncio.wait_for(operation, 1)
 
     assert len(closes) == 1
@@ -10431,7 +10480,6 @@ async def test_a_stop_during_a_failed_connect_sends_its_lock_one_close(
     ]
 
 
-_CONNECT_NOT_RUNNING = r"^Test Lock: Connect not possible because not running$"
 _OPERATION_NOT_RUNNING = r"^Test Lock: Lock operation not possible because not running$"
 
 
@@ -10513,7 +10561,7 @@ async def test_a_stop_while_an_operation_closes_a_held_lock_connects_nothing() -
             await asyncio.wait_for(entered.wait(), 1)
             teardowns = _stop(push_lock)
             released.set()
-            with pytest.raises(NotRunningError, match=_CONNECT_NOT_RUNNING):
+            with pytest.raises(NotRunningError, match=_OPERATION_NOT_RUNNING):
                 await asyncio.wait_for(operation, 1)
             await asyncio.wait(teardowns, timeout=1)
 
@@ -10545,7 +10593,7 @@ async def test_a_stop_while_an_operation_waits_for_the_address_s_closes_connects
             await asyncio.wait({operation}, timeout=0.05)
             teardowns = _stop(push_lock)
             released.set()
-            with pytest.raises(NotRunningError, match=_CONNECT_NOT_RUNNING):
+            with pytest.raises(NotRunningError, match=_OPERATION_NOT_RUNNING):
                 await asyncio.wait_for(operation, 1)
             await asyncio.wait_for(closing, 1)
             await asyncio.wait(teardowns, timeout=1)
@@ -10584,7 +10632,7 @@ async def test_a_stopped_connect_ends_its_caller_with_not_running(
 
     assert connect.cancelled()
     if stopped:
-        with pytest.raises(NotRunningError, match=_CONNECT_NOT_RUNNING):
+        with pytest.raises(NotRunningError, match=_OPERATION_NOT_RUNNING):
             operation.result()
     else:
         assert operation.cancelled()
@@ -10615,7 +10663,7 @@ async def test_a_connect_stopped_after_its_handshake_sends_the_shutdown_and_one_
         operation = asyncio.create_task(push_lock.lock())
         await asyncio.wait_for(notifying.wait(), 1)
         teardowns = _stop(push_lock)
-        with pytest.raises(NotRunningError, match=_CONNECT_NOT_RUNNING):
+        with pytest.raises(NotRunningError, match=_OPERATION_NOT_RUNNING):
             await asyncio.wait_for(operation, 1)
         await asyncio.wait(teardowns, timeout=1)
 
