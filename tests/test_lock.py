@@ -1011,7 +1011,12 @@ def _connected_lock(
     lock = _make_lock(state_callback)
     client = _connected_client()
     session = Session(
-        client, "mylock", asyncio.Lock(), set(), lock._internal_state_callback
+        client,
+        "mylock",
+        asyncio.Lock(),
+        set(),
+        lock._failed_write_disconnects,
+        lock._internal_state_callback,
     )
     session.decrypt = bytes  # type: ignore[method-assign, assignment]
     session.cipher_encrypt = MagicMock(update=bytes)
@@ -1646,7 +1651,12 @@ def _make_connected_lock_with_session(
     lock.client = client
     lock.secure_session = MagicMock()
     session = Session(
-        client, "mylock", asyncio.Lock(), set(), lock._internal_state_callback
+        client,
+        "mylock",
+        asyncio.Lock(),
+        set(),
+        lock._failed_write_disconnects,
+        lock._internal_state_callback,
     )
     session.cipher_encrypt = Cipher(
         algorithms.AES(bytes(16)),
@@ -1980,3 +1990,34 @@ def test_op_response_callback_fires_on_op_responses_not_acks() -> None:
     lock._parse_state(_op_response_frame(Commands.UNLOCK, OperationError.MECH_POSITION))
 
     assert op_calls == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_disconnect_without_a_client_does_nothing() -> None:
+    """disconnect() before any connection returns without touching a session."""
+    lock = _make_lock()
+    lock.client = None
+
+    with patch.object(lock, "_shutdown_connection", AsyncMock()) as shutdown:
+        await lock.disconnect()
+
+    shutdown.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_of_a_connected_client_shuts_the_session_down_first() -> None:
+    """A connected client has its secure session shut down, then is disconnected."""
+    lock = _make_lock()
+    client = MagicMock(is_connected=True, disconnect=AsyncMock())
+    lock.client = client
+    shutdown = AsyncMock()
+    parent = MagicMock()
+    parent.attach_mock(shutdown, "shutdown")
+    parent.attach_mock(client.disconnect, "disconnect")
+
+    with patch.object(lock, "_shutdown_connection", shutdown):
+        await lock.disconnect()
+
+    shutdown.assert_awaited_once()
+    client.disconnect.assert_awaited_once()
+    assert [name for name, _, _ in parent.mock_calls] == ["shutdown", "disconnect"]

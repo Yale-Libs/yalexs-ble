@@ -9,7 +9,7 @@ from time import monotonic
 
 from async_interrupt import interrupt
 from bleak import BleakClient
-from bleak_retry_connector import BleakError
+from bleak_retry_connector import BLEAK_RETRY_EXCEPTIONS, BleakError
 from cryptography.hazmat.primitives.ciphers import (
     Cipher,
     CipherContext,
@@ -38,6 +38,14 @@ ACK_TIMEOUT = 8.0
 
 # Whole-operation budget, command write to op-response.
 OPERATION_RESPONSE_TIMEOUT = 12.0
+
+
+async def _disconnect_client(client: BleakClient, name: str, what: str) -> None:
+    """Disconnect client, logging a BLEAK_RETRY_EXCEPTIONS error it raises at DEBUG."""
+    try:
+        await client.disconnect()
+    except BLEAK_RETRY_EXCEPTIONS:
+        _LOGGER.debug("%s: %s", name, what, exc_info=True)
 
 
 class YaleXSBLEError(Exception):
@@ -122,6 +130,7 @@ class Session:
         name: str,
         lock: asyncio.Lock,
         disconnected_futures: set[asyncio.Future[None]],
+        failed_write_disconnects: set[asyncio.Task[None]],
         state_callback: Callable[[bytes], None] | None = None,
     ) -> None:
         """Init the session."""
@@ -151,6 +160,7 @@ class Session:
         self._result_callback: Callable[[bytes], None] | None = None
         self._state_callback = state_callback
         self._disconnected_futures = disconnected_futures
+        self._failed_write_disconnects = failed_write_disconnects
         self._first_request = True
         self._last_callback_time = -86400.0
         self._enable_cooldown = False
@@ -401,9 +411,9 @@ class Session:
             # The lock may not have received this frame, and on the plain session
             # the next frame would then decrypt at the lock to other bytes.
             if self.client.is_connected:
-                self._disconnect_task = self.loop.create_task(
-                    self._disconnect_after_failed_write()
-                )
+                task = self.loop.create_task(self._disconnect_after_failed_write())
+                self._disconnect_task = task
+                self._failed_write_disconnects.add(task)
             raise
 
     async def _disconnect_after_failed_write(self) -> None:
@@ -411,11 +421,9 @@ class Session:
         _LOGGER.debug("%s: Disconnecting after a failed write", self.name)
         what = "Disconnect after a failed write raised"
         try:
-            await self.client.disconnect()
-        except BleakError:
-            _LOGGER.debug("%s: %s", self.name, what, exc_info=True)
+            await _disconnect_client(self.client, self.name, what)
         except Exception:
-            _LOGGER.exception("%s: %s", self.name, what)
+            _LOGGER.info("%s: %s", self.name, what, exc_info=True)
 
     def _check_link_for_write(self) -> None:
         """Raise if the link is down or a write on this session has failed."""

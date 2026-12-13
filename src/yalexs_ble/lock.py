@@ -48,6 +48,7 @@ from .session import (
     ResponseError,
     Session,
     YaleXSBLEError,
+    _disconnect_client,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -286,6 +287,7 @@ class Lock:
         self._disconnected = False
         self._disconnect_callback = disconnect_callback
         self._disconnected_futures: set[asyncio.Future[None]] = set()
+        self._failed_write_disconnects: set[asyncio.Task[None]] = set()
 
     def set_name(self, name: str) -> None:
         self.name = name
@@ -326,6 +328,7 @@ class Lock:
             self.name,
             self._lock,
             self._disconnected_futures,
+            self._failed_write_disconnects,
             self._internal_state_callback,
         )
         self.secure_session = SecureSession(
@@ -333,6 +336,7 @@ class Lock:
             self.name,
             self._lock,
             self._disconnected_futures,
+            self._failed_write_disconnects,
             self.key_index,
         )
         session = self.session
@@ -985,24 +989,42 @@ class Lock:
         )
 
     async def disconnect(self) -> None:
-        """Disconnect from the lock."""
+        """Disconnect from the lock; wait for any disconnect a failed write started."""
         _LOGGER.debug("%s: Disconnecting from the lock", self.name)
-        if not self.client or not self.client.is_connected:
-            return
-
-        try:
-            await self._shutdown_connection()
-        except BleakError:
-            _LOGGER.debug(
-                "%s: Failed to shutdown connection to lock", self.name, exc_info=True
-            )
-        finally:
+        # Once a failed write has started a disconnect, the answer to a second request
+        # can end the next client's link to the address.
+        if self._link_up and not self._failed_write_disconnects:
             try:
-                await self.client.disconnect()
-            except BleakError:
-                _LOGGER.debug(
-                    "%s: Failed to disconnect from lock", self.name, exc_info=True
-                )
+                try:
+                    await self._shutdown_connection()
+                finally:
+                    if not self._failed_write_disconnects:
+                        await self._request_disconnect()
+            except Exception:
+                await self._wait_for_disconnect_after_failed_write()
+                raise
+        await self._wait_for_disconnect_after_failed_write()
+
+    @property
+    def _link_up(self) -> bool:
+        """Return True if the BLE client's link is up."""
+        return bool(self.client and self.client.is_connected)
+
+    async def _request_disconnect(self) -> None:
+        """Request a disconnect, logging a BLEAK_RETRY_EXCEPTIONS error it raises."""
+        assert self.client is not None  # nosec
+        await _disconnect_client(
+            self.client, self.name, "Failed to disconnect from lock"
+        )
+
+    async def _wait_for_disconnect_after_failed_write(self) -> None:
+        """Wait for running failed-write disconnects; disconnect a link they left up."""
+        if not self._failed_write_disconnects:
+            return
+        if pending := {t for t in self._failed_write_disconnects if not t.done()}:
+            await asyncio.wait(pending)
+        if self._link_up:
+            await self._request_disconnect()
 
     async def _shutdown_connection(self) -> None:
         """Shutdown the connection."""
