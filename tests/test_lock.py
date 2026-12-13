@@ -2297,6 +2297,47 @@ async def test_a_poll_in_flight_at_a_disconnect_is_not_retried() -> None:
 
 
 @pytest.mark.asyncio
+async def test_an_uncaught_shutdown_error_waits_for_a_poll_s_failed_write_disconnect() -> (  # noqa: E501
+    None
+):
+    """An uncaught shutdown error is raised after a poll's failed-write disconnect."""
+    lock, client = await _lock_on_two_channels()
+    poll_writing = asyncio.Event()
+    poll_fails = asyncio.Event()
+    released = asyncio.Event()
+    shutdown_error = RuntimeError("shutdown fault")
+
+    async def write(char: str, _data: bytes, _response: bool) -> None:
+        if char == SECURE_WRITE_CHARACTERISTIC:
+            raise shutdown_error
+        poll_writing.set()
+        await poll_fails.wait()
+        raise BleakError("write failed")
+
+    async def disconnect() -> None:
+        await released.wait()
+        client.is_connected = False
+
+    client.disconnect.side_effect = disconnect
+    with patch.object(client, "write_gatt_char", write):
+        poll = asyncio.create_task(lock.lock_status())
+        await asyncio.wait_for(poll_writing.wait(), 1)
+        closing = asyncio.create_task(lock.disconnect())
+        await asyncio.sleep(0)
+        poll_fails.set()
+        with pytest.raises(BleakError):
+            await asyncio.wait_for(poll, 1)
+        await asyncio.wait({closing}, timeout=0.05)
+        assert not closing.done()
+        released.set()
+        with pytest.raises(RuntimeError) as raised:
+            await asyncio.wait_for(closing, 1)
+
+    assert raised.value is shutdown_error
+    client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_a_read_queued_behind_the_shutdown_is_refused() -> None:
     """A status poll started while the 0x05 write is in flight is refused unwritten."""
     lock, client = await _lock_on_two_channels()

@@ -9507,6 +9507,21 @@ async def test_a_write_failing_during_the_shutdown_sends_its_one_request() -> No
 
 
 @pytest.mark.asyncio
+async def test_a_shutdown_write_failing_during_a_failed_write_disconnect_sends_one_request() -> (  # noqa: E501
+    None
+):
+    """A shutdown write failing during a failed-write disconnect adds no request."""
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:F0:06")
+    client.next_write_error[SECURE_WRITE_CHARACTERISTIC] = _GATT_ERROR
+    closing = await _disconnect_as_a_held_poll_write_fails(lock, client)
+    await asyncio.wait_for(closing, 1)
+    await _loop_clock_moves_on(0.01)
+
+    assert proxy.log == ["connect", "disconnect request", "connected=False"]
+
+
+@pytest.mark.asyncio
 async def test_a_failed_write_disconnect_that_ends_during_the_shutdown_leaves_one_request() -> (  # noqa: E501
     None
 ):
@@ -10697,6 +10712,28 @@ async def test_a_teardown_whose_update_and_connect_overrun_ends_by_the_connect_l
     ]
     client.disconnect.assert_not_called()
     assert loop_errors == []
+
+
+@pytest.mark.asyncio
+async def test_a_lock_marked_closing_refuses_both_sessions_writes() -> None:
+    """A Lock marked closing refuses a write on either session it connected."""
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:F0:96")
+    written: list[str] = []
+    real_write = client.write_gatt_char
+
+    async def write(char: Any, data: bytes, _response: bool) -> None:
+        written.append(char.uuid)
+        await real_write(char, data, _response)
+
+    client.write_gatt_char = write  # type: ignore[method-assign]
+    lock.mark_closing()
+    with pytest.raises(DisconnectedError, match=r"^Test Lock: closing$"):
+        await lock.lock_status()
+    assert lock.secure_session is not None
+    with pytest.raises(DisconnectedError, match=r"^Test Lock: closing$"):
+        await lock.secure_session.execute(lock.secure_session.build_command(0x01), "x")
+    assert written == []
 
 
 @pytest.mark.asyncio
