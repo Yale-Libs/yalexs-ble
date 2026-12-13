@@ -1,22 +1,26 @@
 import asyncio
+import gc
 import logging
+import re
 import struct
 import time
-from collections.abc import Awaitable, Callable, Iterator, Mapping
-from contextlib import contextmanager, nullcontext
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from bleak.backends import BleakBackend
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 from bleak.exc import BleakDBusError, BleakError
-from bleak_retry_connector import BleakNotFoundError
+from bleak_retry_connector import BleakConnectionError, BleakNotFoundError
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 import yalexs_ble
+from tests.esp_proxy import EspClient, EspProxy, esp_backend, esp_connections
 from tests.helpers import (
     RTC_FRAME,
     STATUS_TYPE_BAD_ARGUMENTS,
@@ -27,6 +31,8 @@ from tests.helpers import (
 from yalexs_ble.activity_log import LogRecord
 from yalexs_ble.const import (
     ASSA_ABLOY_MFR_ID,
+    SECURE_WRITE_CHARACTERISTIC,
+    WRITE_CHARACTERISTIC,
     YALE_MFR_ID,
     AuthState,
     AutoLockMode,
@@ -48,11 +54,14 @@ from yalexs_ble.lock import ActivityLogOverrunError, Lock
 from yalexs_ble.push import (
     _AUTH_FAILURE_HISTORY,
     _LOCK_OPERATION,
+    _PENDING_CLOSES,
+    _PENDING_TEARDOWNS,
     _SECUREMODE_OPERATION,
     _UNLOCK_OPERATION,
     ACTIVITY_DRAIN_FAILURE_THRESHOLD,
     ACTIVITY_DRAIN_MAX_OVERRUNS,
     ACTIVITY_PRIME_DELAY,
+    ADV_UPDATE_COALESCE_SECONDS,
     APPLE_MFR_ID,
     AUTH_FAILURE_TO_START_REAUTH,
     AUTO_LOCK_READ_FAILURE_BACKOFF,
@@ -1694,15 +1703,11 @@ async def test_disconnect_with_timer_triggers_disconnect_when_idle() -> None:
 
 
 @pytest.mark.asyncio
-async def test_async_handle_disconnected_skips_when_connect_in_progress() -> None:
-    """Handle-disconnected returns early when a connect is in progress."""
-    push_lock = PushLock(
-        address="aa:bb:cc:dd:ee:09",
-        key="0800200c9a66",
-        key_index=1,
-        always_connected=False,
-    )
-    push_lock._name = "Test Lock"
+async def test_async_handle_disconnected_skips_cleanup_while_connect_lock_held(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Logs only the skip and does not disconnect while the connect lock is held."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:09", always_connected=False)
 
     async with push_lock._connect_lock:
         with (
@@ -1710,34 +1715,74 @@ async def test_async_handle_disconnected_skips_when_connect_in_progress() -> Non
             patch.object(
                 push_lock, "_execute_disconnect", new_callable=AsyncMock
             ) as mock_disconnect,
+            caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
         ):
             await push_lock._async_handle_disconnected(RuntimeError("boom"))
 
     mock_cancel.assert_not_called()
     mock_disconnect.assert_not_called()
+    assert caplog.record_tuples == [
+        (
+            "yalexs_ble.push",
+            logging.DEBUG,
+            "Test Lock: Connect lock held, skipping cleanup",
+        )
+    ]
 
 
 @pytest.mark.asyncio
-async def test_async_handle_disconnected_executes_disconnect_when_idle() -> None:
-    """Handle-disconnected runs full cleanup when no connect is in progress."""
-    push_lock = PushLock(
-        address="aa:bb:cc:dd:ee:0a",
-        key="0800200c9a66",
-        key_index=1,
-        always_connected=False,
-    )
-    push_lock._name = "Test Lock"
+async def test_a_failed_attempt_of_a_retried_call_logs_its_cleanup_then_disconnects(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A retried call's failed attempt logs the cleanup line, then disconnects."""
+    push_lock, lock = _keycode_push_lock()
+    lock.get_keycode = AsyncMock(side_effect=[ResponseError("bad frame"), "135790"])
+    lock.disconnect = AsyncMock()
+    lock.connect = AsyncMock()
 
     with (
-        patch.object(push_lock, "_cancel_disconnect_timer") as mock_cancel,
-        patch.object(
-            push_lock, "_execute_disconnect", new_callable=AsyncMock
-        ) as mock_disconnect,
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+        patch.object(push_lock, "_get_lock_instance", return_value=lock),
     ):
-        await push_lock._async_handle_disconnected(RuntimeError("boom"))
+        assert await push_lock.get_keycode(200) == "135790"
 
-    mock_cancel.assert_called_once()
-    mock_disconnect.assert_called_once()
+    assert (
+        "yalexs_ble.push",
+        logging.DEBUG,
+        "Test Lock: Cleaning up after bad frame",
+    ) in caplog.record_tuples
+    lock.disconnect.assert_awaited_once()
+    messages = [m for *_, m in caplog.record_tuples]
+    assert messages.index("Test Lock: Cleaning up after bad frame") < messages.index(
+        "Test Lock: Disconnecting"
+    )
+
+
+@pytest.mark.asyncio
+async def test_ensure_connected_logs_a_held_connect_lock_then_connects(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Logs at debug that the connect lock is held, then connects after its release."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:1c", always_connected=False)
+    lock = MagicMock()
+    lock.connect = AsyncMock()
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+        patch.object(push_lock, "_get_lock_instance", return_value=lock),
+    ):
+        async with push_lock._connect_lock:
+            connecting = asyncio.create_task(push_lock._ensure_connected())
+            await asyncio.sleep(0)
+            assert (
+                "yalexs_ble.push",
+                logging.DEBUG,
+                "Test Lock: Connect lock held",
+            ) in caplog.record_tuples
+            lock.connect.assert_not_awaited()
+        assert await connecting is lock
+
+    lock.connect.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1759,8 +1804,8 @@ async def test_an_unanswered_status_poll_names_its_cause_in_each_disconnect_line
     ):
         await push_lock._update()
 
-    lines = _lines_with(caplog, "Disconnected due to")
-    message = f"Test Lock: Disconnected due to {cause}, cleaning up"
+    lines = _lines_with(caplog, "Cleaning up after")
+    message = f"Test Lock: Cleaning up after {cause}"
     assert lines == [(logging.DEBUG, message)] * DEFAULT_ATTEMPTS
 
 
@@ -1768,19 +1813,29 @@ async def test_an_unanswered_status_poll_names_its_cause_in_each_disconnect_line
 async def test_a_canceled_connect_names_cancelled_error_in_its_disconnect_line(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A connect canceled with no message logs CancelledError as its cause."""
+    """A connect the stop cancels logs CancelledError as its cause."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:2b", always_connected=False)
+
+    async def stopped_connect(*_args: Any) -> None:
+        push_lock._cancel()
+        await asyncio.sleep(0)
+
     link = MagicMock(
-        connect=AsyncMock(side_effect=asyncio.CancelledError()),
+        connect=AsyncMock(side_effect=stopped_connect),
         disconnect=AsyncMock(),
     )
 
     with (
         caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
         patch.object(push_lock, "_get_lock_instance", return_value=link),
-        pytest.raises(asyncio.CancelledError),
+        pytest.raises(
+            NotRunningError, match="Connect not possible because not running"
+        ),
     ):
         await push_lock._ensure_connected()
+
+    if teardowns := _PENDING_TEARDOWNS.pending("aa:bb:cc:dd:ee:2b"):
+        await asyncio.wait(teardowns, timeout=1)
 
     assert (
         "yalexs_ble.push",
@@ -2423,12 +2478,12 @@ async def test_set_auto_lock_write_resets_read_backoff() -> None:
 
 
 def _named_push_lock(
-    address: str, *, always_connected: bool, **kwargs: Any
+    address: str, *, always_connected: bool, key: str = "0800200c9a66", **kwargs: Any
 ) -> PushLock:
-    """A named PushLock with the canonical test key and slot."""
+    """A named PushLock with the canonical test slot and the given or canonical key."""
     push_lock = PushLock(
         address=address,
-        key="0800200c9a66",
+        key=key,
         key_index=1,
         always_connected=always_connected,
         **kwargs,
@@ -5012,6 +5067,16 @@ async def test_a_raising_callback_is_logged_and_the_drain_goes_on(
     assert "Reading lock activity failed" not in caplog.text
 
 
+async def _loop_clock_moves_on(seconds: float) -> None:
+    """Run every event loop timer due within seconds from now, with no real wait."""
+    loop = asyncio.get_running_loop()
+    passed = asyncio.Event()
+    loop.call_later(seconds, passed.set)
+    real_time = loop.time
+    with patch.object(loop, "time", lambda: real_time() + seconds):
+        await asyncio.wait_for(passed.wait(), 1)
+
+
 @pytest.mark.asyncio
 async def test_a_drain_that_stops_early_leaves_the_rest_of_the_backlog() -> None:
     """The next drain flags the records the count still holds."""
@@ -7042,11 +7107,17 @@ def _lock_on_a_real_session(push_lock: PushLock) -> tuple[Lock, Session, MagicMo
 
     Built as the push lock builds it, so every hook it wires is live.
     """
-    push_lock._ble_device = MagicMock()
+    push_lock._ble_device = MagicMock(address=push_lock.address)
     lock = push_lock._get_lock_instance()
     client = connected_client()
     session = Session(
-        client, push_lock.name, asyncio.Lock(), set(), lock._internal_state_callback
+        client,
+        push_lock.name,
+        asyncio.Lock(),
+        set(),
+        lock._failed_write_disconnects,
+        lock._closing,
+        lock._internal_state_callback,
     )
     session.cipher_encrypt = Cipher(
         algorithms.AES(bytes(16)),
@@ -9466,6 +9537,75 @@ async def test_push_answers_without_lock_state_publish_no_state(
     assert "Unknown state" not in caplog.text
 
 
+def _never_started(address: str, **kwargs: Any) -> PushLock:
+    """A PushLock never started, connecting on demand, with a BLEDevice."""
+    return _on_a_device(_named_push_lock(address, always_connected=False, **kwargs))
+
+
+def _running_with_lock_info(address: str, *, always_connected: bool = True) -> PushLock:
+    """A running PushLock with lock info and a BLEDevice at its address."""
+    push_lock = _backoff_lock(address, always_connected=always_connected)
+    push_lock._lock_info = TEST_LOCK_INFO
+    return _on_a_device(push_lock)
+
+
+async def _started_on_a_real_lock(
+    address: str, disconnect: Callable[[], Awaitable[None]]
+) -> PushLock:
+    """A started PushLock whose real Lock has a mock BLE client running disconnect."""
+    push_lock = _named_push_lock(address, always_connected=False)
+    await _start(push_lock)
+    lock = _real_decoder(push_lock)
+    lock.client = MagicMock(
+        is_connected=True, disconnect=AsyncMock(side_effect=disconnect)
+    )
+    push_lock._client = lock
+    return push_lock
+
+
+async def _stopped_in_its_disconnect(
+    address: str, events: list[str], error: Exception | None = None
+) -> tuple[PushLock, asyncio.Event]:
+    """A stopped PushLock whose teardown is in its disconnect until the event is set.
+
+    If error is given, the disconnect raises it.
+    """
+    closing = asyncio.Event()
+    disconnecting = asyncio.Event()
+
+    async def disconnect() -> None:
+        disconnecting.set()
+        await closing.wait()
+        if error is None:
+            events.append("disconnected")
+        else:
+            events.append("disconnect raised")
+            raise error
+
+    stopped = await _started_on_a_real_lock(address, disconnect)
+    stopped._cancel()
+    await asyncio.wait_for(disconnecting.wait(), 1)
+    return stopped, closing
+
+
+async def _start_and_record(call: Awaitable[None], events: list[str]) -> None:
+    """Await a start() or validate() call, then append "started" to events."""
+    await call
+    events.append("started")
+
+
+def _link_held_in_connect() -> tuple[MagicMock, asyncio.Event]:
+    """A mock Lock whose connect sets the event and never returns."""
+    connecting = asyncio.Event()
+
+    async def connect(_max_attempts: int) -> None:
+        await _held(connecting)
+
+    link = MagicMock(spec=Lock, is_connected=False)
+    link.connect = AsyncMock(side_effect=connect)
+    return link, connecting
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("method", "args", "sent", "answer", "returned"),
@@ -9535,6 +9675,2218 @@ async def test_the_cycle_after_a_command_that_moves_no_motor_writes_no_command(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("stopped_address", "restarted"),
+    [
+        ("AA:BB:CC:DD:EE:D2", "AA:BB:CC:DD:EE:D2"),
+        ("AA:BB:CC:DD:EE:D2", "aa:bb:cc:dd:ee:d2"),
+        ("aa:bb:cc:dd:ee:d2", "AA:BB:CC:DD:EE:D2"),
+        ("AA:BB:CC:DD:EE:D2", None),
+    ],
+    ids=[
+        "another-instance",
+        "another-instance-lower-case",
+        "a-stopped-instance-lower-case",
+        "the-same-instance",
+    ],
+)
+async def test_start_waits_for_the_disconnect_of_the_last_stop(
+    caplog: pytest.LogCaptureFixture, stopped_address: str, restarted: str | None
+) -> None:
+    """start() returns once its address's teardown ends, before the first connect."""
+    events: list[str] = []
+    stopped, closing = await _stopped_in_its_disconnect(stopped_address, events)
+    started = (
+        stopped
+        if restarted is None
+        else _named_push_lock(restarted, always_connected=False)
+    )
+    link = _first_link(started, lambda: events.append("connected"))
+
+    with (
+        patch.object(started, "_get_lock_instance", return_value=link),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+    ):
+        starting = asyncio.create_task(
+            _start_and_record(_start_on_a_known_device(started), events)
+        )
+        await asyncio.sleep(0)
+        closing.set()
+        await starting
+        await _loop_clock_moves_on(ADV_UPDATE_COALESCE_SECONDS)
+        await started.wait_for_first_update(1)
+
+    assert events == ["disconnected", "started", "connected"]
+    assert (
+        "yalexs_ble.push",
+        logging.DEBUG,
+        "Test Lock: Waiting for the running teardowns of the address",
+    ) in caplog.record_tuples
+
+
+@pytest.mark.asyncio
+async def test_validate_connects_after_the_disconnect_of_the_last_stop(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """validate() on a new lock connects once its address's teardown ends."""
+    address = "AA:BB:CC:DD:EE:EE"
+    events: list[str] = []
+    _stopped, closing = await _stopped_in_its_disconnect(address, events)
+    validated = _never_started(address)
+    link = _first_link(validated, lambda: events.append("connected"))
+
+    with (
+        patch.object(validated, "_get_lock_instance", return_value=link),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+    ):
+        validating = asyncio.create_task(validated.validate())
+        await asyncio.sleep(0)
+        closing.set()
+        await validating
+
+    assert events == ["disconnected", "connected"]
+    assert (
+        "yalexs_ble.push",
+        logging.DEBUG,
+        "Test Lock: Waiting for the running teardowns of the address",
+    ) in caplog.record_tuples
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stopped_address",
+    [None, "AA:BB:CC:DD:EE:D4"],
+    ids=["no-stop", "a-stop-of-another-address"],
+)
+async def test_start_does_not_wait_without_a_stop_of_its_address(
+    stopped_address: str | None,
+) -> None:
+    """start() does not wait when no teardown of its address is running."""
+    events: list[str] = []
+    if stopped_address is not None:
+        stopped, closing = await _stopped_in_its_disconnect(stopped_address, events)
+    push_lock = _named_push_lock("AA:BB:CC:DD:EE:D3", always_connected=False)
+
+    await asyncio.wait_for(_start_on_a_known_device(push_lock), 1)
+
+    assert _update_scheduled(push_lock)
+    assert events == []
+    if stopped_address is not None:
+        closing.set()
+        await asyncio.gather(*stopped._background_tasks)
+
+
+@pytest.mark.asyncio
+async def test_after_two_stops_of_one_address_start_waits_for_both_teardowns() -> None:
+    """Of two stops of one address, start() waits for both stops' teardowns."""
+    address = "AA:BB:CC:DD:EE:D5"
+    events: list[str] = []
+    closing = {"first": asyncio.Event(), "second": asyncio.Event()}
+
+    def disconnect(name: str) -> Callable[[], Awaitable[None]]:
+        async def _disconnect() -> None:
+            await closing[name].wait()
+            events.append(f"{name} disconnected")
+
+        return _disconnect
+
+    first = await _started_on_a_real_lock(address, disconnect("first"))
+    second = await _started_on_a_real_lock(address, disconnect("second"))
+    first._cancel()
+    second._cancel()
+    started = _named_push_lock(address, always_connected=False)
+
+    starting = asyncio.create_task(_start_and_record(_start(started), events))
+    await asyncio.sleep(0)
+    closing["second"].set()
+    await asyncio.wait({starting}, timeout=0.05)
+    closing["first"].set()
+    await starting
+
+    assert events == ["second disconnected", "first disconnected", "started"]
+    assert _PENDING_TEARDOWNS.pending(address) == set()
+
+
+@pytest.mark.asyncio
+async def test_a_start_cancelled_while_it_waits_leaves_the_teardown_to_finish() -> None:
+    """A start() canceled while it waits leaves the teardown to finish."""
+    address = "AA:BB:CC:DD:EE:D6"
+    events: list[str] = []
+    stopped, closing = await _stopped_in_its_disconnect(address, events)
+    (teardown,) = stopped._background_tasks
+    starting = asyncio.create_task(
+        _start(_named_push_lock(address, always_connected=False))
+    )
+    await asyncio.sleep(0)
+
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    closing.set()
+    await asyncio.wait_for(asyncio.wait({teardown}), 1)
+
+    assert events == ["disconnected"]
+
+
+@pytest.mark.asyncio
+async def test_start_goes_on_after_a_teardown_whose_disconnect_failed(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """start() goes on after a teardown whose disconnect raised."""
+    address = "AA:BB:CC:DD:EE:D7"
+    events: list[str] = []
+    _stopped, closing = await _stopped_in_its_disconnect(
+        address, events, RuntimeError("backend fault")
+    )
+    started = _named_push_lock(address, always_connected=False)
+    link = _first_link(started, lambda: events.append("connected"))
+
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"):
+        starting = asyncio.create_task(_start_and_record(_start(started), events))
+        await asyncio.sleep(0)
+        closing.set()
+        await starting
+        with patch.object(started, "_get_lock_instance", return_value=link):
+            await started._ensure_connected()
+
+    assert events == ["disconnect raised", "started", "connected"]
+    assert _logged_failures(caplog, "Test Lock: Disconnect raised") == [
+        (logging.INFO, RuntimeError)
+    ]
+
+
+def _records_above_debug(
+    caplog: pytest.LogCaptureFixture,
+) -> list[tuple[str, int, str, bool]]:
+    """Each yalexs_ble record above DEBUG: logger, level, message, has a traceback."""
+    return [
+        (r.name, r.levelno, r.getMessage(), r.exc_info is not None)
+        for r in caplog.records
+        if r.name.startswith("yalexs_ble") and r.levelno > logging.DEBUG
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_restart_after_a_stop_during_a_connect_keeps_the_next_link() -> None:
+    """A lock stopped mid-connect and restarted keeps the link its lock() connects."""
+    push_lock = _running_with_lock_info("AA:BB:CC:DD:EE:D8")
+    push_lock._lock_state = _known_state(LockStatus.UNLOCKED)
+    events: list[str] = []
+    closing = asyncio.Event()
+    old, connecting = _link_held_in_connect()
+
+    async def close_old() -> None:
+        await closing.wait()
+        events.append("old closed")
+
+    old.disconnect = AsyncMock(side_effect=close_old)
+    new = MagicMock(spec=Lock, is_connected=True)
+    new.connect = AsyncMock(side_effect=lambda _max_attempts: events.append("connect"))
+
+    async def force_lock(
+        write_success_callback: Callable[[], None],
+        result_callback: Callable[[bool], None],
+    ) -> None:
+        write_success_callback()
+        result_callback(True)
+
+    new.force_lock = force_lock
+
+    async def restart_and_lock() -> None:
+        await _start_on_a_known_device(push_lock)
+        await push_lock.lock()
+
+    with patch.object(push_lock, "_get_lock_instance", side_effect=[old, new]):
+        push_lock._deferred_update()
+        await asyncio.wait_for(connecting.wait(), 1)
+        push_lock._cancel()
+        restarting = asyncio.create_task(restart_and_lock())
+        for _ in range(3):
+            await asyncio.sleep(0)
+        closing.set()
+        await restarting
+
+    assert push_lock.lock_status is LockStatus.LOCKED
+    assert events == ["old closed", "connect"]
+    new.disconnect.assert_not_awaited()
+    old.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_restart_during_the_first_update_gets_its_own_first_update() -> None:
+    """A lock restarted during its first update gets the restart's own first update."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EE:DD", always_connected=False)
+    old, connecting = _link_held_in_connect()
+    new = _first_link(push_lock, lambda: None)
+
+    with patch.object(push_lock, "_get_lock_instance", side_effect=[old, new]):
+        await _start_on_a_known_device(push_lock)
+        first_wait = asyncio.create_task(push_lock.wait_for_first_update(5))
+        await _loop_clock_moves_on(ADV_UPDATE_COALESCE_SECONDS)
+        await asyncio.wait_for(connecting.wait(), 1)
+        push_lock._cancel()
+        await _start_on_a_known_device(push_lock)
+        await _loop_clock_moves_on(ADV_UPDATE_COALESCE_SECONDS)
+        await push_lock.wait_for_first_update(1)
+
+    new.connect.assert_awaited_once()
+    with pytest.raises(NotRunningError, match="stopped before the first update"):
+        await first_wait
+
+
+@pytest.mark.asyncio
+async def test_start_waits_for_the_disconnect_a_stopped_status_poll_write_started() -> (
+    None
+):
+    """start() waits for the disconnect the canceled status poll's write started."""
+    address = "AA:BB:CC:DD:EE:D9"
+    events: list[str] = []
+    writing = asyncio.Event()
+    closing = asyncio.Event()
+    stopped = _named_push_lock(address, always_connected=False)
+    lock, _, client = _lock_on_a_real_session(stopped)
+    stopped._client = lock
+    _on_a_device(stopped)
+
+    async def write(_char: object, _command: bytearray, _response: bool) -> None:
+        await _held(writing)
+
+    async def disconnect() -> None:
+        if not client.is_connected:
+            return
+        client.is_connected = False
+        await closing.wait()
+        events.append("disconnected")
+
+    async def poll() -> None:
+        await lock.lock_status()
+
+    client.write_gatt_char = AsyncMock(side_effect=write)
+    client.disconnect = AsyncMock(side_effect=disconnect)
+    stopped._update_task = asyncio.create_task(poll())
+    await asyncio.wait_for(writing.wait(), 1)
+    stopped._cancel()
+    started = _named_push_lock(address, always_connected=False)
+
+    starting = asyncio.create_task(_start_and_record(_start(started), events))
+    await asyncio.wait({starting}, timeout=0.05)
+    closing.set()
+    await starting
+
+    assert events == ["disconnected", "started"]
+
+
+@pytest.mark.asyncio
+async def test_no_keep_alive_runs_after_a_stop(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The keep-alive timer armed before a stop does not fire after it."""
+    push_lock = _connected_always_on_lock("AA:BB:CC:DD:EE:DB")
+    push_lock._client = MagicMock(spec=Lock, is_connected=True)
+    push_lock._schedule_next_keep_alive(0)
+
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"):
+        push_lock._cancel()
+        await asyncio.gather(*push_lock._background_tasks)
+        await asyncio.sleep(0)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert "Test Lock: Executing forced disconnect: stopping" in messages
+    assert "Test Lock: Executing keep alive" not in messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [None, AuthError("Authentication error: key or slot (key index) is incorrect")],
+    ids=["answered", "raised-after-the-connect"],
+)
+async def test_validate_disconnects_its_client_before_it_returns(
+    error: Exception | None,
+) -> None:
+    """validate() returns or raises with its link closed and no disconnect timer."""
+    address = "AA:BB:CC:DD:EE:DC"
+    push_lock = _never_started(address)
+    link = _first_link(push_lock, lambda: None)
+    if error is not None:
+        link.lock_info = AsyncMock(side_effect=error)
+
+    with (
+        patch.object(push_lock, "_get_lock_instance", return_value=link),
+        patch("yalexs_ble.push.asyncio.sleep", AsyncMock()),
+        pytest.raises(DisconnectedError) if error is not None else nullcontext(),
+    ):
+        await push_lock.validate()
+
+    link.connect.assert_awaited_once()
+    link.disconnect.assert_awaited_once()
+    assert push_lock._disconnect_timer is None
+    _AUTH_FAILURE_HISTORY.auth_success(address)
+
+
+_GATT_ERROR = BleakError("Bluetooth GATT Error handle=18 error=2 description=Error")
+_GATT_ERROR_133 = BleakError(
+    "Bluetooth GATT Error handle=18 error=133 description=Error"
+)
+
+
+async def _running_on_the_proxy(address: str) -> PushLock:
+    """A running, always-connected lock.
+
+    Its first update connected through the caller's esp_backend().
+    """
+    push_lock = _running_with_lock_info(address)
+    await push_lock._update()
+    return push_lock
+
+
+def _start_a_close(push_lock: PushLock) -> asyncio.Task[None]:
+    """Stop counting push_lock as running and start its _execute_disconnect()."""
+    push_lock._running = False
+    return asyncio.create_task(push_lock._execute_disconnect())
+
+
+async def _release_once_it_waits(
+    proxy: EspProxy, released: asyncio.Event, task: asyncio.Task[Any]
+) -> None:
+    """Give task 0.05 s, log "released" to proxy, set released, then await task."""
+    await asyncio.wait({task}, timeout=0.05)
+    proxy.log.append("released")
+    released.set()
+    await asyncio.wait_for(task, 1)
+
+
+async def _lock_on_the_proxy(proxy: EspProxy, address: str) -> tuple[Lock, EspClient]:
+    """A Lock connected through proxy, and its client."""
+    push_lock = _never_started(address)
+    lock = push_lock._get_lock_instance()
+    with esp_backend(proxy):
+        await lock.connect()
+    return lock, proxy.clients[0]
+
+
+def _failures_above_debug(
+    caplog: pytest.LogCaptureFixture,
+) -> list[tuple[str, int, str]]:
+    """The yalexs_ble records above DEBUG that hold a traceback."""
+    return [
+        (r.name, r.levelno, r.getMessage())
+        for r in caplog.records
+        if r.name.startswith("yalexs_ble") and r.levelno > logging.DEBUG and r.exc_info
+    ]
+
+
+def _logged_failures(
+    caplog: pytest.LogCaptureFixture, message: str
+) -> list[tuple[int, type]]:
+    """The level and error type of each record with message."""
+    return [(level, type(error)) for level, error in _logged_errors(caplog, message)]
+
+
+def _logged_errors(
+    caplog: pytest.LogCaptureFixture, message: str
+) -> list[tuple[int, BaseException | None]]:
+    """The level and error of each record with message."""
+    return [
+        (r.levelno, r.exc_info[1]) for r in caplog.records if r.getMessage() == message
+    ]
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The messages of the records at WARNING or above."""
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+def _deadline_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The messages of the WARNING records saying a close passed its deadline."""
+    return [m for m in _warnings(caplog) if "The close did not end" in m]
+
+
+def _close_ends(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
+    """The level and message of each record starting "Test Lock: Disconnect "."""
+    return [
+        (r.levelno, r.getMessage())
+        for r in caplog.records
+        if r.getMessage().startswith("Test Lock: Disconnect ")
+    ]
+
+
+_DISCONNECT_RAISED = ("yalexs_ble.push", logging.INFO, "Test Lock: Disconnect raised")
+_FAILED_WRITE_DISCONNECT_RAISED = (
+    "yalexs_ble.session",
+    logging.INFO,
+    "Test Lock: Disconnect after a failed write raised",
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [_GATT_ERROR, _GATT_ERROR_133], ids=["no-backoff", "backoff"]
+)
+async def test_a_failed_write_sends_one_disconnect_before_the_retry_connects(
+    error: BleakError,
+) -> None:
+    """A write that fails with the link up ends it with one disconnect request."""
+    proxy = EspProxy()
+    with esp_backend(proxy):
+        push_lock = await _running_on_the_proxy("AA:BB:CC:DD:EE:E2")
+        proxy.clients[0].next_write_error[WRITE_CHARACTERISTIC] = error
+        with patch("yalexs_ble.push.asyncio.sleep", new=AsyncMock()):
+            await push_lock._update()
+
+    assert proxy.log == ["connect", "disconnect request", "connected=False", "connect"]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_connects_again_after_a_known_cleanup_disconnect_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A retry connects again after an unanswered poll and a timed-out disconnect."""
+    proxy = EspProxy()
+    with esp_backend(proxy):
+        push_lock = await _running_on_the_proxy("AA:BB:CC:DD:EF:06")
+        first = proxy.clients[0]
+        real_write = first.write_gatt_char
+
+        async def write(char: Any, data: bytes, response: bool) -> None:
+            if (
+                data[0x01] == Commands.GETSTATUS.value
+                and data[0x04] == StatusType.LOCK_ONLY.value
+            ):
+                return
+            await real_write(char, data, response)
+
+        with (
+            patch.object(first, "write_gatt_char", write),
+            patch.object(first, "disconnect", side_effect=TimeoutError),
+            patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
+            caplog.at_level(logging.DEBUG, logger="yalexs_ble"),
+        ):
+            await push_lock._update()
+
+    assert proxy.log == ["connect", "the lock ends the link", "connect"]
+    assert push_lock.is_connected
+    assert "Test Lock: Disconnecting after a failed write" not in [
+        r.getMessage() for r in caplog.records
+    ]
+    assert _logged_failures(caplog, "Test Lock: Failed to disconnect from lock") == [
+        (logging.DEBUG, TimeoutError)
+    ]
+    assert _failures_above_debug(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_a_timed_disconnect_whose_request_times_out_logs_no_task_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The idle timer's disconnect logs a request that times out at DEBUG only."""
+    address = "AA:BB:CC:DD:EF:08"
+    proxy = EspProxy()
+    push_lock = _never_started_with_lock_info(address)
+    with esp_backend(proxy):
+        await push_lock._update()
+
+    with (
+        patch.object(proxy.clients[0], "disconnect", side_effect=TimeoutError),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble"),
+    ):
+        push_lock._disconnect_with_timer(DISCONNECT_DELAY)
+        await asyncio.gather(*push_lock._background_tasks)
+        await asyncio.sleep(0)
+
+    assert push_lock._client is None
+    assert push_lock._disconnect_timer is None
+    assert _logged_failures(caplog, "Test Lock: Failed to disconnect from lock") == [
+        (logging.DEBUG, TimeoutError)
+    ]
+    assert _failures_above_debug(caplog) == []
+
+
+async def _status_poll_held_in_its_write(
+    lock: Lock, client: EspClient, failing: asyncio.Event
+) -> asyncio.Task[LockStatus]:
+    """Start a status poll whose write fails with _GATT_ERROR once failing is set."""
+    real_write = client.write_gatt_char
+    writing = asyncio.Event()
+
+    async def write(char: Any, data: bytes, _response: bool) -> None:
+        if char.uuid != WRITE_CHARACTERISTIC:
+            await real_write(char, data, _response)
+            return
+        writing.set()
+        await failing.wait()
+        raise _GATT_ERROR
+
+    client.write_gatt_char = write  # type: ignore[method-assign]
+    polling = asyncio.create_task(lock.lock_status())
+    await asyncio.wait_for(writing.wait(), 1)
+    return polling
+
+
+async def _disconnect_as_a_held_poll_write_fails(
+    lock: Lock, client: EspClient
+) -> asyncio.Task[None]:
+    """Start a status poll and lock.disconnect(), then fail the poll's held write."""
+    failing = asyncio.Event()
+    polling = await _status_poll_held_in_its_write(lock, client, failing)
+    closing = asyncio.create_task(lock.disconnect())
+    # Lets Lock.disconnect() pass its entry check before the write fails.
+    await asyncio.sleep(0)
+    failing.set()
+    with pytest.raises(BleakError):
+        await polling
+    return closing
+
+
+async def _shutdown_write_raises(
+    _lock: Lock, client: EspClient, error: Exception
+) -> None:
+    """Make the shutdown write raise error."""
+    client.next_write_error[SECURE_WRITE_CHARACTERISTIC] = error
+
+
+async def _request_raises(lock: Lock, client: EspClient, error: Exception) -> None:
+    """Make the disconnect request fail a poll begun before it, then raise error."""
+    lock.is_secure = False
+    failing = asyncio.Event()
+    polling = await _status_poll_held_in_its_write(lock, client, failing)
+    real_disconnect = client.disconnect
+    calls = 0
+
+    async def disconnect() -> None:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            await real_disconnect()
+            return
+        failing.set()
+        with pytest.raises(BleakError):
+            await polling
+        raise error
+
+    client.disconnect = disconnect  # type: ignore[method-assign]
+
+
+_ONE_REQUEST_THEN_START = [
+    "connect",
+    "disconnect request",
+    "connected=False",
+    "started",
+    "connect",
+]
+
+
+async def _shutdown_write_raises_and_the_request_times_out(
+    _lock: Lock, client: EspClient, error: Exception
+) -> None:
+    """Make the shutdown write raise error and the disconnect request time out
+    with the link up.
+    """
+    client.next_write_error[SECURE_WRITE_CHARACTERISTIC] = error
+    real_disconnect = client.disconnect
+    calls = 0
+
+    async def disconnect() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            client.proxy.log.append("disconnect request timed out")
+            raise TimeoutError
+        await real_disconnect()
+
+    client.disconnect = disconnect  # type: ignore[method-assign]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arrange", "error", "raised", "log"),
+    [
+        (_shutdown_write_raises, _GATT_ERROR_133, False, _ONE_REQUEST_THEN_START),
+        (
+            _shutdown_write_raises,
+            BrokenPipeError("pipe"),
+            False,
+            _ONE_REQUEST_THEN_START,
+        ),
+        (
+            _shutdown_write_raises,
+            AttributeError("no attribute"),
+            False,
+            _ONE_REQUEST_THEN_START,
+        ),
+        (
+            _shutdown_write_raises,
+            RuntimeError("backend fault"),
+            True,
+            _ONE_REQUEST_THEN_START,
+        ),
+        (_request_raises, TimeoutError(), False, _ONE_REQUEST_THEN_START),
+        (_request_raises, RuntimeError("backend fault"), True, _ONE_REQUEST_THEN_START),
+        (
+            _shutdown_write_raises_and_the_request_times_out,
+            BrokenPipeError("pipe"),
+            False,
+            ["connect", "disconnect request timed out", "started", "connect"],
+        ),
+    ],
+    ids=[
+        "bleak-error",
+        "broken-pipe",
+        "attribute-error",
+        "shutdown-runtime-error",
+        "request-timeout",
+        "request-runtime-error",
+        "request-timeout-link-up",
+    ],
+)
+async def test_a_stop_whose_disconnect_fails_sends_one_request_before_the_next_start(
+    caplog: pytest.LogCaptureFixture,
+    arrange: Callable[[Lock, EspClient, Exception], Awaitable[None]],
+    error: Exception,
+    raised: bool,
+    log: list[str],
+) -> None:
+    """A stop whose shutdown or request fails sends one request before a restart."""
+    address = "AA:BB:CC:DD:EE:E3"
+    proxy = EspProxy()
+    started = _never_started_with_lock_info(address)
+    with (
+        esp_backend(proxy),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+    ):
+        stopped = await _running_on_the_proxy(address)
+        assert stopped._client is not None
+        await arrange(stopped._client, proxy.clients[0], error)
+        stopped._cancel()
+        await asyncio.wait_for(_start(started), 1)
+        proxy.log.append("started")
+        await started._update()
+        await _loop_clock_moves_on(0.01)
+
+    assert proxy.log == log
+    assert started.is_connected
+    assert _logged_errors(caplog, "Test Lock: Disconnect raised") == (
+        [(logging.INFO, error)] if raised else []
+    )
+    assert _close_ends(caplog) == [(logging.DEBUG, "Test Lock: Disconnect ended")] + (
+        [(logging.INFO, "Test Lock: Disconnect raised")] if raised else []
+    )
+    assert [r for r in caplog.records if r.levelno > logging.INFO and r.exc_info] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "ended"),
+    [
+        (BleakError("changed connection status"), "changed connection status"),
+        (DisconnectedError("gone"), "gone"),
+        (TimeoutError(), "TimeoutError"),
+    ],
+    ids=["bleak-error", "disconnected-error", "timeout"],
+)
+async def test_a_shutdown_write_that_raises_sends_one_request(
+    caplog: pytest.LogCaptureFixture, error: Exception, ended: str
+) -> None:
+    """A shutdown write that raises does not start a failed-write disconnect.
+
+    The link is up when the write raises. Lock.disconnect() sends one request.
+    """
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:F0:01")
+    client.next_write_error[SECURE_WRITE_CHARACTERISTIC] = error
+
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble"):
+        await lock.disconnect()
+
+    assert lock._failed_write_disconnects == set()
+    assert proxy.log == ["connect", "disconnect request", "connected=False"]
+    messages = [
+        r.getMessage() for r in caplog.records if r.name.startswith("yalexs_ble")
+    ]
+    assert f"Test Lock: Shutdown write ended: {ended}" in messages
+    assert [
+        m
+        for m in messages
+        if "Failed" in m or "Disconnecting after a failed write" in m
+    ] == []
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_write_past_the_response_timeout_ends_at_the_stack_s_timeout(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A shutdown write held past RESPONSE_TIMEOUT ends at the stack's TimeoutError.
+
+    The write does not start a failed-write disconnect, and the close sends one request.
+    """
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:F0:02")
+    writing = asyncio.Event()
+    timed_out = asyncio.Event()
+
+    async def held_write(_char: Any, _data: bytes, _response: bool) -> None:
+        writing.set()
+        await timed_out.wait()
+        raise TimeoutError
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.lock"),
+        patch.object(client, "write_gatt_char", held_write),
+    ):
+        closing = asyncio.create_task(lock.disconnect())
+        await asyncio.wait_for(writing.wait(), 1)
+        await _loop_clock_moves_on(yalexs_ble.session.RESPONSE_TIMEOUT + 1.0)
+        await asyncio.wait({closing}, timeout=0.05)
+        assert not closing.done()
+        timed_out.set()
+        await asyncio.wait_for(closing, 1)
+
+    assert lock._failed_write_disconnects == set()
+    assert proxy.log == ["connect", "disconnect request", "connected=False"]
+    assert (
+        "yalexs_ble.lock",
+        logging.DEBUG,
+        "Test Lock: Shutdown write ended: TimeoutError",
+    ) in caplog.record_tuples
+
+
+@pytest.mark.asyncio
+async def test_a_write_failing_during_the_shutdown_sends_its_one_request() -> None:
+    """A command write that fails while the shutdown waits sends the only request.
+
+    Lock.disconnect() waits for that write's disconnect instead of sending its own.
+    """
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:F0:04")
+    held = asyncio.Event()
+    client.hold_after_answer = held
+    closing = await _disconnect_as_a_held_poll_write_fails(lock, client)
+    closing.add_done_callback(lambda _: proxy.log.append("returned"))
+    await _release_once_it_waits(proxy, held, closing)
+
+    assert proxy.log == [
+        "connect",
+        "disconnect request",
+        "the lock ends the link",
+        "connected=False",
+        "released",
+        "returned",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_write_failing_during_a_failed_write_disconnect_sends_one_request() -> (  # noqa: E501
+    None
+):
+    """A shutdown write failing during a failed-write disconnect adds no request."""
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:F0:06")
+    client.next_write_error[SECURE_WRITE_CHARACTERISTIC] = _GATT_ERROR
+    closing = await _disconnect_as_a_held_poll_write_fails(lock, client)
+    await asyncio.wait_for(closing, 1)
+    await _loop_clock_moves_on(0.01)
+
+    assert proxy.log == ["connect", "disconnect request", "connected=False"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_disconnect_that_ends_during_the_shutdown_leaves_one_request() -> (  # noqa: E501
+    None
+):
+    """A failed-write disconnect that ends while the shutdown waits is the only request.
+
+    Lock.disconnect() does not send a request of its own after that disconnect ends.
+    """
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:F0:05")
+    closing = await _disconnect_as_a_held_poll_write_fails(lock, client)
+    await asyncio.wait_for(closing, 1)
+    await _loop_clock_moves_on(0.01)
+
+    assert lock._failed_write_disconnects
+    assert proxy.log == [
+        "connect",
+        "disconnect request",
+        "the lock ends the link",
+        "connected=False",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_interrupting_the_shutdown_write_sends_one_request() -> None:
+    """A disconnect callback during the shutdown write sends one request.
+
+    The client still reads connected, and the write does not start a failed-write
+    disconnect.
+    """
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:F0:03")
+    writing = asyncio.Event()
+
+    async def held_write(_char: Any, _data: bytes, _response: bool) -> None:
+        await _held(writing)
+
+    with patch.object(client, "write_gatt_char", held_write):
+        closing = asyncio.create_task(lock.disconnect())
+        await asyncio.wait_for(writing.wait(), 1)
+        assert client.is_connected
+        lock.disconnected()
+        await asyncio.wait_for(closing, 1)
+
+    assert lock._failed_write_disconnects == set()
+    assert proxy.log == ["connect", "disconnect request", "connected=False"]
+
+
+@pytest.mark.asyncio
+async def test_a_first_update_whose_retry_connects_logs_nothing_above_debug(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A first update whose retry connects after a failed connect logs only debug."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EE:DE", always_connected=False)
+    device = BLEDevice(push_lock.address, "Test Lock", None)
+    push_lock.set_ble_device(device)
+    failing = push_lock._get_lock_instance()
+    link = _auto_lock_update_lock(push_lock, AsyncMock())
+    link.lock_info = AsyncMock(return_value=TEST_LOCK_INFO)
+    link.disconnect = AsyncMock()
+    error = BleakConnectionError("Failed to connect after 1 attempt(s): Disconnected")
+    establish = AsyncMock(side_effect=error)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble"),
+        patch("yalexs_ble.lock.establish_connection", establish),
+        patch.object(push_lock, "_get_lock_instance", side_effect=[failing, link]),
+        patch("yalexs_ble.push.get_device", AsyncMock(return_value=device)),
+    ):
+        cancel = await push_lock.start()
+        await push_lock.wait_for_first_update(1)
+    cancel()
+    await asyncio.gather(*push_lock._background_tasks)
+
+    establish.assert_awaited_once()
+    assert establish.await_args_list[0].kwargs["max_attempts"] == 1
+    link.connect.assert_awaited_once()
+    link.disconnect.assert_awaited_once()
+    assert (
+        "yalexs_ble.lock",
+        logging.DEBUG,
+        f"Test Lock: Failed to connect to the lock: {error}",
+    ) in caplog.record_tuples
+    assert _records_above_debug(caplog) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failed_write", "log"),
+    [
+        (
+            "running",
+            [
+                "connect",
+                "disconnect request",
+                "connected=False",
+                "released",
+                "returned",
+            ],
+        ),
+        (
+            None,
+            [
+                "connect",
+                "the lock ends the link",
+                "disconnect request",
+                "connected=False",
+                "released",
+                "returned",
+            ],
+        ),
+        (
+            "ended",
+            [
+                "connect",
+                "disconnect request",
+                "connected=False",
+                "returned",
+                "released",
+            ],
+        ),
+    ],
+    ids=[
+        "failed-write-disconnect",
+        "no-failed-write-disconnect",
+        "failed-write-disconnect-ended",
+    ],
+)
+async def test_disconnect_of_a_down_link_sends_one_request_per_link(
+    failed_write: str | None, log: list[str]
+) -> None:
+    """Lock.disconnect() of a down link sends one request per link.
+
+    It waits for a request still running.
+    """
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:EE:E4")
+    held = asyncio.Event()
+    if failed_write != "ended":
+        client.hold_after_answer = held
+    if failed_write:
+        client.next_write_error[WRITE_CHARACTERISTIC] = _GATT_ERROR
+        with pytest.raises(BleakError):
+            await lock.lock_status()
+        await asyncio.wait_for(client.down.wait(), 1)
+        if failed_write == "ended":
+            await asyncio.wait(lock._failed_write_disconnects, timeout=1)
+    else:
+        proxy.send_connected_false("the lock ends the link")
+
+    closing = asyncio.create_task(lock.disconnect())
+    closing.add_done_callback(lambda _: proxy.log.append("returned"))
+    await asyncio.wait({closing}, timeout=0.05)
+    proxy.log.append("released")
+    held.set()
+    await closing
+
+    assert proxy.log == log
+
+
+@pytest.mark.asyncio
+async def test_a_raising_failed_write_disconnect_is_followed_by_one_call_at_the_drop() -> (  # noqa: E501
+    None
+):
+    """A failed-write disconnect that raises on BlueZ is followed at the drop."""
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:EE:F7")
+    client.backend_id = BleakBackend.BLUEZ_DBUS
+    client.next_write_error[WRITE_CHARACTERISTIC] = _GATT_ERROR
+    error = BleakDBusError("org.bluez.Error.Failed", ["Disconnect failed"])
+
+    with patch.object(
+        client, "disconnect", AsyncMock(side_effect=[error, None])
+    ) as disconnect:
+        with pytest.raises(BleakError):
+            await lock.lock_status()
+        await asyncio.wait(lock._failed_write_disconnects, timeout=1)
+        calls_while_up = disconnect.await_count
+        proxy.send_connected_false("the lock ends the link")
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+    assert calls_while_up == 1
+    assert disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_disconnect_raising_on_a_down_link_is_followed_at_once() -> (  # noqa: E501
+    None
+):
+    """A failed-write disconnect that raises after the drop is followed at once."""
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:EE:F8")
+    client.backend_id = BleakBackend.BLUEZ_DBUS
+    client.next_write_error[WRITE_CHARACTERISTIC] = _GATT_ERROR
+    link_up_at_call: list[bool] = []
+
+    async def disconnect() -> None:
+        link_up_at_call.append(client.is_connected)
+        if len(link_up_at_call) == 1:
+            client.link_down()
+            raise TimeoutError
+
+    with patch.object(client, "disconnect", disconnect):
+        with pytest.raises(BleakError):
+            await lock.lock_status()
+        await asyncio.wait(lock._failed_write_disconnects, timeout=1)
+
+    assert link_up_at_call == [True, False]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        _GATT_ERROR,
+        BleakError("Bluetooth GATT Error handle=18 error=1 description=Invalid handle"),
+    ],
+    ids=["gatt-error", "invalid-handle"],
+)
+async def test_a_failed_handshake_write_sends_one_disconnect(error: BleakError) -> None:
+    """A handshake write that fails with the link up ends it with one disconnect."""
+    proxy = EspProxy()
+    proxy.next_secure_write_error = error
+    push_lock = _never_started("AA:BB:CC:DD:EE:E5", key="00" * 16)
+
+    with esp_connections(proxy), pytest.raises(BleakError):
+        await push_lock._ensure_connected()
+
+    assert proxy.log == ["connect", "disconnect request", "connected=False"]
+
+
+@pytest.mark.asyncio
+async def test_a_raising_failed_handshake_write_disconnect_is_followed_at_the_drop() -> (  # noqa: E501
+    None
+):
+    """A failed secure-write disconnect that raises on BlueZ is followed at the drop."""
+    proxy = EspProxy()
+    proxy.next_secure_write_error = _GATT_ERROR
+    push_lock = _never_started("AA:BB:CC:DD:EF:09", key="00" * 16)
+
+    with (
+        esp_connections(proxy),
+        patch.object(EspClient, "backend_id", BleakBackend.BLUEZ_DBUS),
+        patch.object(
+            EspClient,
+            "disconnect",
+            AsyncMock(side_effect=[BleakError("busy"), None, None]),
+        ) as disconnect,
+    ):
+        with pytest.raises(BleakError):
+            await push_lock._ensure_connected()
+        calls_while_up = disconnect.await_count
+        proxy.send_connected_false("the lock ends the link")
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+    assert calls_while_up == 2
+    assert disconnect.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_a_failed_connect_whose_disconnect_times_out_raises_the_connect_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failed connect raises its own error when its cleanup disconnect times out."""
+    proxy = EspProxy()
+    proxy.next_secure_write_error = _GATT_ERROR
+    push_lock = _never_started("AA:BB:CC:DD:EF:07", key="00" * 16)
+
+    with (
+        esp_connections(proxy),
+        patch.object(EspClient, "disconnect", side_effect=TimeoutError),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble"),
+        pytest.raises(BleakError) as raised,
+    ):
+        await push_lock._ensure_connected()
+
+    assert raised.value is _GATT_ERROR
+    assert _logged_failures(caplog, "Test Lock: Failed to disconnect from lock") == [
+        (logging.DEBUG, TimeoutError)
+    ]
+    assert _failures_above_debug(caplog) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["running", "raised", "cancelled"])
+async def test_a_lock_reads_not_connected_until_its_connect_completes(
+    ending: str,
+) -> None:
+    """Lock.is_connected reads False until its connect completes, with the link up."""
+    proxy = EspProxy()
+    push_lock = _never_started("AA:BB:CC:DD:EF:0A")
+    lock = push_lock._get_lock_instance()
+    in_handshake = asyncio.Event()
+
+    async def setup_session(_lock: Lock) -> None:
+        in_handshake.set()
+        if ending == "raised":
+            raise AuthError("key refused")
+        await asyncio.Event().wait()
+
+    with esp_connections(proxy), patch.object(Lock, "_setup_session", setup_session):
+        connecting = asyncio.create_task(lock.connect())
+        await asyncio.wait_for(in_handshake.wait(), 1)
+        if ending == "cancelled":
+            connecting.cancel()
+        if ending != "running":
+            await asyncio.wait_for(asyncio.wait({connecting}), 1)
+        assert proxy.clients[0].is_connected
+        assert not lock.is_connected
+        connecting.cancel()
+        with suppress(AuthError, asyncio.CancelledError):
+            await connecting
+
+
+def _handshake_refused_once() -> Callable[[Lock], Awaitable[None]]:
+    """A _setup_session that raises AuthError, then sets up identity ciphers."""
+    identity_setup = Lock._setup_session
+    calls = 0
+
+    async def setup_session(lock: Lock) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise AuthError("key refused")
+        await identity_setup(lock)
+
+    return setup_session
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["request-timed-out", "cancelled"])
+async def test_the_next_attempt_after_a_connect_that_did_not_complete_connects_again(
+    caplog: pytest.LogCaptureFixture, ending: str
+) -> None:
+    """An attempt after a connect that raised or was canceled connects again."""
+    proxy = EspProxy()
+    push_lock = _never_started("AA:BB:CC:DD:EF:0B")
+
+    async def disconnect(_client: EspClient) -> None:
+        proxy.log.append("disconnect")
+        if ending == "request-timed-out":
+            raise TimeoutError
+        await asyncio.Event().wait()
+
+    with (
+        esp_backend(proxy),
+        patch.object(Lock, "_setup_session", _handshake_refused_once()),
+        patch.object(EspClient, "disconnect", disconnect),
+        patch("yalexs_ble.push.CLOSE_DEADLINE", 0.01),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+    ):
+        if ending == "request-timed-out":
+            with pytest.raises(AuthError):
+                await push_lock._ensure_connected()
+        else:
+            connecting = asyncio.create_task(push_lock._ensure_connected())
+            await _loop_clock_moves_on(0.01)
+            connecting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await connecting
+        assert proxy.clients[0].is_connected
+        await push_lock._ensure_connected()
+
+    assert proxy.log == ["connect", "disconnect", "connect"]
+    assert push_lock.is_connected
+    failed = r"Test Lock: Failed to connect due to .*, forcing disconnect"
+    assert sum(bool(re.fullmatch(failed, r.getMessage())) for r in caplog.records) == 1
+
+
+def _held_disconnects(
+    entered: asyncio.Event, released: asyncio.Event
+) -> Callable[[EspClient], Awaitable[None]]:
+    """A backend disconnect that waits for released before the proxy's request."""
+    real_disconnect = EspClient.disconnect
+
+    async def disconnect(client: EspClient) -> None:
+        entered.set()
+        await released.wait()
+        await real_disconnect(client)
+
+    return disconnect
+
+
+# A canceled caller, and the next connection attempt for its address.
+_CancelledCaller = tuple[asyncio.Task[None], Callable[[], Coroutine[Any, Any, None]]]
+
+
+def _restart_and_update(address: str) -> Callable[[], Coroutine[Any, Any, None]]:
+    """A coroutine function that starts a new PushLock for address, then updates it."""
+
+    async def restart_and_update() -> None:
+        started = _never_started_with_lock_info(address)
+        await _start(started)
+        await started._update()
+
+    return restart_and_update
+
+
+def _held_writes(uuid: str, entered: asyncio.Event) -> AbstractContextManager[Any]:
+    """Hold every write to the characteristic uuid; set entered when one is held."""
+    real_write = EspClient.write_gatt_char
+
+    async def write(client: EspClient, char: Any, data: bytes, response: bool) -> None:
+        if char.uuid == uuid:
+            await _held(entered)
+        await real_write(client, char, data, response)
+
+    return patch.object(EspClient, "write_gatt_char", write)
+
+
+def _held_handshakes(entered: asyncio.Event) -> Callable[[Lock], Awaitable[None]]:
+    """A _setup_session that sets entered and never returns."""
+
+    async def setup_session(_lock: Lock) -> None:
+        await _held(entered)
+
+    return setup_session
+
+
+async def _cancel_an_update_in_its_close(
+    proxy: EspProxy, address: str, entered: asyncio.Event
+) -> _CancelledCaller:
+    """Cancel an update in the disconnect after its failed write."""
+    push_lock = await _running_on_the_proxy(address)
+    proxy.clients[0].next_write_error[WRITE_CHARACTERISTIC] = _GATT_ERROR
+    caller = asyncio.create_task(push_lock._update())
+    await asyncio.wait_for(entered.wait(), 1)
+    caller.cancel()
+    return caller, push_lock._update
+
+
+async def _cancel_a_validate_in_its_close(
+    _proxy: EspProxy, address: str, entered: asyncio.Event
+) -> _CancelledCaller:
+    """Cancel a validate() in its closing disconnect."""
+    caller = asyncio.create_task(_never_started_with_lock_info(address).validate())
+    await asyncio.wait_for(entered.wait(), 1)
+    caller.cancel()
+    return caller, _restart_and_update(address)
+
+
+async def _cancel_an_update_in_its_connect(
+    _proxy: EspProxy, address: str, _entered: asyncio.Event
+) -> _CancelledCaller:
+    """Cancel an update in its connect's handshake."""
+    push_lock = _running_with_lock_info(address)
+    handshake = asyncio.Event()
+    with patch.object(Lock, "_setup_session", _held_handshakes(handshake)):
+        caller = asyncio.create_task(push_lock._update())
+        await asyncio.wait_for(handshake.wait(), 1)
+    caller.cancel()
+    return caller, push_lock._update
+
+
+async def _cancel_a_validate_in_its_update(
+    _proxy: EspProxy, address: str, _entered: asyncio.Event
+) -> _CancelledCaller:
+    """Cancel a validate() in its update's first write."""
+    writing = asyncio.Event()
+    with _held_writes(WRITE_CHARACTERISTIC, writing):
+        caller = asyncio.create_task(_never_started_with_lock_info(address).validate())
+        await asyncio.wait_for(writing.wait(), 1)
+    caller.cancel()
+    return caller, _restart_and_update(address)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cancel", "before_the_close"),
+    [
+        (_cancel_an_update_in_its_close, ["connect"]),
+        (_cancel_a_validate_in_its_close, ["connect", "the lock ends the link"]),
+        (_cancel_an_update_in_its_connect, ["connect"]),
+        (_cancel_a_validate_in_its_update, ["connect"]),
+    ],
+    ids=[
+        "update-in-its-close",
+        "validate-in-its-close",
+        "update-in-its-connect",
+        "validate-in-its-update",
+    ],
+)
+async def test_a_cancelled_caller_ends_at_once_and_the_next_connect_waits_for_its_close(
+    cancel: Callable[
+        [EspProxy, str, asyncio.Event],
+        Awaitable[_CancelledCaller],
+    ],
+    before_the_close: list[str],
+) -> None:
+    """A canceled caller ends at once; the next connect waits for its close."""
+    proxy = EspProxy()
+    entered = asyncio.Event()
+    released = asyncio.Event()
+    with (
+        esp_backend(proxy),
+        patch.object(EspClient, "disconnect", _held_disconnects(entered, released)),
+    ):
+        caller, next_attempt = await cancel(proxy, "AA:BB:CC:DD:EF:10", entered)
+        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait({caller}, timeout=1)
+        proxy.log.append("caller ended" if caller.done() else "caller waits")
+        connecting = asyncio.create_task(next_attempt())
+        await _release_once_it_waits(proxy, released, connecting)
+
+    assert caller.cancelled()
+    assert proxy.log == [
+        *before_the_close,
+        "caller ended",
+        "released",
+        "disconnect request",
+        "connected=False",
+        "connect",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_restart_after_a_stop_during_a_retry_cleanup_waits_for_its_close() -> (
+    None
+):
+    """A restarted lock connects only after the stopped update's cleanup close."""
+    address = "AA:BB:CC:DD:EF:11"
+    proxy = EspProxy()
+    entered = asyncio.Event()
+    released = asyncio.Event()
+    with esp_backend(proxy):
+        stopped = await _running_on_the_proxy(address)
+        proxy.clients[0].next_write_error[WRITE_CHARACTERISTIC] = _GATT_ERROR
+        with patch.object(
+            EspClient, "disconnect", _held_disconnects(entered, released)
+        ):
+            stopped._deferred_update()
+            await asyncio.wait_for(entered.wait(), 1)
+            stopped._cancel()
+            connecting = asyncio.create_task(_restart_and_update(address)())
+            await _release_once_it_waits(proxy, released, connecting)
+
+    assert proxy.log == [
+        "connect",
+        "released",
+        "disconnect request",
+        "connected=False",
+        "connect",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_write_still_held_at_the_deadline_is_interrupted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """At CLOSE_DEADLINE the held shutdown write is interrupted and the caller returns.
+
+    The close then sends its request.
+    """
+    held = asyncio.Event()
+    proxy = EspProxy()
+    with (
+        esp_backend(proxy),
+        patch("yalexs_ble.push.CLOSE_DEADLINE", 0.2),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble"),
+    ):
+        push_lock = await _running_on_the_proxy("AA:BB:CC:DD:EF:12")
+        client = proxy.clients[0]
+        with _held_writes(SECURE_WRITE_CHARACTERISTIC, held):
+            closing = _start_a_close(push_lock)
+            await asyncio.wait_for(held.wait(), 1)
+            await asyncio.wait({closing}, timeout=0.05)
+            assert not closing.done()
+            await asyncio.wait_for(closing, 1)
+            await asyncio.wait_for(client.down.wait(), 1)
+
+    assert proxy.log == ["connect", "disconnect request", "connected=False"]
+    assert _deadline_warnings(caplog) == [
+        "Test Lock: The close did not end in 0.2 seconds; going ahead"
+    ]
+    assert [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "yalexs_ble.lock"
+        and r.levelno == logging.DEBUG
+        and r.getMessage().startswith("Test Lock: Shutdown write ended: ")
+    ] == ["Test Lock: Shutdown write ended: Test Lock: Disconnected"]
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_error_raised_in_a_close_reaches_its_caller(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A close's own error before the deadline reaches its caller."""
+    proxy = EspProxy()
+    with (
+        esp_backend(proxy),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+    ):
+        push_lock = await _running_on_the_proxy("AA:BB:CC:DD:EF:15")
+        caplog.clear()
+        with (
+            patch.object(
+                Lock, "_shutdown_connection", AsyncMock(side_effect=TimeoutError)
+            ),
+            pytest.raises(TimeoutError),
+        ):
+            await asyncio.wait_for(_start_a_close(push_lock), 1)
+
+    assert proxy.log == ["connect", "disconnect request", "connected=False"]
+    assert [r for r in caplog.records if r.levelno == logging.WARNING] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raised", [True, False], ids=["raising", "returning"])
+@pytest.mark.parametrize("waiter", ["the same instance", "a second instance"])
+async def test_the_next_attempt_goes_ahead_at_the_deadline_of_a_hung_disconnect(
+    caplog: pytest.LogCaptureFixture, waiter: str, raised: bool
+) -> None:
+    """The next attempt connects at CLOSE_DEADLINE while a hung disconnect runs on.
+
+    The disconnect's later error is logged once at INFO.
+    """
+    address = "AA:BB:CC:DD:EF:16"
+    proxy = EspProxy()
+    entered = asyncio.Event()
+    released = asyncio.Event()
+
+    async def disconnect(_client: EspClient) -> None:
+        entered.set()
+        await released.wait()
+        if raised:
+            raise RuntimeError("backend fault")
+
+    with (
+        esp_backend(proxy),
+        patch("yalexs_ble.push.CLOSE_DEADLINE", 1.0),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+    ):
+        push_lock = await _running_on_the_proxy(address)
+        caplog.clear()
+        with patch.object(EspClient, "disconnect", disconnect):
+            closing = _start_a_close(push_lock)
+            await asyncio.wait_for(entered.wait(), 1)
+            close = yalexs_ble.push._RUNNING_CLOSES.pending(address)
+            if waiter == "the same instance":
+                connecting = asyncio.create_task(push_lock._update())
+            else:
+                connecting = asyncio.create_task(_restart_and_update(address)())
+            await asyncio.wait({connecting}, timeout=0.05)
+            proxy.log.append("deadline")
+            await _loop_clock_moves_on(1.0)
+            await asyncio.wait_for(connecting, 1)
+            await asyncio.wait_for(closing, 1)
+            assert _close_ends(caplog) == []
+            released.set()
+            await asyncio.wait_for(asyncio.wait(close), 1)
+            await asyncio.sleep(0)
+
+    assert proxy.log == ["connect", "the lock ends the link", "deadline", "connect"]
+    assert _deadline_warnings(caplog) == [
+        "Test Lock: The close did not end in 1.0 seconds; going ahead"
+    ]
+    assert _close_ends(caplog) == (
+        [
+            (logging.DEBUG, "Test Lock: Disconnect ended"),
+            (logging.INFO, "Test Lock: Disconnect raised"),
+        ]
+        if raised
+        else [(logging.DEBUG, "Test Lock: Disconnect ended")]
+    )
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+@pytest.mark.asyncio
+async def test_a_connect_waits_for_both_running_closes_of_its_address() -> None:
+    """An attempt connects only after both running closes of its address end."""
+    address = "AA:BB:CC:DD:EF:17"
+    proxy = EspProxy()
+    real_disconnect = EspClient.disconnect
+    with esp_backend(proxy):
+        first = await _running_on_the_proxy(address)
+        second = await _running_on_the_proxy(address)
+        releases = {client: asyncio.Event() for client in proxy.clients}
+        entered: list[EspClient] = []
+        both_entered = asyncio.Event()
+
+        async def disconnect(client: EspClient) -> None:
+            entered.append(client)
+            if len(entered) == len(releases):
+                both_entered.set()
+            await releases[client].wait()
+            await real_disconnect(client)
+
+        with patch.object(EspClient, "disconnect", disconnect):
+            closes = [_start_a_close(push_lock) for push_lock in (first, second)]
+            await asyncio.wait_for(both_entered.wait(), 1)
+            connecting = asyncio.create_task(_restart_and_update(address)())
+            for client in entered:
+                await asyncio.wait({connecting}, timeout=0.05)
+                proxy.log.append("released")
+                releases[client].set()
+            await asyncio.wait_for(connecting, 1)
+            await asyncio.gather(*closes)
+
+    assert proxy.log == [
+        "connect",
+        "connect",
+        "the lock ends the link",
+        "the lock ends the link",
+        "released",
+        "disconnect request",
+        "connected=False",
+        "released",
+        "disconnect request",
+        "connected=False",
+        "connect",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_close_terminated_at_process_exit_logs_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A close a canceled caller left running logs nothing when terminated at exit."""
+    proxy = EspProxy()
+    entered = asyncio.Event()
+    with (
+        _loop_errors() as loop_errors,
+        esp_backend(proxy),
+        patch.object(
+            EspClient, "disconnect", _held_disconnects(entered, asyncio.Event())
+        ),
+        caplog.at_level(logging.DEBUG),
+    ):
+        caller, _ = await _cancel_an_update_in_its_close(
+            proxy, "AA:BB:CC:DD:EF:18", entered
+        )
+        await asyncio.wait({caller}, timeout=1)
+        caplog.clear()
+        # Home Assistant's runner cancels every task left running at process exit.
+        left_running = asyncio.all_tasks() - {asyncio.current_task()}
+        for task in left_running:
+            task.cancel()
+        await asyncio.wait(left_running, timeout=1)
+        await asyncio.sleep(0)
+
+    assert caller.cancelled()
+    assert left_running
+    assert all(task.cancelled() for task in left_running)
+    assert loop_errors == []
+    assert [r for r in caplog.records if r.levelno > logging.DEBUG] == []
+
+
+@pytest.mark.asyncio
+async def test_the_next_attempt_closes_a_lock_left_by_a_failed_keep_alive_write() -> (
+    None
+):
+    """After a keep-alive write fails, the next connect waits for its disconnect."""
+    proxy = EspProxy()
+    released = asyncio.Event()
+    with esp_backend(proxy):
+        push_lock = await _running_on_the_proxy("AA:BB:CC:DD:EF:13")
+        client = proxy.clients[0]
+        client.hold_after_answer = released
+        client.next_write_error[WRITE_CHARACTERISTIC] = _GATT_ERROR
+        push_lock._last_operation_complete_time = time.monotonic() - 24.0
+        push_lock._hold_update()
+        await push_lock._keep_link_alive()
+        await asyncio.wait_for(client.down.wait(), 1)
+        connecting = asyncio.create_task(push_lock._update())
+        await _release_once_it_waits(proxy, released, connecting)
+
+    assert proxy.log == [
+        "connect",
+        "disconnect request",
+        "connected=False",
+        "released",
+        "connect",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_connect_whose_close_raises_logs_it_once_and_connects_again(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failed connect's close that raises is logged once and is not sent again."""
+    proxy = EspProxy()
+    push_lock = _never_started("AA:BB:CC:DD:EF:17")
+
+    with (
+        esp_backend(proxy),
+        patch.object(Lock, "_setup_session", _handshake_refused_once()),
+        patch.object(
+            EspClient, "disconnect", side_effect=RuntimeError("backend fault")
+        ) as disconnect,
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+    ):
+        with pytest.raises(AuthError):
+            await push_lock._ensure_connected()
+        await push_lock._ensure_connected()
+
+    assert disconnect.await_count == 1
+    assert proxy.log == ["connect", "connect"]
+    assert push_lock.is_connected
+    assert [
+        (r.levelno, r.getMessage(), type(r.exc_info[1]))
+        for r in caplog.records
+        if r.levelno >= logging.INFO
+    ] == [
+        (
+            logging.INFO,
+            "Test Lock: Failed to disconnect after failed connect",
+            RuntimeError,
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_close_a_cancelled_connect_leaves_logs_its_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The close a canceled connect leaves running logs its error at INFO."""
+    proxy = EspProxy()
+    handshake = asyncio.Event()
+    push_lock = _never_started("AA:BB:CC:DD:EF:18")
+
+    with (
+        esp_backend(proxy),
+        patch.object(
+            EspClient, "disconnect", side_effect=RuntimeError("backend fault")
+        ),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
+    ):
+        with patch.object(Lock, "_setup_session", _held_handshakes(handshake)):
+            connecting = asyncio.create_task(push_lock._ensure_connected())
+            await asyncio.wait_for(handshake.wait(), 1)
+            connecting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await connecting
+        await push_lock._ensure_connected()
+
+    assert proxy.log == ["connect", "connect"]
+    assert _logged_failures(caplog, "Test Lock: Disconnect raised") == [
+        (logging.INFO, RuntimeError)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stopped_in",
+    ["cleanup", "connect", "operation-connect"],
+    ids=["cleanup", "connect", "operation-connect"],
+)
+async def test_a_stop_during_a_failed_connect_sends_its_lock_one_close(
+    stopped_in: str,
+) -> None:
+    """A stop in a connect or its cleanup sends one close, before the next connect."""
+    address = "AA:BB:CC:DD:EF:0C"
+    proxy = EspProxy()
+    released = asyncio.Event()
+    handshake = asyncio.Event()
+    connected = asyncio.Event()
+    clients: list[EspClient] = []
+    closes: list[Lock] = []
+    real_establish = proxy.establish
+    real_disconnect = Lock.disconnect
+
+    async def establish(*args: Any, **kwargs: Any) -> EspClient:
+        client = await real_establish(*args, **kwargs)
+        client.hold_after_answer = released
+        clients.append(client)
+        connected.set()
+        return client
+
+    async def disconnect(lock: Lock) -> None:
+        closes.append(lock)
+        await real_disconnect(lock)
+
+    stopped = _named_push_lock(address, always_connected=False, key="00" * 16)
+    stopped._running = True
+    _on_a_device(stopped)
+    in_its_cleanup = stopped_in == "cleanup"
+    proxy.next_secure_write_error = _GATT_ERROR if in_its_cleanup else None
+    operation = None
+
+    with (
+        patch.object(proxy, "establish", establish),
+        esp_connections(proxy),
+        patch.object(Lock, "disconnect", disconnect),
+    ):
+        with (
+            nullcontext()
+            if in_its_cleanup
+            else patch.object(Lock, "_setup_session", _held_handshakes(handshake))
+        ):
+            if stopped_in == "operation-connect":
+                operation = asyncio.create_task(stopped.lock())
+            else:
+                stopped._deferred_update()
+            if in_its_cleanup:
+                await asyncio.wait_for(connected.wait(), 1)
+                await asyncio.wait_for(clients[0].down.wait(), 1)
+            else:
+                await asyncio.wait_for(handshake.wait(), 1)
+            stopped._cancel()
+        with esp_backend(proxy):
+            connecting = asyncio.create_task(_restart_and_update(address)())
+            await _release_once_it_waits(proxy, released, connecting)
+        if operation is not None:
+            with pytest.raises(NotRunningError, match="Connect not possible"):
+                await asyncio.wait_for(operation, 1)
+
+    assert len(closes) == 1
+    assert proxy.log == [
+        "connect",
+        "disconnect request",
+        "connected=False",
+        "released",
+        "connect",
+    ]
+
+
+_CONNECT_NOT_RUNNING = r"^Test Lock: Connect not possible because not running$"
+_OPERATION_NOT_RUNNING = r"^Test Lock: Lock operation not possible because not running$"
+
+
+def _command_writes(writes: list[tuple[str, int]]) -> list[tuple[str, int]]:
+    """The writes to WRITE_CHARACTERISTIC among writes."""
+    return [write for write in writes if write[0] == WRITE_CHARACTERISTIC]
+
+
+def _stop(push_lock: PushLock) -> set[asyncio.Task[None]]:
+    """Stop push_lock and return the running teardowns of its address."""
+    push_lock._cancel()
+    return _PENDING_TEARDOWNS.pending(push_lock.address)
+
+
+def _recorded_writes(writes: list[tuple[str, int]]) -> AbstractContextManager[Any]:
+    """Record the characteristic and first byte of every write the proxy takes."""
+    real_write = EspClient.write_gatt_char
+
+    async def write(client: EspClient, char: Any, data: bytes, response: bool) -> None:
+        writes.append((char.uuid, data[0]))
+        await real_write(client, char, data, response)
+
+    return patch.object(EspClient, "write_gatt_char", write)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda lock: lock.force_lock(),
+        lambda lock: lock.door_status(),
+    ],
+    ids=["operation-command", "keep-alive-read"],
+)
+async def test_a_stopped_push_lock_refuses_a_held_lock_s_writes_until_it_starts_again(
+    write: Callable[[Lock], Awaitable[Any]],
+) -> None:
+    """After a stop the held Lock refuses every write; a new start connects again."""
+    address = "AA:BB:CC:DD:EF:60"
+    proxy = EspProxy()
+    writes: list[tuple[str, int]] = []
+    with esp_backend(proxy):
+        push_lock = await _running_on_the_proxy(address)
+        held = push_lock._client
+        assert held is not None
+        await push_lock._connect_lock.acquire()
+        teardowns = _stop(push_lock)
+        with (
+            _recorded_writes(writes),
+            pytest.raises(DisconnectedError, match=r"^Test Lock: stopped$"),
+        ):
+            await asyncio.wait_for(write(held), 1)
+        push_lock._connect_lock.release()
+        await asyncio.wait(teardowns, timeout=1)
+        await _start(push_lock)
+        await asyncio.wait_for(push_lock._update(), 1)
+
+    assert writes == []
+    assert all(teardown.done() for teardown in teardowns)
+    assert proxy.log.count("connect") == 2
+
+
+@pytest.mark.asyncio
+async def test_a_stop_while_an_operation_closes_a_held_lock_connects_nothing() -> None:
+    """A stop during an operation's close of a held lock ends it without a connect."""
+    address = "AA:BB:CC:DD:EF:61"
+    proxy = EspProxy()
+    entered = asyncio.Event()
+    released = asyncio.Event()
+    push_lock = _running_with_lock_info(address, always_connected=False)
+    with esp_backend(proxy):
+        await push_lock._update()
+        assert push_lock._client is not None
+        push_lock._client._connect_unfinished = True
+        with patch.object(
+            EspClient, "disconnect", _held_disconnects(entered, released)
+        ):
+            operation = asyncio.create_task(push_lock.lock())
+            await asyncio.wait_for(entered.wait(), 1)
+            teardowns = _stop(push_lock)
+            released.set()
+            with pytest.raises(NotRunningError, match=_CONNECT_NOT_RUNNING):
+                await asyncio.wait_for(operation, 1)
+            await asyncio.wait(teardowns, timeout=1)
+
+    assert proxy.log.count("connect") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_stop_while_an_operation_waits_for_the_address_s_closes_connects_nothing() -> (  # noqa: E501
+    None
+):
+    """A stop while an operation waits for the address's close ends it unconnected."""
+    address = "AA:BB:CC:DD:EF:62"
+    proxy = EspProxy()
+    entered = asyncio.Event()
+    released = asyncio.Event()
+    other = _running_with_lock_info(address, always_connected=False)
+    push_lock = _running_with_lock_info(address, always_connected=False)
+    with esp_backend(proxy):
+        await other._update()
+        with (
+            patch.object(EspClient, "disconnect", _held_disconnects(entered, released)),
+            patch.object(
+                push_lock, "_get_lock_instance", wraps=push_lock._get_lock_instance
+            ) as get_lock_instance,
+        ):
+            closing = _start_a_close(other)
+            await asyncio.wait_for(entered.wait(), 1)
+            operation = asyncio.create_task(push_lock.lock())
+            await asyncio.wait({operation}, timeout=0.05)
+            teardowns = _stop(push_lock)
+            released.set()
+            with pytest.raises(NotRunningError, match=_CONNECT_NOT_RUNNING):
+                await asyncio.wait_for(operation, 1)
+            await asyncio.wait_for(closing, 1)
+            await asyncio.wait(teardowns, timeout=1)
+
+    get_lock_instance.assert_not_called()
+    assert proxy.log.count("connect") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped", [True, False], ids=["stopped", "caller-cancelled"])
+async def test_a_stopped_connect_ends_its_caller_with_not_running(
+    stopped: bool,
+) -> None:
+    """A stopped connect raises NotRunningError; a canceled caller gets
+    CancelledError.
+    """
+    address = "AA:BB:CC:DD:EF:63"
+    proxy = EspProxy()
+    handshake = asyncio.Event()
+    push_lock = _running_with_lock_info(address, always_connected=False)
+    with (
+        esp_connections(proxy),
+        patch.object(Lock, "_setup_session", _held_handshakes(handshake)),
+    ):
+        operation = asyncio.create_task(push_lock.lock())
+        await asyncio.wait_for(handshake.wait(), 1)
+        connect = push_lock._connect_task
+        assert connect is not None
+        if stopped:
+            push_lock._cancel()
+        else:
+            operation.cancel()
+        await asyncio.wait({operation}, timeout=1)
+        if closes := _PENDING_CLOSES.pending(address):
+            await asyncio.wait(closes, timeout=1)
+
+    assert connect.cancelled()
+    if stopped:
+        with pytest.raises(NotRunningError, match=_CONNECT_NOT_RUNNING):
+            operation.result()
+    else:
+        assert operation.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_a_connect_stopped_after_its_handshake_sends_the_shutdown_and_one_request() -> (  # noqa: E501
+    None
+):
+    """A connect stopped after its handshake writes the shutdown and one request."""
+    address = "AA:BB:CC:DD:EF:64"
+    proxy = EspProxy()
+    notifying = asyncio.Event()
+    writes: list[tuple[str, int]] = []
+    push_lock = _running_with_lock_info(address, always_connected=False)
+    real_start_notify = Session.start_notify
+
+    async def start_notify(session: Session) -> None:
+        if type(session) is Session:
+            await _held(notifying)
+        await real_start_notify(session)
+
+    with (
+        esp_backend(proxy),
+        patch.object(Session, "start_notify", start_notify),
+        _recorded_writes(writes),
+    ):
+        operation = asyncio.create_task(push_lock.lock())
+        await asyncio.wait_for(notifying.wait(), 1)
+        teardowns = _stop(push_lock)
+        with pytest.raises(NotRunningError, match=_CONNECT_NOT_RUNNING):
+            await asyncio.wait_for(operation, 1)
+        await asyncio.wait(teardowns, timeout=1)
+
+    assert writes == [(SECURE_WRITE_CHARACTERISTIC, 0x05)]
+    assert proxy.log == [
+        "connect",
+        "the lock ends the link",
+        "disconnect request",
+        "connected=False",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_stop_after_an_operation_connected_refuses_its_command() -> None:
+    """A stop after an operation connected refuses its command and ends it."""
+    address = "AA:BB:CC:DD:EF:65"
+    proxy = EspProxy()
+    connected = asyncio.Event()
+    resume = asyncio.Event()
+    writes: list[tuple[str, int]] = []
+    push_lock = _running_with_lock_info(address, always_connected=False)
+    real_ensure_connected = push_lock._ensure_connected
+
+    async def ensure_connected() -> Lock:
+        lock = await real_ensure_connected()
+        connected.set()
+        await resume.wait()
+        return lock
+
+    with (
+        esp_backend(proxy),
+        patch.object(push_lock, "_ensure_connected", ensure_connected),
+        _recorded_writes(writes),
+    ):
+        operation = asyncio.create_task(push_lock.lock())
+        await asyncio.wait_for(connected.wait(), 1)
+        teardowns = _stop(push_lock)
+        resume.set()
+        with pytest.raises(NotRunningError, match=_OPERATION_NOT_RUNNING):
+            await asyncio.wait_for(operation, 2)
+        await asyncio.wait(teardowns, timeout=1)
+
+    assert _command_writes(writes) == []
+
+
+@pytest.mark.asyncio
+async def test_a_stop_that_refuses_an_unlatch_ends_it_not_running() -> None:
+    address = "AA:BB:CC:DD:EF:6A"
+    proxy = EspProxy()
+    writes: list[tuple[str, int]] = []
+    push_lock = _running_with_lock_info(address, always_connected=False)
+    real_ensure_connected = push_lock._ensure_connected
+    real_wait_for_cooldown = Session._wait_for_cooldown
+    stop_in_cooldown = False
+    teardowns: list[asyncio.Task[Any]] = []
+
+    async def ensure_connected() -> Lock:
+        nonlocal stop_in_cooldown
+        lock = await real_ensure_connected()
+        stop_in_cooldown = True
+        return lock
+
+    async def wait_for_cooldown(
+        session: Session, answer: asyncio.Future[bytes] | None = None
+    ) -> None:
+        nonlocal stop_in_cooldown
+        if stop_in_cooldown:
+            stop_in_cooldown = False
+            teardowns.extend(_stop(push_lock))
+        await real_wait_for_cooldown(session, answer)
+
+    with (
+        esp_backend(proxy),
+        patch.object(push_lock, "_ensure_connected", ensure_connected),
+        patch.object(Session, "_wait_for_cooldown", wait_for_cooldown),
+        _recorded_writes(writes),
+    ):
+        with pytest.raises(
+            ResultUnknownError,
+            match=r"^Test Lock: stopped during Lock operation; its result is unknown$",
+        ):
+            await asyncio.wait_for(push_lock.unlatch(), 2)
+        await asyncio.wait(teardowns, timeout=1)
+
+    assert _command_writes(writes) == []
+
+
+def _running_with_a_held_lock(address: str) -> tuple[PushLock, MagicMock]:
+    """A running PushLock holding a connected mock Lock, and that mock."""
+    push_lock = _backoff_lock(address)
+    client = MagicMock(spec=Lock, is_connected=True)
+    push_lock._client = client
+    return push_lock, client
+
+
+async def _update_ignoring_its_cancel(
+    push_lock: PushLock, released: asyncio.Event
+) -> asyncio.Task[None]:
+    """Set push_lock's update task to one that ends only once released is set."""
+
+    async def update() -> None:
+        while not released.is_set():
+            with suppress(asyncio.CancelledError):
+                await released.wait()
+        raise asyncio.CancelledError
+
+    update_task = push_lock._update_task = asyncio.create_task(update())
+    await asyncio.sleep(0)
+    return update_task
+
+
+async def _update_swallowing_one_cancel(push_lock: PushLock) -> asyncio.Task[None]:
+    """Set push_lock's update task to one that swallows its first cancel only."""
+
+    async def update() -> None:
+        with suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+        await asyncio.Event().wait()
+
+    update_task = push_lock._update_task = asyncio.create_task(update())
+    await asyncio.sleep(0)
+    return update_task
+
+
+@pytest.mark.asyncio
+async def test_a_stop_cancels_an_update_whose_wait_is_already_done(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An update whose wait is done when stop() is called ends canceled, unwritten."""
+    push_lock = _backoff_lock("AA:BB:CC:DD:EF:69", always_connected=False)
+    push_lock._lock_info = TEST_LOCK_INFO
+    lock, _session, client = _lock_on_a_real_session(push_lock)
+    client.write_gatt_char = AsyncMock()
+    connected: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    async def ensure_connected() -> Lock:
+        await connected
+        return lock
+
+    with (
+        caplog.at_level(logging.ERROR),
+        patch.object(push_lock, "_ensure_connected", side_effect=ensure_connected),
+    ):
+        update_task = push_lock._update_task = asyncio.create_task(
+            push_lock._execute_deferred_update()
+        )
+        await asyncio.sleep(0)
+        connected.set_result(None)
+        (teardown,) = _stop(push_lock)
+        await asyncio.wait_for(teardown, 1)
+        await asyncio.wait({update_task}, timeout=1)
+
+    assert update_task.cancelled()
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+    client.write_gatt_char.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_ends_an_update_that_swallowed_the_first_cancel(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The teardown's own cancel ends an update that swallowed the stop's cancel."""
+    push_lock, client = _running_with_a_held_lock("AA:BB:CC:DD:EF:6C")
+    update_task = await _update_swallowing_one_cancel(push_lock)
+
+    with caplog.at_level(logging.WARNING, logger="yalexs_ble.push"):
+        (teardown,) = _stop(push_lock)
+        await asyncio.wait_for(teardown, 1)
+
+    assert update_task.cancelled()
+    client.disconnect.assert_awaited_once()
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_a_canceled_update_past_its_limit_is_left_and_the_teardown_goes_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A teardown closes the link and leaves an update that ignores its cancel."""
+    address = "AA:BB:CC:DD:EF:66"
+    push_lock, client = _running_with_a_held_lock(address)
+    released = asyncio.Event()
+    update_task = await _update_ignoring_its_cancel(push_lock, released)
+    with _loop_errors() as loop_errors:
+        with (
+            patch("yalexs_ble.push.UPDATE_END_LIMIT", 5.0),
+            caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
+        ):
+            (teardown,) = _stop(push_lock)
+            await asyncio.sleep(0)
+            await _loop_clock_moves_on(5.0)
+            await asyncio.wait_for(teardown, 1)
+        client.disconnect.assert_awaited_once()
+        released.set()
+        await asyncio.wait({update_task}, timeout=1)
+        assert update_task.done()
+        del update_task
+
+    assert _warnings(caplog) == [
+        "Test Lock: The canceled update did not end in 5.0 seconds"
+    ]
+    assert loop_errors == []
+
+
+@pytest.mark.asyncio
+async def test_a_connect_lock_held_past_its_limit_is_left_and_the_teardown_goes_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A teardown gives up on _connect_lock past its limit and leaves _client alone."""
+    address = "AA:BB:CC:DD:EF:67"
+    push_lock, client = _running_with_a_held_lock(address)
+    await push_lock._connect_lock.acquire()
+    try:
+        with (
+            patch("yalexs_ble.push.CONNECT_END_LIMIT", 5.0),
+            caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
+        ):
+            (teardown,) = _stop(push_lock)
+            await asyncio.sleep(0)
+            await _loop_clock_moves_on(5.0)
+            await asyncio.wait_for(teardown, 1)
+    finally:
+        push_lock._connect_lock.release()
+
+    assert _warnings(caplog) == [
+        "Test Lock: The connect or close did not end 5.0 seconds after the stop"
+    ]
+    client.disconnect.assert_not_called()
+    assert push_lock._client is client
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_whose_update_and_connect_overrun_ends_by_the_connect_limit_from_the_stop(  # noqa: E501
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A teardown ends CONNECT_END_LIMIT after the stop, its update's wait included."""
+    address = "AA:BB:CC:DD:EF:68"
+    push_lock, client = _running_with_a_held_lock(address)
+    released = asyncio.Event()
+    update_task = await _update_ignoring_its_cancel(push_lock, released)
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    clock_offset = 0.0
+    await push_lock._connect_lock.acquire()
+    with _loop_errors() as loop_errors:
+        try:
+            with (
+                patch("yalexs_ble.push.UPDATE_END_LIMIT", 5.0),
+                patch("yalexs_ble.push.CONNECT_END_LIMIT", 8.0),
+                patch.object(loop, "time", lambda: real_time() + clock_offset),
+                caplog.at_level(logging.WARNING, logger="yalexs_ble.push"),
+            ):
+                (teardown,) = _stop(push_lock)
+                await asyncio.sleep(0)
+                clock_offset = 8.0
+                await asyncio.wait_for(teardown, 1)
+        finally:
+            push_lock._connect_lock.release()
+            released.set()
+        await asyncio.wait({update_task}, timeout=1)
+        assert update_task.done()
+        del update_task
+
+    assert _warnings(caplog) == [
+        "Test Lock: The canceled update did not end in 5.0 seconds",
+        "Test Lock: The connect or close did not end 8.0 seconds after the stop",
+    ]
+    client.disconnect.assert_not_called()
+    assert loop_errors == []
+
+
+@pytest.mark.asyncio
+async def test_a_lock_marked_closing_refuses_both_sessions_writes() -> None:
+    """A Lock marked closing refuses a write on either session it connected."""
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:F0:96")
+    written: list[str] = []
+    real_write = client.write_gatt_char
+
+    async def write(char: Any, data: bytes, _response: bool) -> None:
+        written.append(char.uuid)
+        await real_write(char, data, _response)
+
+    client.write_gatt_char = write  # type: ignore[method-assign]
+    lock.mark_closing()
+    with pytest.raises(DisconnectedError, match=r"^Test Lock: closing$"):
+        await lock.lock_status()
+    assert lock.secure_session is not None
+    with pytest.raises(DisconnectedError, match=r"^Test Lock: closing$"):
+        await lock.secure_session.execute(lock.secure_session.build_command(0x01), "x")
+    assert written == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("name", "args", "error", "match"),
     [*STATUS_TYPE_BAD_ARGUMENTS],
 )
@@ -9559,3 +11911,323 @@ async def test_push_commands_refuse_a_bad_argument(
 
     ensure_connected.assert_not_awaited()
     assert not caplog.records
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("waited", "ends_link", "disconnect_calls", "log"),
+    [
+        (False, False, 2, ["connect", "disconnect request", "connected=False"]),
+        (True, False, 2, ["connect", "disconnect request", "connected=False"]),
+        (True, True, 1, ["connect"]),
+    ],
+    ids=["ended-link-up", "waited-link-up", "waited-link-down"],
+)
+async def test_disconnect_sends_a_request_when_a_raised_disconnect_left_the_link_up(
+    caplog: pytest.LogCaptureFixture,
+    waited: bool,
+    ends_link: bool,
+    disconnect_calls: int,
+    log: list[str],
+) -> None:
+    """Lock.disconnect() sends a request if a raised disconnect left the link up."""
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:EE:E6")
+    real_disconnect = client.disconnect
+    released = asyncio.Event()
+    if not waited:
+        released.set()
+
+    async def disconnect() -> None:
+        if disconnect_mock.await_count > 1:
+            await real_disconnect()
+            return
+        await released.wait()
+        if ends_link:
+            client.link_down()
+        raise BleakError("disconnect refused")
+
+    caplog.set_level(logging.DEBUG, logger="yalexs_ble.session")
+    client.next_write_error[WRITE_CHARACTERISTIC] = _GATT_ERROR
+    with patch.object(client, "disconnect", side_effect=disconnect) as disconnect_mock:
+        with pytest.raises(BleakError):
+            await lock.lock_status()
+        for _ in range(3):
+            await asyncio.sleep(0)
+        closing = asyncio.create_task(lock.disconnect())
+        await asyncio.sleep(0)
+        released.set()
+        await asyncio.wait_for(closing, 1)
+
+    assert "Disconnect after a failed write raised" in caplog.text
+    assert disconnect_mock.await_count == disconnect_calls
+    assert not client.is_connected
+    assert proxy.log == log
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "raised"),
+    [
+        (BleakError("disconnect refused"), False),
+        (TimeoutError(), False),
+        (AttributeError("no attribute"), False),
+        (EOFError("eof"), False),
+        (BrokenPipeError("pipe"), False),
+        (RuntimeError("backend fault"), True),
+    ],
+    ids=[
+        "bleak-error",
+        "timeout",
+        "attribute-error",
+        "eof-error",
+        "broken-pipe",
+        "runtime-error",
+    ],
+)
+async def test_disconnect_logs_a_known_request_failure_and_raises_any_other(
+    caplog: pytest.LogCaptureFixture, error: Exception, raised: bool
+) -> None:
+    """Lock.disconnect() logs a BLEAK_RETRY_EXCEPTIONS error and raises others."""
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:EE:E7")
+
+    with (
+        patch.object(client, "disconnect", side_effect=error) as disconnect_mock,
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.session"),
+        pytest.raises(type(error)) if raised else nullcontext(),
+    ):
+        await asyncio.wait_for(lock.disconnect(), 1)
+
+    disconnect_mock.assert_awaited_once()
+    assert _logged_errors(caplog, "Test Lock: Failed to disconnect from lock") == (
+        [] if raised else [(logging.DEBUG, error)]
+    )
+
+
+def _never_started_with_lock_info(address: str) -> PushLock:
+    """A PushLock never started, with lock info and a BLEDevice at its address."""
+    push_lock = _never_started(address)
+    push_lock._lock_info = TEST_LOCK_INFO
+    return push_lock
+
+
+async def _key_error(_writing: asyncio.Event) -> None:
+    """A write refused with the error the session reads as a wrong key."""
+    await asyncio.sleep(0)
+    raise _GATT_ERROR_133
+
+
+async def _held(event: asyncio.Event) -> None:
+    """Set event, then never return."""
+    event.set()
+    await asyncio.Event().wait()
+
+
+@contextmanager
+def _loop_errors() -> Iterator[list[dict[str, Any]]]:
+    """Yield the contexts the running loop's exception handler gets in the block.
+
+    Garbage is collected at the block's end, so a task whose error was never
+    retrieved is reported.
+    """
+    loop = asyncio.get_running_loop()
+    contexts: list[dict[str, Any]] = []
+    loop.set_exception_handler(lambda _loop, context: contexts.append(context))
+    try:
+        yield contexts
+    finally:
+        gc.collect()
+        loop.set_exception_handler(None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_write", "raised", "disconnect_error", "above_debug"),
+    [
+        (None, None, TimeoutError, []),
+        (_key_error, AuthError, TimeoutError, []),
+        (_held, asyncio.CancelledError, TimeoutError, []),
+        (None, None, RuntimeError, [_DISCONNECT_RAISED]),
+        (
+            _key_error,
+            AuthError,
+            RuntimeError,
+            [_FAILED_WRITE_DISCONNECT_RAISED, _DISCONNECT_RAISED],
+        ),
+        (
+            _held,
+            asyncio.CancelledError,
+            RuntimeError,
+            [_FAILED_WRITE_DISCONNECT_RAISED, _DISCONNECT_RAISED],
+        ),
+    ],
+    ids=[
+        "answered-timeout",
+        "auth-error-timeout",
+        "cancelled-timeout",
+        "answered-runtime-error",
+        "auth-error-runtime-error",
+        "cancelled-runtime-error",
+    ],
+)
+async def test_validate_ends_as_its_update_did_when_its_disconnect_raises(
+    caplog: pytest.LogCaptureFixture,
+    first_write: Callable[[asyncio.Event], Awaitable[None]] | None,
+    raised: type[BaseException] | None,
+    disconnect_error: type[Exception],
+    above_debug: list[tuple[str, int, str]],
+) -> None:
+    """validate() ends as its update did when its closing disconnect raises."""
+    address = "AA:BB:CC:DD:EE:EB"
+    proxy = EspProxy()
+    push_lock = _never_started_with_lock_info(address)
+    writing = asyncio.Event()
+    real_write = EspClient.write_gatt_char
+
+    async def write(client: EspClient, char: Any, data: bytes, response: bool) -> None:
+        if first_write is not None and char.uuid == WRITE_CHARACTERISTIC:
+            await first_write(writing)
+        await real_write(client, char, data, response)
+
+    async def disconnect(_client: EspClient) -> None:
+        raise disconnect_error
+
+    if raised is AuthError:
+        for _ in range(AUTH_FAILURE_TO_START_REAUTH - 1):
+            _AUTH_FAILURE_HISTORY.auth_failed(address)
+    try:
+        with (
+            esp_backend(proxy),
+            patch.object(EspClient, "write_gatt_char", write),
+            patch.object(EspClient, "disconnect", disconnect),
+            caplog.at_level(logging.DEBUG, logger="yalexs_ble"),
+        ):
+            validating = asyncio.create_task(push_lock.validate())
+            if raised is asyncio.CancelledError:
+                await asyncio.wait_for(writing.wait(), 1)
+                validating.cancel()
+            with pytest.raises(raised) if raised is not None else nullcontext():
+                await validating
+            await push_lock._wait_for(_PENDING_CLOSES, "link closes")
+    finally:
+        _AUTH_FAILURE_HISTORY.auth_success(address)
+
+    assert _failures_above_debug(caplog) == above_debug
+    closing_message = (
+        "Test Lock: Failed to disconnect from lock"
+        if disconnect_error is TimeoutError
+        else "Test Lock: Disconnect raised"
+    )
+    [closing] = [r for r in caplog.records if r.getMessage() == closing_message]
+    assert isinstance(closing.exc_info[1], disconnect_error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("always_connected", "started_during_the_update", "timer_armed"),
+    [(False, False, True), (True, False, False), (False, True, True)],
+    ids=["demand-connection", "always-connected", "started-during-the-update"],
+)
+async def test_validate_on_a_started_lock_leaves_its_link_up(
+    always_connected: bool, started_during_the_update: bool, timer_armed: bool
+) -> None:
+    """validate() on a lock running when its update ends leaves its link and timer."""
+    address = "AA:BB:CC:DD:EE:ED"
+    proxy = EspProxy()
+    push_lock = _named_push_lock(address, always_connected=always_connected)
+    push_lock._lock_info = TEST_LOCK_INFO
+    if not started_during_the_update:
+        await _start(push_lock)
+    _on_a_device(push_lock)
+    writing = asyncio.Event()
+    released = asyncio.Event()
+    real_write = EspClient.write_gatt_char
+
+    async def write(client: EspClient, char: Any, data: bytes, response: bool) -> None:
+        if started_during_the_update and not released.is_set():
+            writing.set()
+            await released.wait()
+        await real_write(client, char, data, response)
+
+    with esp_backend(proxy), patch.object(EspClient, "write_gatt_char", write):
+        validating = asyncio.create_task(push_lock.validate())
+        if started_during_the_update:
+            await asyncio.wait_for(writing.wait(), 1)
+            await _start(push_lock)
+            released.set()
+        await validating
+
+    assert proxy.log == ["connect"]
+    assert push_lock.is_connected
+    assert (push_lock._disconnect_timer is not None) is timer_armed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "always_connected", [False, True], ids=["demand-connection", "always-connected"]
+)
+@pytest.mark.parametrize(
+    "event",
+    [
+        lambda push_lock: push_lock._state_callback([LockStatus.LOCKED]),
+        lambda push_lock: push_lock._complete_operation(time.monotonic()),
+    ],
+    ids=["status push", "command finished"],
+)
+async def test_a_stopped_lock_arms_no_disconnect_timer(
+    always_connected: bool, event: Callable[[PushLock], None]
+) -> None:
+    """A status push or finished command after a stop does not arm _disconnect_timer."""
+    push_lock = _named_push_lock("AA:BB:CC:DD:EF:5A", always_connected=always_connected)
+    await _start(push_lock)
+    push_lock._cancel()
+
+    event(push_lock)
+
+    assert push_lock._disconnect_timer is None
+    await asyncio.gather(*push_lock._background_tasks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "logged", "traceback", "connects"),
+    [
+        (
+            BleakNotFoundError("Failed to connect after 4 attempt(s): not found"),
+            "Test Lock: Failed to connect to the lock: "
+            "Failed to connect after 4 attempt(s): not found",
+            False,
+            1,
+        ),
+        (
+            BleakConnectionError("Failed to connect after 4 attempt(s): Disconnected"),
+            "Test Lock: Bluetooth error updating",
+            True,
+            DEFAULT_ATTEMPTS,
+        ),
+    ],
+    ids=["not-found", "connection-error"],
+)
+async def test_an_update_that_cannot_connect_logs_one_error_from_the_cycle(
+    error: Exception,
+    logged: str,
+    traceback: bool,
+    connects: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An update whose connects all fail logs one error, from the update cycle."""
+    push_lock = _backoff_lock("AA:BB:CC:DD:EE:DF", always_connected=False)
+    push_lock.set_ble_device(BLEDevice(push_lock.address, "Test Lock", None))
+    establish = AsyncMock(side_effect=error)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble"),
+        patch("yalexs_ble.lock.establish_connection", establish),
+    ):
+        await push_lock._execute_deferred_update()
+
+    assert establish.await_count == connects
+    assert _records_above_debug(caplog) == [
+        ("yalexs_ble.push", logging.ERROR, logged, traceback)
+    ]

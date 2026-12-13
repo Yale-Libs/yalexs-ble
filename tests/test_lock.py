@@ -7,7 +7,8 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from bleak.exc import BleakError
+from bleak.backends import BleakBackend
+from bleak.exc import BleakDBusError, BleakError
 from bleak_retry_connector import BLEDevice
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -24,9 +25,13 @@ from yalexs_ble.const import (
     FIRMWARE_REVISION_CHARACTERISTIC,
     MECHANICAL_OPERATION_ERRORS,
     MODEL_NUMBER_CHARACTERISTIC,
+    READ_CHARACTERISTIC,
     RESPONSE_FRAME_LEN,
+    SECURE_READ_CHARACTERISTIC,
+    SECURE_WRITE_CHARACTERISTIC,
     SERIAL_NUMBER_CHARACTERISTIC,
     VALUE_TO_LOCK_STATUS,
+    WRITE_CHARACTERISTIC,
     AutoLockMode,
     AutoLockState,
     BatteryState,
@@ -54,6 +59,7 @@ from yalexs_ble.lock import (
     _settings_response_matcher,
     convert_voltage_to_percentage,
 )
+from yalexs_ble.secure_session import SecureSession
 from yalexs_ble.session import (
     COOLDOWN_TIME,
     AuthError,
@@ -137,10 +143,10 @@ async def test_connection_canceled_on_disconnect() -> None:
 async def test_a_connect_that_fails_names_its_cause(
     error: TimeoutError, cause: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A connect that fails logs its cause at ERROR."""
     lock = _make_lock()
 
     with (
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble.lock"),
         patch("yalexs_ble.lock.establish_connection", AsyncMock(side_effect=error)),
         pytest.raises(TimeoutError),
     ):
@@ -148,7 +154,7 @@ async def test_a_connect_that_fails_names_its_cause(
 
     assert (
         "yalexs_ble.lock",
-        logging.ERROR,
+        logging.DEBUG,
         f"mylock: Failed to connect to the lock: {cause}",
     ) in caplog.record_tuples
 
@@ -1120,7 +1126,13 @@ def _connected_lock(
     lock = _make_lock(state_callback)
     client = connected_client()
     session = Session(
-        client, "mylock", asyncio.Lock(), set(), lock._internal_state_callback
+        client,
+        "mylock",
+        asyncio.Lock(),
+        set(),
+        lock._failed_write_disconnects,
+        lock._closing,
+        lock._internal_state_callback,
     )
     session.decrypt = bytes  # type: ignore[method-assign, assignment]
     session.cipher_encrypt = MagicMock(update=bytes)
@@ -1789,7 +1801,13 @@ def _make_connected_lock_with_session(
     lock.client = client
     lock.secure_session = MagicMock()
     session = Session(
-        client, "mylock", asyncio.Lock(), set(), lock._internal_state_callback
+        client,
+        "mylock",
+        asyncio.Lock(),
+        set(),
+        lock._failed_write_disconnects,
+        lock._closing,
+        lock._internal_state_callback,
     )
     session.cipher_encrypt = Cipher(
         algorithms.AES(bytes(16)),
@@ -2136,67 +2154,6 @@ def test_op_response_callback_fires_on_op_responses_not_acks() -> None:
     lock._parse_state(_op_response_frame(Commands.UNLOCK, OperationError.MECH_POSITION))
 
     assert op_calls == [1, 1]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("stop_notify_error", "shutdown_error", "logger", "logged"),
-    [
-        pytest.param(
-            EOFError(),
-            None,
-            "yalexs_ble.session",
-            "mylock: D-Bus stopping notify: EOFError",
-            id="stop-notify-eof",
-        ),
-        pytest.param(
-            BleakError(),
-            None,
-            "yalexs_ble.session",
-            "mylock: Bleak error stopping notify: BleakError",
-            id="stop-notify-bleak",
-        ),
-        pytest.param(
-            None,
-            TimeoutError(),
-            "yalexs_ble.lock",
-            "mylock: Failed to cleanly disconnect from lock: TimeoutError",
-            id="shutdown-command-timeout",
-        ),
-        pytest.param(
-            None,
-            ResponseError("bad frame"),
-            "yalexs_ble.lock",
-            "mylock: Failed to cleanly disconnect from lock: bad frame",
-            id="shutdown-command-library-error-with-message",
-        ),
-    ],
-)
-async def test_a_shutdown_step_that_fails_logs_its_cause(
-    stop_notify_error: Exception | None,
-    shutdown_error: Exception | None,
-    logger: str,
-    logged: str,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A disconnect logs a shutdown step's failure with its message or type name."""
-    lock, session = _connected_lock()
-    client = lock.client
-    assert isinstance(client, MagicMock)
-    client.start_notify = AsyncMock()
-    client.stop_notify = AsyncMock(side_effect=stop_notify_error)
-    await session.start_notify()
-    lock.is_secure = True
-    lock.secure_session = MagicMock(
-        build_command=MagicMock(return_value=bytearray(RESPONSE_FRAME_LEN)),
-        execute=AsyncMock(side_effect=shutdown_error, return_value=None),
-        stop_notify=AsyncMock(),
-    )
-
-    with caplog.at_level(logging.DEBUG, logger="yalexs_ble"):
-        await lock.disconnect()
-
-    assert (logger, logging.DEBUG, logged) in caplog.record_tuples
 
 
 @pytest.mark.asyncio
@@ -2571,3 +2528,623 @@ async def test_commands_refuse_a_bad_argument_and_write_nothing(
         await getattr(lock, method)(*args)
 
     session.client.write_gatt_char.assert_not_awaited()
+
+
+class _TwoChannelClient:
+    """A connected client whose stop_notify ends a characteristic's notifications.
+
+    A secure write is answered with 0x8B unless answer_secure_writes is False.
+    Writes, delivered frames and stop_notify calls are logged in events.
+    """
+
+    def __init__(self) -> None:
+        self.is_connected = True
+        self.answer_secure_writes = True
+        self.events: list[str] = []
+        self.callbacks: dict[str, Callable[[int, bytearray], None]] = {}
+        self.services = MagicMock(get_characteristic=lambda uuid: uuid)
+        self.disconnect = AsyncMock()
+        self.written = asyncio.Event()
+
+    async def start_notify(
+        self, char: str, callback: Callable[[int, bytearray], None]
+    ) -> None:
+        self.callbacks[char] = callback
+
+    async def stop_notify(self, char: str) -> None:
+        self.events.append(f"stop notify {char}")
+        del self.callbacks[char]
+
+    async def write_gatt_char(self, char: str, data: bytes, _response: bool) -> None:
+        self.events.append(f"write {char}")
+        self.written.set()
+        if char == SECURE_WRITE_CHARACTERISTIC and self.answer_secure_writes:
+            reply = bytearray(data)
+            reply[0x00] = 0x8B
+            reply[0x0C:0x10] = util._security_checksum(reply).to_bytes(4, "little")
+            asyncio.get_running_loop().call_soon(self.deliver, char, bytes(reply))
+
+    def deliver(self, char: str, frame: bytes) -> None:
+        """Deliver frame on the read characteristic paired with char, if notifying."""
+        read = (
+            SECURE_READ_CHARACTERISTIC
+            if char == SECURE_WRITE_CHARACTERISTIC
+            else READ_CHARACTERISTIC
+        )
+        if callback := self.callbacks.get(read):
+            self.events.append(f"frame {frame[0x00]:02x} on {read}")
+            callback(0, bytearray(frame))
+
+
+async def _lock_on_two_channels() -> tuple[Lock, _TwoChannelClient]:
+    """A connected secure Lock over a real Session and SecureSession, both notifying."""
+    lock = _make_lock()
+    client = _TwoChannelClient()
+    lock.client = client
+    lock.session = Session(
+        client,
+        "mylock",
+        lock._lock,
+        lock._disconnected_futures,
+        lock._failed_write_disconnects,
+        lock._closing,
+        lock._internal_state_callback,
+    )
+    lock.secure_session = SecureSession(
+        client,
+        "mylock",
+        lock._lock,
+        lock._disconnected_futures,
+        lock._failed_write_disconnects,
+        lock._closing,
+        1,
+    )
+    for session in (lock.session, lock.secure_session):
+        session.cipher_encrypt = MagicMock(update=bytes)
+        await session.start_notify()
+    lock.is_secure = True
+    return lock, client
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_lets_the_operation_in_flight_finish() -> None:
+    """An operation waiting for its acknowledgment at a disconnect returns its result.
+
+    The shutdown command is written after the operation's frames.
+    """
+    lock, client = await _lock_on_two_channels()
+    client.answer_secure_writes = False
+    assert lock.secure_session is not None
+    shutdown_started = asyncio.Event()
+    write_without_reply = lock.secure_session.write_without_reply
+
+    async def shutdown(*args: Any) -> None:
+        shutdown_started.set()
+        await write_without_reply(*args)
+
+    results: list[bool] = []
+    operation = asyncio.create_task(lock.force_lock(result_callback=results.append))
+    await asyncio.wait_for(client.written.wait(), 1)
+    with patch.object(lock.secure_session, "write_without_reply", shutdown):
+        disconnect = asyncio.create_task(lock.disconnect())
+        await asyncio.wait_for(shutdown_started.wait(), 1)
+
+        client.deliver(WRITE_CHARACTERISTIC, LOCK_ACK)
+        await asyncio.sleep(0)
+        client.deliver(WRITE_CHARACTERISTIC, _op_response_frame(Commands.LOCK))
+        await asyncio.wait_for(operation, 1)
+        await asyncio.wait_for(disconnect, 1)
+
+    assert results == [True]
+    assert client.events == [
+        f"write {WRITE_CHARACTERISTIC}",
+        f"frame aa on {READ_CHARACTERISTIC}",
+        f"frame bb on {READ_CHARACTERISTIC}",
+        f"write {SECURE_WRITE_CHARACTERISTIC}",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_interrupt_exchanges_ends_the_waiting_exchanges_and_nothing_else() -> (
+    None
+):
+    """interrupt_exchanges() resolves the waiting exchanges' futures and leaves
+    an ended one, the link's state and the disconnect callback alone.
+    """
+    disconnect_callback = MagicMock()
+    lock = Lock(
+        lambda: BLEDevice("aa:bb:cc:dd:ee:ff", "lock"),
+        "0800200c9a66",
+        1,
+        "mylock",
+        lambda _: None,
+        disconnect_callback=disconnect_callback,
+    )
+    loop = asyncio.get_running_loop()
+    futures = {loop.create_future(), loop.create_future()}
+    ended = loop.create_future()
+    ended.cancel()
+    lock._disconnected_futures.update(futures | {ended})
+
+    lock.interrupt_exchanges()
+
+    assert [future.result() for future in futures] == [None, None]
+    assert lock._disconnected_futures == futures | {ended}
+    assert lock._disconnected is False
+    disconnect_callback.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_sends_the_shutdown_once_then_one_request() -> None:
+    """A disconnect with no command in flight writes 0x05 once, then one request.
+
+    Neither session's notifications are stopped.
+    """
+    lock, client = await _lock_on_two_channels()
+    client.disconnect.side_effect = lambda: client.events.append("disconnect")
+
+    await lock.disconnect()
+
+    assert [e for e in client.events if not e.startswith("frame")] == [
+        f"write {SECURE_WRITE_CHARACTERISTIC}",
+        "disconnect",
+    ]
+    client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_answered_only_at_the_write_level_does_not_wait() -> None:
+    """A shutdown write the lock never answers with a frame ends at the write.
+
+    Lock.disconnect() then sends one request.
+    """
+    lock, client = await _lock_on_two_channels()
+    client.answer_secure_writes = False
+
+    await asyncio.wait_for(lock.disconnect(), 0.5)
+
+    assert client.events.count(f"write {SECURE_WRITE_CHARACTERISTIC}") == 1
+    client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_write_without_reply_on_a_down_link_raises_and_writes_nothing() -> None:
+    """write_without_reply with the link down raises DisconnectedError, unwritten."""
+    lock, client = await _lock_on_two_channels()
+    assert lock.secure_session is not None
+    client.is_connected = False
+
+    with pytest.raises(DisconnectedError):
+        await lock.secure_session.write_without_reply(
+            lock.secure_session.build_command(0x05), "shutdown"
+        )
+
+    assert client.events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [BleakError("gatt error"), asyncio.CancelledError()],
+    ids=["bleak", "cancel"],
+)
+async def test_write_without_reply_that_raises_starts_no_failed_write_disconnect(
+    error: BaseException,
+) -> None:
+    """A write_without_reply raising with the link up does not start a disconnect."""
+    lock, client = await _lock_on_two_channels()
+    assert lock.secure_session is not None
+
+    with (
+        patch.object(client, "write_gatt_char", AsyncMock(side_effect=error)),
+        pytest.raises(type(error)),
+    ):
+        await lock.secure_session.write_without_reply(
+            lock.secure_session.build_command(0x05), "shutdown"
+        )
+
+    assert lock.secure_session._disconnect_task is None
+    assert lock._failed_write_disconnects == set()
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_of_a_lock_not_secure_writes_no_shutdown() -> None:
+    """A disconnect of a lock not secure does not write 0x05 and sends one request."""
+    lock, client = await _lock_on_two_channels()
+    lock.is_secure = False
+
+    await lock.disconnect()
+
+    assert client.events == []
+    client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_write_that_ends_with_the_connection_disconnects_once() -> (
+    None
+):
+    """A 0x05 write that fails as the link goes down ends in one request.
+
+    Neither session's notifications are stopped.
+    """
+    lock, client = await _lock_on_two_channels()
+
+    async def write_as_the_link_drops(*_args: Any) -> None:
+        client.is_connected = False
+        raise BleakError("disconnected")
+
+    with patch.object(client, "write_gatt_char", write_as_the_link_drops):
+        await asyncio.wait_for(lock.disconnect(), 1)
+
+    client.disconnect.assert_awaited_once()
+    assert client.events == []
+    assert lock._failed_write_disconnects == set()
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_write_error_outside_the_end_errors_is_raised_after_the_request() -> (  # noqa: E501
+    None
+):
+    """A 0x05 write error outside _SHUTDOWN_END_ERRORS is raised after one request."""
+    lock, client = await _lock_on_two_channels()
+    write_error = RuntimeError("write fault")
+
+    with (
+        patch.object(client, "write_gatt_char", AsyncMock(side_effect=write_error)),
+        pytest.raises(RuntimeError) as raised,
+    ):
+        await asyncio.wait_for(lock.disconnect(), 1)
+
+    assert raised.value is write_error
+    client.disconnect.assert_awaited_once()
+    assert client.events == []
+
+
+@pytest.mark.asyncio
+async def test_a_poll_in_flight_at_a_disconnect_is_not_retried() -> None:
+    """A poll whose answer is rejected during a disconnect raises, unretried.
+
+    The 0x05 write and one request follow it.
+    """
+    lock, client = await _lock_on_two_channels()
+
+    poll = asyncio.create_task(lock.lock_status())
+    await asyncio.wait_for(client.written.wait(), 1)
+    disconnect = asyncio.create_task(lock.disconnect())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert lock._closing.is_set()
+    assert client.events == [f"write {WRITE_CHARACTERISTIC}"]
+
+    client.deliver(WRITE_CHARACTERISTIC, bytes(5))
+    with pytest.raises(DisconnectedError):
+        await asyncio.wait_for(poll, 1)
+    await asyncio.wait_for(disconnect, 1)
+
+    assert client.events.count(f"write {WRITE_CHARACTERISTIC}") == 1
+    assert lock._failed_write_disconnects == set()
+    assert client.events.count(f"write {SECURE_WRITE_CHARACTERISTIC}") == 1
+    client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_uncaught_shutdown_error_waits_for_a_poll_s_failed_write_disconnect() -> (  # noqa: E501
+    None
+):
+    """An uncaught shutdown error is raised after a poll's failed-write disconnect."""
+    lock, client = await _lock_on_two_channels()
+    poll_writing = asyncio.Event()
+    poll_fails = asyncio.Event()
+    released = asyncio.Event()
+    shutdown_error = RuntimeError("shutdown fault")
+
+    async def write(char: str, _data: bytes, _response: bool) -> None:
+        if char == SECURE_WRITE_CHARACTERISTIC:
+            raise shutdown_error
+        poll_writing.set()
+        await poll_fails.wait()
+        raise BleakError("write failed")
+
+    async def disconnect() -> None:
+        await released.wait()
+        client.is_connected = False
+
+    client.disconnect.side_effect = disconnect
+    with patch.object(client, "write_gatt_char", write):
+        poll = asyncio.create_task(lock.lock_status())
+        await asyncio.wait_for(poll_writing.wait(), 1)
+        closing = asyncio.create_task(lock.disconnect())
+        await asyncio.sleep(0)
+        poll_fails.set()
+        with pytest.raises(BleakError):
+            await asyncio.wait_for(poll, 1)
+        await asyncio.wait({closing}, timeout=0.05)
+        assert not closing.done()
+        released.set()
+        with pytest.raises(RuntimeError) as raised:
+            await asyncio.wait_for(closing, 1)
+
+    assert raised.value is shutdown_error
+    client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_read_queued_behind_the_shutdown_is_refused() -> None:
+    """A status poll started while the 0x05 write is in flight is refused unwritten."""
+    lock, client = await _lock_on_two_channels()
+    secure_write_started = asyncio.Event()
+    release = asyncio.Event()
+    write_gatt_char = client.write_gatt_char
+
+    async def held_secure_write(char: str, data: bytes, response: bool) -> None:
+        if char == SECURE_WRITE_CHARACTERISTIC:
+            secure_write_started.set()
+            await release.wait()
+        await write_gatt_char(char, data, response)
+
+    with patch.object(client, "write_gatt_char", held_secure_write):
+        disconnect = asyncio.create_task(lock.disconnect())
+        await asyncio.wait_for(secure_write_started.wait(), 1)
+        poll = asyncio.create_task(lock.lock_status())
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(DisconnectedError):
+            await asyncio.wait_for(poll, 1)
+        await asyncio.wait_for(disconnect, 1)
+
+    assert f"write {WRITE_CHARACTERISTIC}" not in client.events
+    client.disconnect.assert_awaited_once()
+    assert lock._failed_write_disconnects == set()
+
+
+@pytest.mark.asyncio
+async def test_an_unanswered_poll_holds_the_shutdown_until_its_timeout() -> None:
+    """A poll in flight at a disconnect that gets no answer holds the 0x05 write.
+
+    The poll raises TimeoutError, then 0x05 is written and one request sent.
+    """
+    lock, client = await _lock_on_two_channels()
+
+    with patch("yalexs_ble.session.RESPONSE_TIMEOUT", 0.05):
+        poll = asyncio.create_task(lock.lock_status())
+        await asyncio.wait_for(client.written.wait(), 1)
+        disconnect = asyncio.create_task(lock.disconnect())
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(poll, 1)
+        await asyncio.wait_for(disconnect, 1)
+
+    assert client.events[:2] == [
+        f"write {WRITE_CHARACTERISTIC}",
+        f"write {SECURE_WRITE_CHARACTERISTIC}",
+    ]
+    assert client.events.count(f"write {WRITE_CHARACTERISTIC}") == 1
+    client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_releases_a_client_the_lock_dropped() -> None:
+    """A client the lock disconnected is still disconnected to free its resources."""
+    lock = _make_lock()
+    client = MagicMock(is_connected=False, disconnect=AsyncMock())
+    lock.client = client
+
+    with patch.object(lock, "_shutdown_connection", AsyncMock()) as shutdown:
+        await lock.disconnect()
+
+    client.disconnect.assert_awaited_once()
+    shutdown.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_of_a_dropped_client_tolerates_a_bleak_error() -> None:
+    """A BleakError releasing a dropped client does not escape disconnect()."""
+    lock = _make_lock()
+    lock.client = MagicMock(
+        is_connected=False, disconnect=AsyncMock(side_effect=BleakError("gone"))
+    )
+
+    await lock.disconnect()
+
+    lock.client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_without_a_client_does_nothing() -> None:
+    """disconnect() before any connection returns without touching a session."""
+    lock = _make_lock()
+    lock.client = None
+
+    with patch.object(lock, "_shutdown_connection", AsyncMock()) as shutdown:
+        await lock.disconnect()
+
+    shutdown.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_of_a_connected_client_shuts_the_session_down_first() -> None:
+    """A connected client has its secure session shut down, then is disconnected."""
+    lock = _make_lock()
+    client = MagicMock(is_connected=True, disconnect=AsyncMock())
+    lock.client = client
+    shutdown = AsyncMock()
+    parent = MagicMock()
+    parent.attach_mock(shutdown, "shutdown")
+    parent.attach_mock(client.disconnect, "disconnect")
+
+    with patch.object(lock, "_shutdown_connection", shutdown):
+        await lock.disconnect()
+
+    shutdown.assert_awaited_once()
+    client.disconnect.assert_awaited_once()
+    assert [name for name, _, _ in parent.mock_calls] == ["shutdown", "disconnect"]
+
+
+_DBUS_ERROR = BleakDBusError("org.bluez.Error.Failed", ["Disconnect failed"])
+
+
+def _bluez_client(
+    *, connected: bool, errors: Iterable[BaseException | None] = ()
+) -> MagicMock:
+    """Return a BlueZ client whose disconnect raises each of errors in turn."""
+    return MagicMock(
+        backend_id=BleakBackend.BLUEZ_DBUS,
+        is_connected=connected,
+        disconnect=AsyncMock(side_effect=[*errors, None, None, None]),
+    )
+
+
+async def _link_goes_down(lock: Lock, client: MagicMock) -> None:
+    """Drop client's link and let the tasks its disconnected callback starts run."""
+    client.is_connected = False
+    lock.disconnected(client)
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_a_raising_request_on_an_up_link_disconnects_again_at_the_drop() -> None:
+    """A raising request of Lock.disconnect() is followed by one call at the drop."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(connected=True, errors=[TimeoutError()])
+
+    with patch.object(lock, "_shutdown_connection", AsyncMock()):
+        await lock.disconnect()
+    for _ in range(3):
+        await asyncio.sleep(0)
+    calls_while_up = client.disconnect.await_count
+    await _link_goes_down(lock, client)
+
+    assert calls_while_up == 1
+    assert client.disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError(), _DBUS_ERROR, BleakError("gone")],
+    ids=["timeout", "dbus-error", "bleak-error"],
+)
+async def test_a_raising_request_on_a_down_link_disconnects_once_more_at_once(
+    error: Exception,
+) -> None:
+    """A down-link request that raises is followed at once by one more call."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(connected=False, errors=[error])
+
+    await lock.disconnect()
+
+    assert client.disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_request_raising_an_error_it_does_not_log_disconnects_once_more() -> (
+    None
+):
+    """A request error outside BLEAK_RETRY_EXCEPTIONS still escapes after one call."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(connected=False, errors=[RuntimeError()])
+
+    with pytest.raises(RuntimeError):
+        await lock.disconnect()
+
+    assert client.disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_raising_request_after_a_failed_write_disconnects_once_more() -> None:
+    """The request after a failed-write disconnect that raises is followed later."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(connected=True, errors=[BleakError("busy")])
+    lock._failed_write_disconnects.add(
+        asyncio.get_running_loop().create_task(asyncio.sleep(0))
+    )
+
+    await lock.disconnect()
+    calls_while_up = client.disconnect.await_count
+    await _link_goes_down(lock, client)
+
+    assert calls_while_up == 1
+    assert client.disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_raising_call_after_a_raising_request_is_not_repeated() -> None:
+    """When the further call raises too, no later drop or request adds another."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(
+        connected=False, errors=[BleakError("first"), BleakError("second")]
+    )
+
+    await lock.disconnect()
+    await _link_goes_down(lock, client)
+
+    assert client.disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_second_raising_request_adds_no_further_call() -> None:
+    """Two raising requests on a client are followed by one further call."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(
+        connected=False, errors=[BleakError("1"), None, BleakError("2")]
+    )
+
+    await lock.disconnect()
+    await lock.disconnect()
+
+    assert client.disconnect.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_a_link_that_drops_twice_gets_one_further_call() -> None:
+    """A second disconnected callback does not start a second further call."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(connected=True, errors=[TimeoutError()])
+
+    with patch.object(lock, "_shutdown_connection", AsyncMock()):
+        await lock.disconnect()
+    await _link_goes_down(lock, client)
+    await _link_goes_down(lock, client)
+
+    assert client.disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "level"),
+    [(BleakError("gone"), logging.DEBUG), (RuntimeError("bus"), logging.INFO)],
+    ids=["retry-exception", "other-exception"],
+)
+async def test_a_raising_further_call_is_logged_with_its_traceback(
+    caplog: pytest.LogCaptureFixture, error: Exception, level: int
+) -> None:
+    """The further call's error is logged with its traceback, never raised."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(connected=True, errors=[TimeoutError(), error])
+
+    with (
+        patch.object(lock, "_shutdown_connection", AsyncMock()),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble"),
+    ):
+        await lock.disconnect()
+        await _link_goes_down(lock, client)
+
+    assert [
+        (r.levelno, r.exc_info[1])
+        for r in caplog.records
+        if r.getMessage() == "mylock: Disconnect after a failed disconnect raised"
+        and r.exc_info
+    ] == [(level, error)]
+
+
+@pytest.mark.asyncio
+async def test_a_raising_request_on_a_proxy_client_gets_no_further_call() -> None:
+    """A client not on BlueZ is not disconnected again after its request raised."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(connected=False, errors=[TimeoutError()])
+    client.backend_id = "ESPHomeClient"
+
+    await lock.disconnect()
+    await _link_goes_down(lock, client)
+
+    client.disconnect.assert_awaited_once()

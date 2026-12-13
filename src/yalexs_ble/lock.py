@@ -8,7 +8,9 @@ from collections.abc import AsyncGenerator, Callable, Iterable
 from typing import Any, TypeVar, cast
 
 from bleak import BleakError
+from bleak.backends import BleakBackend
 from bleak_retry_connector import (
+    BLEAK_RETRY_EXCEPTIONS,
     MAX_CONNECT_ATTEMPTS,
     BleakClientWithServiceCache,
     BLEDevice,
@@ -50,6 +52,7 @@ from .session import (
     ResponseError,
     Session,
     YaleXSBLEError,
+    _disconnect_client,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -281,6 +284,7 @@ class ActivityLogOverrunError(ResponseError):
 
 
 _GETLOG_MATCHER = _poll_response_matcher(Commands.GETLOG.value)
+_SHUTDOWN_END_ERRORS = (*BLEAK_RETRY_EXCEPTIONS, YaleXSBLEError)
 
 
 class Lock:
@@ -309,8 +313,14 @@ class Lock:
         # Called on every LOCK/UNLOCK op-response, ours or not.
         self._op_response_callback = op_response_callback
         self._disconnected = False
+        self._connect_unfinished = False
         self._disconnect_callback = disconnect_callback
         self._disconnected_futures: set[asyncio.Future[None]] = set()
+        self._failed_write_disconnects: set[asyncio.Task[None]] = set()
+        self._closing = asyncio.Event()
+        # Set once a disconnect request on the client has raised.
+        self._disconnect_failed = False
+        self._second_disconnect: asyncio.Task[None] | None = None
 
     def set_name(self, name: str) -> None:
         self.name = name
@@ -323,12 +333,22 @@ class Lock:
     def disconnected(self, *args: Any, **kwargs: Any) -> None:
         _LOGGER.debug("%s: Disconnected from lock callback", self.name)
         self._disconnected = True
+        self.interrupt_exchanges()
+        self._disconnected_futures.clear()
+        if self._disconnect_failed and self._second_disconnect is None:
+            self._start_second_disconnect()
+        if self._disconnect_callback:
+            self._disconnect_callback()
+
+    def mark_closing(self) -> None:
+        """Refuse every later write of either session but the close's own."""
+        self._closing.set()
+
+    def interrupt_exchanges(self) -> None:
+        """End every exchange waiting on either session with DisconnectedError."""
         for future in self._disconnected_futures:
             if not future.done():
                 future.set_result(None)
-        self._disconnected_futures.clear()
-        if self._disconnect_callback:
-            self._disconnect_callback()
 
     async def connect(self, max_attempts: int = MAX_CONNECT_ATTEMPTS) -> None:
         """Connect to the lock."""
@@ -336,6 +356,7 @@ class Lock:
             "%s: Connecting to the lock",
             self.name,
         )
+        self._connect_unfinished = True
         try:
             self.client = await establish_connection(
                 BleakClientWithServiceCache,
@@ -347,7 +368,9 @@ class Lock:
                 max_attempts=max_attempts,
             )
         except (TimeoutError, BleakError) as err:
-            _LOGGER.error(
+            # The caller gets the failure and decides whether to retry, so it
+            # is logged at debug.
+            _LOGGER.debug(
                 "%s: Failed to connect to the lock: %s",
                 self.name,
                 util._exc_cause(err),
@@ -360,14 +383,20 @@ class Lock:
             self.name,
             self._lock,
             self._disconnected_futures,
+            self._failed_write_disconnects,
+            self._closing,
             self._internal_state_callback,
+            self._after_failed_disconnect,
         )
         self.secure_session = SecureSession(
             self.client,
             self.name,
             self._lock,
             self._disconnected_futures,
+            self._failed_write_disconnects,
+            self._closing,
             self.key_index,
+            self._after_failed_disconnect,
         )
         session = self.session
         secure_session = self.secure_session
@@ -392,6 +421,7 @@ class Lock:
                 await self._handle_missing_characteristic(error_desc)
             raise
         await self.session.start_notify()
+        self._connect_unfinished = False
 
     async def _handle_missing_characteristic(self, char_uuid: str) -> None:
         """Handle missing characteristic."""
@@ -1035,62 +1065,107 @@ class Lock:
         )
 
     async def disconnect(self) -> None:
-        """Disconnect from the lock."""
+        """Disconnect from the lock; wait for any disconnect a failed write started."""
+        self.mark_closing()
         _LOGGER.debug("%s: Disconnecting from the lock", self.name)
-        if not self.client or not self.client.is_connected:
-            return
-
-        try:
-            await self._shutdown_connection()
-        except BleakError:
-            _LOGGER.debug(
-                "%s: Failed to shutdown connection to lock", self.name, exc_info=True
-            )
-        finally:
+        # Once a failed write has started a disconnect, the answer to a second request
+        # can end the next client's link to the address.
+        if self._link_up and not self._failed_write_disconnects:
             try:
-                await self.client.disconnect()
-            except BleakError:
-                _LOGGER.debug(
-                    "%s: Failed to disconnect from lock", self.name, exc_info=True
-                )
+                try:
+                    await self._shutdown_connection()
+                finally:
+                    if not self._failed_write_disconnects:
+                        await self._request_disconnect()
+            except Exception:
+                await self._wait_for_disconnect_after_failed_write()
+                raise
+        elif self.client and not self._link_up and not self._failed_write_disconnects:
+            # Bleak's BlueZ backend holds a dropped client's D-Bus connection
+            # until disconnect() is called.
+            await self._request_disconnect()
+        await self._wait_for_disconnect_after_failed_write()
+
+    @property
+    def _link_up(self) -> bool:
+        """Return True if the BLE client's link is up."""
+        return bool(self.client and self.client.is_connected)
+
+    async def _request_disconnect(self) -> None:
+        """Request a disconnect, logging a BLEAK_RETRY_EXCEPTIONS error it raises."""
+        assert self.client is not None  # nosec
+        await _disconnect_client(
+            self.client,
+            self.name,
+            "Failed to disconnect from lock",
+            self._after_failed_disconnect,
+        )
+
+    async def _after_failed_disconnect(self) -> None:
+        """Disconnect a BlueZ client once more after a disconnect request on it raised.
+
+        The call is made once the link reads down: at once, or from disconnected().
+        """
+        if (
+            self._disconnect_failed
+            or self.client is None
+            or self.client.backend_id != BleakBackend.BLUEZ_DBUS
+        ):
+            return
+        self._disconnect_failed = True
+        if not self._link_up:
+            await self._start_second_disconnect()
+
+    def _start_second_disconnect(self) -> asyncio.Task[None]:
+        """Start the one further disconnect of a client whose request raised."""
+        task = asyncio.get_running_loop().create_task(self._disconnect_again())
+        self._second_disconnect = task
+        return task
+
+    async def _disconnect_again(self) -> None:
+        """Disconnect the client again, logging any error it raises."""
+        assert self.client is not None  # nosec
+        _LOGGER.debug("%s: Disconnecting again after a failed disconnect", self.name)
+        what = "Disconnect after a failed disconnect raised"
+        try:
+            await _disconnect_client(self.client, self.name, what)
+        except Exception:
+            _LOGGER.info("%s: %s", self.name, what, exc_info=True)
+
+    async def _wait_for_disconnect_after_failed_write(self) -> None:
+        """Wait for running failed-write disconnects; disconnect a link they left up."""
+        if not self._failed_write_disconnects:
+            return
+        if pending := {t for t in self._failed_write_disconnects if not t.done()}:
+            await asyncio.wait(pending)
+        if self._link_up:
+            await self._request_disconnect()
 
     async def _shutdown_connection(self) -> None:
         """Shutdown the connection."""
         _LOGGER.debug("%s: Shutting down the connection", self.name)
-        if self.session:
-            await self.session.stop_notify()
         if not self.is_secure or not self.secure_session or self._disconnected:
             return
         cmd = self.secure_session.build_command(0x05)
         cmd[0x11] = 0x00
-        response = None
         try:
-            response = await self.secure_session.execute(cmd, "shutdown")
-            await self.secure_session.stop_notify()
-        except (AuthError, DisconnectedError):
-            # Lock already disconnected us, or a failed write on this session is
-            # ending the link
-            return
-        except (TimeoutError, BleakError, EOFError, YaleXSBLEError) as err:
-            if not util.is_disconnected_error(err):
-                _LOGGER.debug(
-                    "%s: Failed to cleanly disconnect from lock: %s",
-                    self.name,
-                    util._exc_cause(err),
-                )
-            return
-        if response and response[0] != 0x8B:
+            await self.secure_session.write_without_reply(cmd, "shutdown")
+        # The lock ends the link on the shutdown command, so a link error here is the
+        # write's normal end.
+        except _SHUTDOWN_END_ERRORS as err:
             _LOGGER.debug(
-                "%s: Unexpected response to DISCONNECT: %s", self.name, response.hex()
+                "%s: Shutdown write ended: %s",
+                self.name,
+                util._exc_cause(err),
             )
 
     @property
     def is_connected(self) -> bool:
-        """Return True if the lock is connected."""
+        """Return True if the lock is connected and its last connect() completed."""
         return bool(
-            self.client
-            and self.client.is_connected
+            self._link_up
             and self.session
             and self.secure_session
             and not self._disconnected
+            and not self._connect_unfinished
         )

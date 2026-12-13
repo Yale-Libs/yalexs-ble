@@ -289,6 +289,47 @@ class AuthFailureHistory:
 _AUTH_FAILURE_HISTORY = AuthFailureHistory()
 
 
+class _PendingTasks:
+    """Hold each address's running tasks of one kind until each ends."""
+
+    def __init__(self) -> None:
+        self._tasks: dict[str, set[asyncio.Task[None]]] = {}
+
+    def pending(self, address: str) -> set[asyncio.Task[None]]:
+        """Return the address's running tasks, whatever its letter case."""
+        return set(self._tasks.get(address.upper(), ()))
+
+    def record(self, address: str, task: asyncio.Task[None]) -> None:
+        """Hold task among the address's tasks until it ends."""
+        key = address.upper()
+        self._tasks.setdefault(key, set()).add(task)
+        task.add_done_callback(functools.partial(self._forget, key))
+
+    def _forget(self, key: str, task: asyncio.Task[None]) -> None:
+        """Remove task from the key's tasks."""
+        self._tasks[key].discard(task)
+
+
+_PENDING_TEARDOWNS = _PendingTasks()
+
+# How long a close's waiters wait from its start; at the deadline the close's
+# exchanges are interrupted.
+CLOSE_DEADLINE = 90.0
+
+# How long a stop's teardown waits for its canceled update; bleak's own bound on a
+# BlueZ disconnection.
+UPDATE_END_LIMIT = 10.0
+
+# How long after a stop its teardown waits for _connect_lock, which a connect or a
+# close holds.
+CONNECT_END_LIMIT = UPDATE_END_LIMIT + CLOSE_DEADLINE
+
+_PENDING_CLOSES = _PendingTasks()
+
+# Holds each close's task until it ends, after its waiters stop waiting for it.
+_RUNNING_CLOSES = _PendingTasks()
+
+
 def retry_bluetooth_connection_error(
     func: WrapFuncType | None = None,
     *,
@@ -513,6 +554,8 @@ class PushLock:
         self._cancel_deferred_update: asyncio.TimerHandle | None = None
         self._client: Lock | None = None
         self._connect_lock = asyncio.Lock()
+        self._closing = False
+        self._connect_task: asyncio.Task[None] | None = None
         self._seen_this_session: set[
             type[LockStatus | DoorStatus | BatteryState | AuthState | AutoLockState]
         ] = set()
@@ -829,7 +872,7 @@ class PushLock:
 
     def _reset_disconnect_timer(self) -> None:
         """Reset disconnect timer."""
-        if self._always_connected and self._running:
+        if self._always_connected or not self._running:
             return
         self._cancel_disconnect_timer()
         self._expected_disconnect = False
@@ -841,16 +884,42 @@ class PushLock:
             timeout, self._disconnect_with_timer, timeout
         )
 
-    async def _execute_forced_disconnect(self, reason: str) -> None:
-        """Execute forced disconnection."""
+    async def _execute_forced_disconnect(self) -> None:
+        """Execute forced disconnection; each of its waits ends at its own bound."""
+        connect_deadline = self.loop.time() + CONNECT_END_LIMIT
         self._cancel_disconnect_timer()
-        _LOGGER.debug("%s: Executing forced disconnect: %s", self.name, reason)
+        _LOGGER.debug("%s: Executing forced disconnect: stopping", self.name)
         if (update_task := self._update_task) and not update_task.done():
             self._update_task = None
             update_task.cancel()
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                await update_task
-        await self._execute_disconnect()
+            await self._wait_at_most(
+                update_task,
+                UPDATE_END_LIMIT,
+                "%s: The canceled update did not end in %s seconds",
+            )
+        try:
+            async with asyncio.timeout_at(connect_deadline):
+                await self._connect_lock.acquire()
+        except TimeoutError:
+            _LOGGER.warning(
+                "%s: The connect or close did not end %s seconds after the stop",
+                self.name,
+                CONNECT_END_LIMIT,
+            )
+        else:
+            try:
+                await self._await_close_logging_errors(self._close_client())
+            finally:
+                self._connect_lock.release()
+
+    async def _wait_at_most(
+        self, task: asyncio.Task[Any], limit: float, warning: str
+    ) -> bool:
+        """Wait for task for at most limit seconds; log warning if it has not ended."""
+        done, _ = await asyncio.wait((task,), timeout=limit)
+        if not done:
+            _LOGGER.warning(warning, self.name, limit)
+        return bool(done)
 
     def _disconnect_with_timer(self, timeout: float) -> None:
         """
@@ -895,16 +964,11 @@ class PushLock:
         await self._execute_disconnect()
 
     async def _async_handle_disconnected(self, exc: Exception) -> None:
-        """Clean up after a disconnect."""
-        _LOGGER.debug(
-            "%s: Disconnected due to %s, cleaning up", self.name, _exc_cause(exc)
-        )
+        """Disconnect after a failed attempt of a retried call."""
         if self._connect_lock.locked():
-            _LOGGER.error(
-                "%s: Disconnected while connection was in progress, ignoring",
-                self.name,
-            )
+            _LOGGER.debug("%s: Connect lock held, skipping cleanup", self.name)
             return
+        _LOGGER.debug("%s: Cleaning up after %s", self.name, _exc_cause(exc))
         self._cancel_disconnect_timer()
         await self._execute_disconnect()
 
@@ -915,21 +979,84 @@ class PushLock:
                 self._running and self._disconnect_timer
             ):  # If the timer was reset, don't disconnect
                 return
-            client = self._client
-            self._client = None
-            if client:
-                _LOGGER.debug("%s: Disconnecting", self.name)
-                await client.disconnect()
-                _LOGGER.debug("%s: Disconnect completed", self.name)
+            await self._close_client()
+
+    async def _close_client(self) -> None:
+        """Close the link of the Lock held in _client, if one is held."""
+        client = self._client
+        self._client = None
+        if not client:
+            return
+        _LOGGER.debug("%s: Disconnecting", self.name)
+        # The close runs on its own task, which a canceled caller or the deadline
+        # leaves running.
+        close = self.loop.create_task(self._close(client))
+        _RUNNING_CLOSES.record(self.address, close)
+        deadline = self.loop.create_task(self._close_until_deadline(client, close))
+        _PENDING_CLOSES.record(self.address, deadline)
+        caller = asyncio.current_task()
+        assert caller is not None  # nosec
+        try:
+            if caller.cancelling():
+                raise asyncio.CancelledError  # noqa: TRY301
+            await asyncio.shield(deadline)
+        except asyncio.CancelledError:
+            close.add_done_callback(self._log_close_error)
+            raise
+        if not close.done():
+            close.add_done_callback(self._log_close_error)
+            return
+        close.result()
+
+    async def _close(self, lock: Lock) -> None:
+        """Disconnect lock."""
+        try:
+            await lock.disconnect()
+        finally:
+            _LOGGER.debug("%s: Disconnect ended", self.name)
+
+    async def _close_until_deadline(
+        self, lock: Lock, close: asyncio.Task[None]
+    ) -> None:
+        """Wait for close until CLOSE_DEADLINE, then interrupt its exchanges."""
+        if not await self._wait_at_most(
+            close,
+            CLOSE_DEADLINE,
+            "%s: The close did not end in %s seconds; going ahead",
+        ):
+            lock.interrupt_exchanges()
+
+    def _log_close_error(self, close: asyncio.Task[None]) -> None:
+        """Log the error of a close that no caller awaits."""
+        # Home Assistant's runner terminates every task left running at process exit.
+        if close.cancelled():
+            return
+        exc = close.exception()
+        if exc is not None:
+            _LOGGER.info("%s: Disconnect raised", self.name, exc_info=exc)
+
+    async def _wait_for(self, tasks: _PendingTasks, what: str) -> None:
+        """Wait for every running task of the address in tasks to end."""
+        if pending := tasks.pending(self.address):
+            _LOGGER.debug(
+                "%s: Waiting for the running %s of the address", self.name, what
+            )
+            await asyncio.wait(pending)
+
+    async def _await_close_logging_errors(
+        self, close: Awaitable[None], what: str = "Disconnect raised"
+    ) -> None:
+        """Await close, logging an error it raises instead of raising it."""
+        try:
+            await close
+        except Exception:
+            _LOGGER.info("%s: %s", self.name, what, exc_info=True)
 
     async def _ensure_connected(self) -> Lock:
         """Ensure connection to device is established."""
         if self._connect_lock.locked():
             self._reset_disconnect_timer()
-            _LOGGER.debug(
-                "%s: Connection already in progress, waiting for it to complete",
-                self.name,
-            )
+            _LOGGER.debug("%s: Connect lock held", self.name)
         if self.is_connected:
             assert self._client is not None  # nosec
             self._reset_disconnect_timer()
@@ -940,23 +1067,33 @@ class PushLock:
                 assert self._client is not None  # type: ignore[unreachable] # nosec
                 self._reset_disconnect_timer()
                 return self._client
+            await self._close_client()
+            await self._wait_for(_PENDING_CLOSES, "link closes")
+            if self._closing:
+                raise self._not_running_error("Connect")
             self._client = self._get_lock_instance()
             max_attempts = 1 if self._first_update_future else MAX_CONNECT_ATTEMPTS
+            connect = self._connect_task = self.loop.create_task(
+                self._client.connect(max_attempts)
+            )
             try:
-                await self._client.connect(max_attempts)
+                await connect
             except BaseException as ex:  # Might be cancelled
                 _LOGGER.debug(
                     "%s: Failed to connect due to %s, forcing disconnect",
                     self.name,
                     _exc_cause(ex),
                 )
-                try:
-                    await self._client.disconnect()
-                except Exception:
-                    _LOGGER.exception(
-                        "%s: Failed to disconnect after failed connect", self.name
-                    )
+                await self._await_close_logging_errors(
+                    self._close_client(), "Failed to disconnect after failed connect"
+                )
+                # A canceled caller does not get here: _close_client re-raises its
+                # cancel.
+                if connect.cancelled():
+                    raise self._not_running_error("Connect") from ex
                 raise
+            finally:
+                self._connect_task = None
             self._next_disconnect_delay = self._idle_disconnect_delay
             self._reset_disconnect_timer()
             self._seen_this_session.clear()
@@ -1580,9 +1717,14 @@ class PushLock:
         )
 
     async def validate(self) -> None:
-        """Validate lock credentials."""
+        """Validate the lock credentials by running an update."""
         _LOGGER.debug("%s: Starting validate", self.name)
-        await self._update()
+        await self._wait_for(_PENDING_TEARDOWNS, "teardowns")
+        try:
+            await self._update()
+        finally:
+            if not self._running:
+                await self._await_close_logging_errors(self._execute_disconnect())
         self._clear_reconnect_backoff()
         _LOGGER.debug("%s: Finished validate", self.name)
 
@@ -2140,11 +2282,13 @@ class PushLock:
         self._schedule_future_update_with_debounce(next_update)
 
     async def start(self) -> Callable[[], None]:
-        """Start watching for updates."""
+        """Start watching for updates once the address's running teardowns end."""
+        await self._wait_for(_PENDING_TEARDOWNS, "teardowns")
         _LOGGER.debug("Waiting for advertisement callbacks for %s", self.name)
         if self._running:
             raise RuntimeError("Already running")
         self._running = True
+        self._closing = False
         self._clear_reconnect_backoff()
         self._first_update_future = asyncio.get_running_loop().create_future()
         if device := await get_device(self.address):
@@ -2154,6 +2298,11 @@ class PushLock:
         return self._cancel
 
     def _cancel(self) -> None:
+        self._closing = True
+        if self._client is not None:
+            self._client.mark_closing()
+        if self._connect_task is not None:
+            self._connect_task.cancel()
         self._running = False
         if self._client:
             self._client.mark_stopped()
@@ -2165,17 +2314,24 @@ class PushLock:
             # awaits the future.
             future.exception()
         self._cancel_future_update()
+        if self._update_task is not None:
+            self._update_task.cancel()
+        self._cancel_keepalive_timer()
         if not self._operation_in_flight:
             # Kept while a command is in flight so a jam reported during it
             # still ends its attempts; the stopped exit resets it instead.
             self._reset_jam_state()
-        self.background_task(self._execute_forced_disconnect("stopping"))
+        _PENDING_TEARDOWNS.record(
+            self.address,
+            self.background_task(self._execute_forced_disconnect()),
+        )
 
-    def background_task(self, fut: Coroutine[Any, Any, Any]) -> None:
-        """Execute a background task."""
+    def background_task(self, fut: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        """Run fut as a logged background task and return the task."""
         task: asyncio.Task[Any] = asyncio.create_task(fut)
         self._background_tasks.add(task)
         task.add_done_callback(self._on_background_task_done)
+        return task
 
     def _on_background_task_done(self, task: asyncio.Task[Any]) -> None:
         """Remove finished task and log unexpected exceptions."""
@@ -2204,7 +2360,9 @@ class PushLock:
                 "No advertisement received before timeout"
             ) from ex
         finally:
-            self._first_update_future = None
+            # A start() after a stop can store a new future here while this waits.
+            if self._first_update_future is future:  # pragma: no branch
+                self._first_update_future = None
 
     def _hold_update(self) -> None:
         """Hold update cycles off for the stale-state debounce from now."""
@@ -2338,7 +2496,7 @@ class PushLock:
             wrapped_bleak_exc = BluetoothError(str(ex))
             wrapped_bleak_exc.__cause__ = ex
             self._set_update_state(wrapped_bleak_exc)
-            _LOGGER.debug("%s: not found error updating", self.name, exc_info=True)
+            _LOGGER.error("%s: Failed to connect to the lock: %s", self.name, ex)
         except BleakError as ex:
             wrapped_bleak_exc = BluetoothError(str(ex))
             wrapped_bleak_exc.__cause__ = ex

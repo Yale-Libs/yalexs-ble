@@ -59,7 +59,15 @@ def _make_session(received: list[bytes], key: bytes | None = None) -> Session:
     Pass-through crypto by default; with ``key``, the real CBC contexts.
     """
     client = connected_client()
-    session = Session(client, "testlock", asyncio.Lock(), set(), received.append)
+    session = Session(
+        client,
+        "testlock",
+        asyncio.Lock(),
+        set(),
+        set(),
+        asyncio.Event(),
+        received.append,
+    )
     if key is None:
         session.decrypt = bytes  # type: ignore[method-assign, assignment]
         session.cipher_encrypt = MagicMock(update=bytes)
@@ -497,7 +505,15 @@ def _lock_decryptor(mode: modes.CBC | modes.ECB) -> Callable[[bytes], bytes]:
 
 def _make_secure_session() -> SecureSession:
     """Create a SecureSession keyed with SESSION_KEY on a mock client."""
-    session = SecureSession(connected_client(), "testlock", asyncio.Lock(), set(), 1)
+    session = SecureSession(
+        connected_client(),
+        "testlock",
+        asyncio.Lock(),
+        set(),
+        set(),
+        asyncio.Event(),
+        1,
+    )
     session.set_key(SESSION_KEY)
     return session
 
@@ -687,7 +703,9 @@ def _make_operation_session(
     is left None so notify frames pass through Session.decrypt unmodified.
     """
     client = connected_client(write_gatt_char=AsyncMock())
-    session = Session(client, "mylock", asyncio.Lock(), set(), state_callback)
+    session = Session(
+        client, "mylock", asyncio.Lock(), set(), set(), asyncio.Event(), state_callback
+    )
     session.cipher_encrypt = _session_cipher().encryptor()
     return session, client
 
@@ -1931,16 +1949,27 @@ async def test_a_write_that_raises_or_hangs_ends_the_link_only_while_it_is_up(
     ("error", "level"),
     [
         (BleakError("disconnect refused"), logging.DEBUG),
-        (TimeoutError(), logging.ERROR),
+        (TimeoutError(), logging.DEBUG),
+        (AttributeError("no attribute"), logging.DEBUG),
+        (EOFError("eof"), logging.DEBUG),
+        (BrokenPipeError("pipe"), logging.DEBUG),
+        (RuntimeError("backend fault"), logging.INFO),
     ],
-    ids=["bleak_error", "timeout"],
+    ids=[
+        "bleak_error",
+        "timeout",
+        "attribute_error",
+        "eof_error",
+        "broken_pipe",
+        "runtime_error",
+    ],
 )
-async def test_a_raised_disconnect_after_a_failed_write_logs_debug_only_for_bleak_error(
+async def test_a_raised_disconnect_after_a_failed_write_logs_debug_for_a_known_failure(
     error: Exception,
     level: int,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A BleakError from the disconnect is logged at DEBUG and other errors at ERROR."""
+    """A BLEAK_RETRY_EXCEPTIONS error is logged at DEBUG and other errors at INFO."""
     session = _make_session([])
     session.client.write_gatt_char = AsyncMock(side_effect=BleakError("write failed"))
     session.client.disconnect = AsyncMock(side_effect=error)
@@ -1960,6 +1989,59 @@ async def test_a_raised_disconnect_after_a_failed_write_logs_debug_only_for_blea
     assert not [
         r for r in caplog.records if r.levelno == logging.ERROR and r is not record
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_closing_session_refuses_a_write_before_encrypting_it() -> None:
+    """A closing session raises DisconnectedError without encrypting or writing."""
+    session = _make_session([])
+    session.cipher_encrypt = MagicMock()
+    session.client.write_gatt_char = AsyncMock()
+    session._closing.set()
+
+    with pytest.raises(DisconnectedError):
+        await session._write_command(bytearray(18), "x")
+
+    session.client.write_gatt_char.assert_not_awaited()
+    session.cipher_encrypt.update.assert_not_called()
+    assert not session._failed_write_disconnects
+    assert session._disconnect_task is None
+
+
+@pytest.mark.asyncio
+async def test_a_refused_operation_write_is_not_an_attempted_write() -> None:
+    """A closing session's refused operation write raises DisconnectedError and
+    leaves write_attempted False.
+    """
+    session, client = _make_operation_session()
+    session._closing.set()
+    progress = OperationProgress()
+
+    with pytest.raises(DisconnectedError):
+        await session.execute_operation(
+            session.build_operation_command(Commands.UNLOCK, 0x0A),
+            "force_unlatch",
+            ack_matcher=_ack_matcher(0x0A, 0x0A),
+            response_matcher=_operation_response_matcher(0x0A),
+            response_timeout=OPERATION_RESPONSE_TIMEOUT,
+            progress=progress,
+            retry_after_write=False,
+        )
+
+    client.write_gatt_char.assert_not_awaited()
+    assert progress.write_attempted is False
+
+
+@pytest.mark.asyncio
+async def test_a_closing_session_writes_the_close_s_own_frame() -> None:
+    """A closing session still writes the close's own frame."""
+    session = _make_session([])
+    session.client.write_gatt_char = AsyncMock()
+    session._closing.set()
+
+    await session._write_command(bytearray(18), "x", closing_write=True)
+
+    session.client.write_gatt_char.assert_awaited_once()
 
 
 @pytest.mark.asyncio
