@@ -2689,10 +2689,7 @@ async def test_a_re_send_that_fails_as_the_reply_arrives_logs_nothing() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("host_clock")
-async def test_a_set_rtc_re_send_writes_the_first_frame_again() -> None:
-    """A set_rtc re-send after a frame that fails validation is the first frame, byte
-    for byte.
-    """
+async def test_a_set_rtc_re_send_decrypts_at_the_lock_to_the_caller_s_value() -> None:
     lock, session = _connected_lock(key=CLOCK_KEY)
     encrypt_at_the_lock, decrypt_at_the_lock = _lock_side_cipher()
     replies = [CORRUPT_CLOCK_WRITE_ACK, CLOCK_WRITE_ACK]
