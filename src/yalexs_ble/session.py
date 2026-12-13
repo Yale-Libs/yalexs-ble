@@ -131,6 +131,7 @@ class Session:
         lock: asyncio.Lock,
         disconnected_futures: set[asyncio.Future[None]],
         failed_write_disconnects: set[asyncio.Task[None]],
+        closing: asyncio.Event,
         state_callback: Callable[[bytes], None] | None = None,
     ) -> None:
         """Init the session."""
@@ -161,6 +162,7 @@ class Session:
         self._state_callback = state_callback
         self._disconnected_futures = disconnected_futures
         self._failed_write_disconnects = failed_write_disconnects
+        self._closing = closing
         self._first_request = True
         self._last_callback_time = -86400.0
         self._enable_cooldown = False
@@ -229,10 +231,14 @@ class Session:
         command: bytearray,
         command_name: str,
         response_matcher: Callable[[bytes], bool] | None = None,
+        *,
+        closing_write: bool = False,
     ) -> bytes:
         """Write under the lock."""
         async with self._lock:
-            return await self._locked_write(command, command_name, response_matcher)
+            return await self._locked_write(
+                command, command_name, response_matcher, closing_write=closing_write
+            )
 
     def _disarm_wait(self) -> asyncio.Future[bytes] | None:
         """Disarm the solicited wait and return its future, if one was armed.
@@ -392,8 +398,19 @@ class Session:
         if (future := self._disarm_wait()) is not None and not future.done():
             future.set_result(decrypted_data)
 
-    async def _write_command(self, command: bytearray, command_name: str) -> None:
-        """Encrypt the command and write it; a write that fails ends the link."""
+    async def _write_command(
+        self,
+        command: bytearray,
+        command_name: str,
+        *,
+        closing_write: bool = False,
+    ) -> None:
+        """Encrypt the command and write it.
+
+        A write that fails ends the link, unless closing_write is set.
+        """
+        if self._closing.is_set() and not closing_write:
+            raise DisconnectedError(f"{self.name}: closing")
         assert self.cipher_encrypt is not None, "Cipher not set"  # nosec
         # Each write is encrypted afresh, a retry included, because on the plain
         # session the lock's CBC context advances with each frame it decrypts.
@@ -410,7 +427,7 @@ class Session:
         except BaseException:
             # The lock may not have received this frame, and on the plain session
             # the next frame would then decrypt at the lock to other bytes.
-            if self.client.is_connected:
+            if not closing_write and self.client.is_connected:
                 task = self.loop.create_task(self._disconnect_after_failed_write())
                 self._disconnect_task = task
                 self._failed_write_disconnects.add(task)
@@ -437,6 +454,8 @@ class Session:
         command: bytearray,
         command_name: str,
         response_matcher: Callable[[bytes], bool] | None = None,
+        *,
+        closing_write: bool = False,
     ) -> bytes:
         self._check_link_for_write()
 
@@ -451,7 +470,9 @@ class Session:
                     if attempt:
                         await self._wait_for_cooldown(future)
                     if not future.done():
-                        await self._write_command(command, command_name)
+                        await self._write_command(
+                            command, command_name, closing_write=closing_write
+                        )
                         _LOGGER.debug("%s: Waiting for response", self.name)
                     result = await future
                 break
@@ -665,6 +686,8 @@ class Session:
         command: bytearray,
         command_name: str,
         response_matcher: Callable[[bytes], bool] | None = None,
+        *,
+        closing_write: bool = False,
     ) -> bytes:
         """Execute command.
 
@@ -676,7 +699,9 @@ class Session:
         """
         try:
             async with self._command_scope(command):
-                return await self._write(command, command_name, response_matcher)
+                return await self._write(
+                    command, command_name, response_matcher, closing_write=closing_write
+                )
         except BleakError as err:
             self._raise_for_bleak_error(err)
             raise

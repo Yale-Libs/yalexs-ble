@@ -21,6 +21,7 @@ from tests.esp_proxy import EspClient, EspProxy, esp_backend
 from yalexs_ble.activity_log import LogRecord
 from yalexs_ble.const import (
     ASSA_ABLOY_MFR_ID,
+    SECURE_WRITE_CHARACTERISTIC,
     WRITE_CHARACTERISTIC,
     YALE_MFR_ID,
     AuthState,
@@ -6196,6 +6197,7 @@ def _lock_on_a_real_session(push_lock: PushLock) -> tuple[Lock, Session, MagicMo
         asyncio.Lock(),
         set(),
         lock._failed_write_disconnects,
+        lock._closing,
         lock._internal_state_callback,
     )
     session.cipher_encrypt = Cipher(
@@ -8558,6 +8560,16 @@ def _never_started(address: str, **kwargs: Any) -> PushLock:
 _GATT_ERROR = BleakError("Bluetooth GATT Error handle=18 error=2 description=Error")
 
 
+async def _release_once_it_waits(
+    proxy: EspProxy, released: asyncio.Event, task: asyncio.Task[Any]
+) -> None:
+    """Give task 0.05 s, log "released" to proxy, set released, then await task."""
+    await asyncio.wait({task}, timeout=0.05)
+    proxy.log.append("released")
+    released.set()
+    await asyncio.wait_for(task, 1)
+
+
 async def _lock_on_the_proxy(proxy: EspProxy, address: str) -> tuple[Lock, EspClient]:
     """A Lock connected through proxy, and its client."""
     push_lock = _never_started(address)
@@ -8613,6 +8625,45 @@ async def _disconnect_as_a_held_poll_write_fails(
     with pytest.raises(BleakError):
         await polling
     return closing
+
+
+@pytest.mark.asyncio
+async def test_a_write_failing_during_the_shutdown_sends_its_one_request() -> None:
+    """A command write that fails while the shutdown waits sends the only request.
+
+    Lock.disconnect() waits for that write's disconnect instead of sending its own.
+    """
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:F0:04")
+    held = asyncio.Event()
+    client.hold_after_answer = held
+    closing = await _disconnect_as_a_held_poll_write_fails(lock, client)
+    closing.add_done_callback(lambda _: proxy.log.append("returned"))
+    await _release_once_it_waits(proxy, held, closing)
+
+    assert proxy.log == [
+        "connect",
+        "disconnect request",
+        "the lock ends the link",
+        "connected=False",
+        "released",
+        "returned",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_write_failing_during_a_failed_write_disconnect_sends_one_request() -> (  # noqa: E501
+    None
+):
+    """A shutdown write failing during a failed-write disconnect adds no request."""
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:F0:06")
+    client.next_write_error[SECURE_WRITE_CHARACTERISTIC] = _GATT_ERROR
+    closing = await _disconnect_as_a_held_poll_write_fails(lock, client)
+    await asyncio.wait_for(closing, 1)
+    await _loop_clock_moves_on(0.01)
+
+    assert proxy.log == ["connect", "disconnect request", "connected=False"]
 
 
 @pytest.mark.asyncio

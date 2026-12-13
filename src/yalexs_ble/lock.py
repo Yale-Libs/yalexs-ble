@@ -288,6 +288,7 @@ class Lock:
         self._disconnect_callback = disconnect_callback
         self._disconnected_futures: set[asyncio.Future[None]] = set()
         self._failed_write_disconnects: set[asyncio.Task[None]] = set()
+        self._closing = asyncio.Event()
 
     def set_name(self, name: str) -> None:
         self.name = name
@@ -301,6 +302,10 @@ class Lock:
         self._disconnected_futures.clear()
         if self._disconnect_callback:
             self._disconnect_callback()
+
+    def mark_closing(self) -> None:
+        """Refuse every later write of either session but the close's own."""
+        self._closing.set()
 
     async def connect(self, max_attempts: int = MAX_CONNECT_ATTEMPTS) -> None:
         """Connect to the lock."""
@@ -329,6 +334,7 @@ class Lock:
             self._lock,
             self._disconnected_futures,
             self._failed_write_disconnects,
+            self._closing,
             self._internal_state_callback,
         )
         self.secure_session = SecureSession(
@@ -337,6 +343,7 @@ class Lock:
             self._lock,
             self._disconnected_futures,
             self._failed_write_disconnects,
+            self._closing,
             self.key_index,
         )
         session = self.session
@@ -990,6 +997,7 @@ class Lock:
 
     async def disconnect(self) -> None:
         """Disconnect from the lock; wait for any disconnect a failed write started."""
+        self.mark_closing()
         _LOGGER.debug("%s: Disconnecting from the lock", self.name)
         # Once a failed write has started a disconnect, the answer to a second request
         # can end the next client's link to the address.
@@ -1037,7 +1045,9 @@ class Lock:
         cmd[0x11] = 0x00
         response = None
         try:
-            response = await self.secure_session.execute(cmd, "shutdown")
+            response = await self.secure_session.execute(
+                cmd, "shutdown", closing_write=True
+            )
             await self.secure_session.stop_notify()
         except (AuthError, DisconnectedError):
             # Lock already disconnected us, or a failed write on this session is

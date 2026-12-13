@@ -69,6 +69,7 @@ def _make_session(received: list[bytes], key: bytes | None = None) -> Session:
         asyncio.Lock(),
         set(),
         set(),
+        asyncio.Event(),
         received.append,
     )
     if key is None:
@@ -514,6 +515,7 @@ def _make_secure_session() -> SecureSession:
         asyncio.Lock(),
         set(),
         set(),
+        asyncio.Event(),
         1,
     )
     session.set_key(SESSION_KEY)
@@ -705,7 +707,9 @@ def _make_operation_session(
     is left None so notify frames pass through Session.decrypt unmodified.
     """
     client = _connected_client(write_gatt_char=AsyncMock())
-    session = Session(client, "mylock", asyncio.Lock(), set(), set(), state_callback)
+    session = Session(
+        client, "mylock", asyncio.Lock(), set(), set(), asyncio.Event(), state_callback
+    )
     session.cipher_encrypt = _session_cipher().encryptor()
     return session, client
 
@@ -1989,6 +1993,35 @@ async def test_a_raised_disconnect_after_a_failed_write_logs_debug_for_a_known_f
     assert not [
         r for r in caplog.records if r.levelno == logging.ERROR and r is not record
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_closing_session_refuses_a_write_before_encrypting_it() -> None:
+    """A closing session raises DisconnectedError without encrypting or writing."""
+    session = _make_session([])
+    session.cipher_encrypt = MagicMock()
+    session.client.write_gatt_char = AsyncMock()
+    session._closing.set()
+
+    with pytest.raises(DisconnectedError):
+        await session._write_command(bytearray(18), "x")
+
+    session.client.write_gatt_char.assert_not_awaited()
+    session.cipher_encrypt.update.assert_not_called()
+    assert not session._failed_write_disconnects
+    assert session._disconnect_task is None
+
+
+@pytest.mark.asyncio
+async def test_a_closing_session_writes_the_close_s_own_frame() -> None:
+    """A closing session still writes the close's own frame."""
+    session = _make_session([])
+    session.client.write_gatt_char = AsyncMock()
+    session._closing.set()
+
+    await session._write_command(bytearray(18), "x", closing_write=True)
+
+    session.client.write_gatt_char.assert_awaited_once()
 
 
 @pytest.mark.asyncio

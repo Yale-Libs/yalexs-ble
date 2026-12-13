@@ -28,10 +28,11 @@ class SecureSession(Session):
         lock: asyncio.Lock,
         disconnected_futures: set[asyncio.Future[None]],
         failed_write_disconnects: set[asyncio.Task[None]],
+        closing: asyncio.Event,
         key_index: int,
     ) -> None:
         super().__init__(
-            client, name, lock, disconnected_futures, failed_write_disconnects
+            client, name, lock, disconnected_futures, failed_write_disconnects, closing
         )
         self.key_index = key_index
         self.write_characteristic = client.services.get_characteristic(
