@@ -190,7 +190,6 @@ class Session:
         self._last_callback_time = -86400.0
         self._enable_cooldown = False
         self._disconnect_task: asyncio.Task[None] | None = None
-        self._stopped = False
         self.loop = asyncio.get_running_loop()
 
     def set_key(self, key: bytes | bytearray) -> None:
@@ -206,10 +205,6 @@ class Session:
     def enable_cooldown(self) -> None:
         """Enable cooldown after each request."""
         self._enable_cooldown = True
-
-    def mark_stopped(self) -> None:
-        """Refuse every later write on this session."""
-        self._stopped = True
 
     def decrypt(self, data: bytes | bytearray) -> bytes:
         if self.cipher_decrypt is not None:
@@ -475,8 +470,6 @@ class Session:
     def _check_link_for_write(self) -> None:
         if not self.client.is_connected:
             raise DisconnectedError(f"{self.name}: disconnected")
-        if self._stopped:
-            raise DisconnectedError(f"{self.name}: stopped")
         if self._disconnect_task is not None:
             raise DisconnectedError(f"{self.name}: a write on this session failed")
 

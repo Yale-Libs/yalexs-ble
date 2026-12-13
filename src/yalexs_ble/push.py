@@ -2017,8 +2017,6 @@ class PushLock:
         if self._connect_task is not None:
             self._connect_task.cancel()
         self._running = False
-        if self._client:
-            self._client.mark_stopped()
         if (future := self._first_update_future) is not None and not future.done():
             future.set_exception(
                 NotRunningError(f"{self.name}: stopped before the first update")

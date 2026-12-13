@@ -10481,7 +10481,7 @@ async def test_a_stopped_push_lock_refuses_a_held_lock_s_writes_until_it_starts_
         teardowns = _stop(push_lock)
         with (
             _recorded_writes(writes),
-            pytest.raises(DisconnectedError, match=r"^Test Lock: stopped$"),
+            pytest.raises(DisconnectedError, match=r"^Test Lock: closing$"),
         ):
             await asyncio.wait_for(write(held), 1)
         push_lock._connect_lock.release()
