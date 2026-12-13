@@ -1,8 +1,9 @@
-"""Frames and helpers shared by the lock and push tests."""
+"""Frames and helpers shared by the lock, push and session tests."""
 
 import math
 from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -31,6 +32,22 @@ def checksummed(frame: bytes | bytearray) -> bytes:
 def with_bad_checksum(frame: bytes) -> bytes:
     """Return frame with the low bit of its checksum, byte 3, flipped."""
     return bytes([*frame[:0x03], frame[0x03] ^ 0x01, *frame[0x04:]])
+
+
+def connected_client(**attributes: object) -> MagicMock:
+    """Return a connected mock client whose disconnect can be awaited."""
+    return MagicMock(is_connected=True, disconnect=AsyncMock(), **attributes)
+
+
+def no_message_and_message(
+    error_type: type[Exception], message: str
+) -> pytest.MarkDecorator:
+    """Parametrize error and cause: error_type without a message, then with one."""
+    return pytest.mark.parametrize(
+        ("error", "cause"),
+        [(error_type(), error_type.__name__), (error_type(message), message)],
+        ids=["no-message", "message"],
+    )
 
 
 # Built: an RTC answer holding 2026-10-31 12:00 UTC, 1793448000 s, at byte[8:12].
