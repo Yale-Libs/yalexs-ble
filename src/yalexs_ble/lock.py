@@ -25,16 +25,15 @@ from .const import (
     VALUE_TO_DOOR_STATUS,
     VALUE_TO_LOCK_STATUS,
     VALUE_TO_OPERATION_ERROR,
-    AutoLockMode,
-    AutoLockState,
     BatteryState,
     Commands,
     DoorStatus,
+    ExchangeTimes,
     LockInfo,
     LockStateValue,
     LockStatus,
     OperationError,
-    SettingType,
+    StatusReply,
     StatusType,
 )
 from .secure_session import SecureSession
@@ -124,13 +123,10 @@ def convert_voltage_to_percentage(voltage: float) -> int:
 def _settings_response_matcher(
     command_value: int, setting_value: int
 ) -> Callable[[bytes], bool]:
-    """Match the 0xBB settings frame answering one command/setting pair.
+    """Match the 0xBB settings response to one command opcode and setting id.
 
-    A settings command (READSETTING/WRITESETTING) is answered by two frames:
-    an 0xAA acknowledgment echoing the request, then the 0xBB frame carrying
-    the stored value. The acknowledgment's value field is zero, so completing
-    the solicited wait on it misreads every setting; the wait must hold out
-    for the 0xBB frame that echoes the command opcode and the setting id.
+    The 0xAA acknowledgment that may precede the response is not matched: its
+    value field holds zero on a read and the written value on a write.
     """
 
     def matches(data: bytes) -> bool:
@@ -163,8 +159,6 @@ def _poll_response_matcher(
     alone; an acknowledgment carries back the request's own byte[4], which is
     zero for that command and reads as a lock operation record, so requiring
     the 0xBB frame keeps an acknowledgment from being returned as a record.
-    auto_lock_status is a poll too, but it completes on its acknowledgment by
-    design (see its docstring), so it is not typed here.
     """
 
     def matches(data: bytes) -> bool:
@@ -192,6 +186,8 @@ NO_STATE_OPCODES = frozenset(
         Commands.KEYCODE_COMMIT.value,
         Commands.KEYCODE_GET.value,
         Commands.GETLOG.value,
+        Commands.READSETTING.value,
+        Commands.WRITESETTING.value,
     }
 )
 KEYCODE_ACCESS_ALWAYS = 0x80
@@ -219,6 +215,29 @@ def validate_keycode_slot(slot: int) -> None:
     """Raise ValueError for a keypad slot outside the lock's range."""
     if not 1 <= slot <= KEYCODE_MAX_SLOT:
         raise ValueError(f"Keycode slot out of range (1-{KEYCODE_MAX_SLOT}): {slot}")
+
+
+def _validate_int(value: object, name: str) -> int:
+    """Return value, or raise TypeError for a bool or a value that is not an int."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} has type {type(value).__name__}, not int: {value!r}")
+    return value
+
+
+def _validate_unsigned(value: object, length: int, name: str) -> None:
+    """Raise TypeError for a bool or a non-int, and ValueError for a value outside
+    length unsigned bytes."""
+    maximum = (1 << 8 * length) - 1
+    if not 0 <= _validate_int(value, name) <= maximum:
+        word = {1: "one", 4: "four"}[length]
+        raise ValueError(
+            f"{name} is not an unsigned {word}-byte value (0 to 0x{maximum:X}): {value}"
+        )
+
+
+def validate_status_type(status_type: int) -> None:
+    """Raise TypeError or ValueError for a status type the frame cannot hold."""
+    _validate_unsigned(status_type, 1, "Status type")
 
 
 def _ack_matcher(opcode: int, operation_byte: int) -> Callable[[bytes], bool]:
@@ -415,29 +434,14 @@ class Lock:
                     return self._parse_lock_and_door_state(state)
                 if state[4] == StatusType.BATTERY.value:
                     return [self._parse_battery_state(state)]
-                if state[4] == StatusType.LOCK_EVENTS_UNREAD.value:
-                    # Answered through unread_event_count(); no state to publish.
-                    return ()
-            elif (
-                state[1] == Commands.WRITESETTING.value
-                or state[1] == Commands.READSETTING.value
-            ):
-                if state[4] == SettingType.AUTOLOCK.value:
-                    return [self._parse_auto_lock_state(state)]
-        elif state[0] == 0xAA:
-            if state[1] in (Commands.UNLOCK.value, Commands.LOCK.value):
-                return ()  # Operation ack; state arrives in the 0xBB op-response
-            if state[1] in (
-                Commands.READSETTING.value,
-                Commands.WRITESETTING.value,
-            ):
-                # ACK for a settings command (for example auto-lock, setting
-                # 0x28). It carries no state -- the value arrives in the 0xBB
-                # settings response -- so
-                # recognize and ignore it rather than logging "Unknown state".
-                # Kept specific to the settings opcodes so a new ACK type on
-                # another model still surfaces as an unknown frame.
+                # Any other status type holds no lock state, so the reply
+                # publishes nothing; the call waiting for it returns its value.
                 return ()
+        elif state[0] == 0xAA and state[1] in (
+            Commands.UNLOCK.value,
+            Commands.LOCK.value,
+        ):
+            return ()  # Operation ack; state arrives in the 0xBB op-response
         return None
 
     def _internal_state_callback(self, state: bytes) -> None:
@@ -676,46 +680,6 @@ class Lock:
             retry_after_write=False,
         )
 
-    @raise_if_not_connected
-    async def set_auto_lock(self, mode: AutoLockMode, duration: int) -> None:
-        """Change the auto lock setting (0x28).
-
-        The value is two little-endian uint16 timers laid consecutively at
-        [8:12]: the never-opened timer at [8:10] and the door-close timer at
-        [10:12]. Both zero = off; ``n`` in the never-opened timer alone =
-        instant with an ``n`` second delay; a timed relock sets both timers to
-        the same ``n`` seconds. There is no mode byte -- the mode is implied by
-        which timers are set, and the read side reports the never-opened timer
-        (see ``_parse_auto_lock_state``).
-        """
-        _LOGGER.debug(
-            "%s: Setting auto lock to mode=%d, dur=%d", self.name, mode, duration
-        )
-        assert self.session is not None  # nosec
-        if mode == AutoLockMode.OFF or duration == 0:
-            value = 0
-        elif not 1 <= duration <= 0xFFFE:
-            # Each timer is a uint16; cap conservatively below the field
-            # maximum.
-            raise ValueError(f"Auto lock duration out of range (1-65534): {duration}")
-        elif mode == AutoLockMode.TIMER:
-            value = duration | (duration << 16)
-        else:  # INSTANT
-            value = duration
-
-        cmd = self.session.build_operation_command(
-            Commands.WRITESETTING, SettingType.AUTOLOCK
-        )
-        util._copy(cmd, util._int_to_bytes(value, 4), destLocation=0x08)
-        await self.session.execute(
-            cmd,
-            "set_auto_lock",
-            _settings_response_matcher(
-                Commands.WRITESETTING.value, SettingType.AUTOLOCK.value
-            ),
-        )
-        _LOGGER.debug("%s: Finished setting auto lock", self.name)
-
     async def _send_keycode(
         self, cmd: bytearray, command_name: str, slot: int | None = None
     ) -> bytes:
@@ -807,22 +771,18 @@ class Lock:
         opcode: int,
         cmd_byte: int,
         command_name: str,
-        response_matcher: Callable[[bytes], bool] | None = None,
-    ) -> bytes:
-        # The matcher is passed in rather than built here from opcode and
-        # cmd_byte, because auto_lock_status uses this method too and has to
-        # stay untyped: it completes on its acknowledgment so that a lock with
-        # no auto lock support does not hold the wait open for the full
-        # response timeout. Building a matcher here would type that read as
-        # well.
+        response_matcher: Callable[[bytes], bool],
+    ) -> tuple[bytes, ExchangeTimes]:
         assert self.session is not None  # nosec
         command = self.session.build_operation_command(opcode, cmd_byte)
         _LOGGER.debug("%s: send: [%s] [%s]", self.name, command.hex(), hex(cmd_byte))
-        response = await self.session.execute(command, command_name, response_matcher)
+        response, times = await self.session.execute_timed(
+            command, command_name, response_matcher
+        )
         _LOGGER.debug(
             "%s: response: [%s] [%s]", self.name, response.hex(), hex(cmd_byte)
         )
-        return response
+        return response, times
 
     def _parse_lock_and_door_state(
         self, response: bytes
@@ -849,32 +809,6 @@ class Lock:
                 "%s: Unrecognized door_status_str code: %s", self.name, hex(door_status)
             )
         return door_status_enum
-
-    def _parse_auto_lock_state(self, response: bytes) -> AutoLockState:
-        """Parse the auto lock state from a READSETTING (setting 0x28) response.
-
-        The auto-lock time is two little-endian uint16 timers laid
-        consecutively at ``response[8:12]``; there is no mode byte. The
-        never-opened timer is at [8:10] and the door-close timer at [10:12]. A
-        Timed relock sets both timers to the same seconds, so a non-zero
-        door-close timer signals Timed. A value with only the never-opened
-        timer set is Instant; both zero is off. The mode is derived from which
-        timers are set, never read from a wire byte.
-
-        The Timed decode reports the never-opened timer: it is the field the
-        app displays, and releases before the two-timer encoding stored the
-        user's seconds there, so those values read back as set. A zero
-        never-opened timer falls back to the door-close timer. A write derived
-        from this state sets both timers to the same value.
-        """
-        value = util._bytes_to_int(response[0x08:0x0C])
-        if value == 0:
-            return AutoLockState(AutoLockMode.OFF, 0)
-        never_opened = value & 0xFFFF
-        door_close = (value >> 16) & 0xFFFF
-        if door_close:
-            return AutoLockState(AutoLockMode.TIMER, never_opened or door_close)
-        return AutoLockState(AutoLockMode.INSTANT, never_opened)
 
     @raise_if_not_connected
     async def lock_status(self) -> LockStatus:
@@ -908,7 +842,7 @@ class Lock:
     async def _poll_status(self, status_type: StatusType, name: str) -> bytes:
         """Send a GetStatus for status_type and return the reply of that subtype."""
         _LOGGER.debug("%s: Executing %s", self.name, name)
-        response = await self._execute_command(
+        response, _ = await self._execute_command(
             Commands.GETSTATUS,
             status_type,
             name,
@@ -937,23 +871,20 @@ class Lock:
         return self._parse_battery_state(response)
 
     @raise_if_not_connected
-    async def auto_lock_status(self) -> None:
-        """Request the auto-lock setting.
-
-        The wait completes on the READSETTING acknowledgment, whose value field
-        is zero, so it carries no setting; there is nothing to return. The
-        stored setting arrives moments later as a 0xBB settings response on the
-        notify path, which the push layer decodes and applies. Waiting for that
-        settings response instead would stall the poll for the full write
-        timeout on a lock that never answers READSETTING (no auto-lock support).
-        """
-        _LOGGER.debug("%s: Executing auto_lock_status", self.name)
-        await self._execute_command(
-            Commands.READSETTING,
-            SettingType.AUTOLOCK,
-            "auto_lock_status",
+    async def get_status(self, status_type: int) -> StatusReply:
+        """Send a status poll and return its unsigned 32-bit value and its times."""
+        validate_status_type(status_type)
+        response, times = await self._execute_command(
+            Commands.GETSTATUS,
+            status_type,
+            "get_status",
+            _poll_response_matcher(Commands.GETSTATUS.value, status_type),
         )
-        _LOGGER.debug("%s: Finished executing auto_lock_status", self.name)
+        value = util._bytes_to_int(response[0x08:0x0C])
+        _LOGGER.debug(
+            "%s: Status type 0x%02X has the value 0x%08X", self.name, status_type, value
+        )
+        return StatusReply(value, times)
 
     @raise_if_not_connected
     async def get_log(self) -> bytes:
