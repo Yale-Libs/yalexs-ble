@@ -55,6 +55,9 @@ class EspProxy:
 class EspClient:
     """A client of EspProxy, whose is_connected turns False at the proxy's answer."""
 
+    # Home Assistant's client names a proxy's backend by its connector's type.
+    backend_id = "ESPHomeClient"
+
     def __init__(self, proxy: EspProxy, disconnected: Any) -> None:
         self.proxy = proxy
         self.is_connected = True

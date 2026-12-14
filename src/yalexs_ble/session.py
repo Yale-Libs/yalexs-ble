@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from time import monotonic
 
@@ -40,11 +40,23 @@ ACK_TIMEOUT = 8.0
 OPERATION_RESPONSE_TIMEOUT = 12.0
 
 
-async def _disconnect_client(client: BleakClient, name: str, what: str) -> None:
-    """Disconnect client, logging a BLEAK_RETRY_EXCEPTIONS error it raises at DEBUG."""
+async def _disconnect_client(
+    client: BleakClient,
+    name: str,
+    what: str,
+    disconnect_failed: Callable[[], Awaitable[None]] | None = None,
+) -> None:
+    """Disconnect client, logging a BLEAK_RETRY_EXCEPTIONS error it raises at DEBUG.
+
+    disconnect_failed is awaited after any error the request raises.
+    """
     try:
         await client.disconnect()
-    except BLEAK_RETRY_EXCEPTIONS:
+    except Exception as err:
+        if disconnect_failed is not None:
+            await disconnect_failed()
+        if not isinstance(err, BLEAK_RETRY_EXCEPTIONS):
+            raise
         _LOGGER.debug("%s: %s", name, what, exc_info=True)
 
 
@@ -133,6 +145,7 @@ class Session:
         failed_write_disconnects: set[asyncio.Task[None]],
         closing: asyncio.Event,
         state_callback: Callable[[bytes], None] | None = None,
+        disconnect_failed: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Init the session."""
         self.name = name
@@ -163,6 +176,7 @@ class Session:
         self._disconnected_futures = disconnected_futures
         self._failed_write_disconnects = failed_write_disconnects
         self._closing = closing
+        self._disconnect_failed = disconnect_failed
         self._first_request = True
         self._last_callback_time = -86400.0
         self._enable_cooldown = False
@@ -438,7 +452,9 @@ class Session:
         _LOGGER.debug("%s: Disconnecting after a failed write", self.name)
         what = "Disconnect after a failed write raised"
         try:
-            await _disconnect_client(self.client, self.name, what)
+            await _disconnect_client(
+                self.client, self.name, what, self._disconnect_failed
+            )
         except Exception:
             _LOGGER.info("%s: %s", self.name, what, exc_info=True)
 

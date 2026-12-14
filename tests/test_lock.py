@@ -6,7 +6,8 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from bleak.exc import BleakError
+from bleak.backends import BleakBackend
+from bleak.exc import BleakDBusError, BleakError
 from bleak_retry_connector import BLEDevice
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -2446,3 +2447,174 @@ async def test_disconnect_of_a_connected_client_shuts_the_session_down_first() -
     shutdown.assert_awaited_once()
     client.disconnect.assert_awaited_once()
     assert [name for name, _, _ in parent.mock_calls] == ["shutdown", "disconnect"]
+
+
+_DBUS_ERROR = BleakDBusError("org.bluez.Error.Failed", ["Disconnect failed"])
+
+
+def _bluez_client(
+    *, connected: bool, errors: Iterable[BaseException | None] = ()
+) -> MagicMock:
+    """Return a BlueZ client whose disconnect raises each of errors in turn."""
+    return MagicMock(
+        backend_id=BleakBackend.BLUEZ_DBUS,
+        is_connected=connected,
+        disconnect=AsyncMock(side_effect=[*errors, None, None, None]),
+    )
+
+
+async def _link_goes_down(lock: Lock, client: MagicMock) -> None:
+    """Drop client's link and let the tasks its disconnected callback starts run."""
+    client.is_connected = False
+    lock.disconnected(client)
+    for _ in range(3):
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_a_raising_request_on_an_up_link_disconnects_again_at_the_drop() -> None:
+    """A raising request of Lock.disconnect() is followed by one call at the drop."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(connected=True, errors=[TimeoutError()])
+
+    with patch.object(lock, "_shutdown_connection", AsyncMock()):
+        await lock.disconnect()
+    for _ in range(3):
+        await asyncio.sleep(0)
+    calls_while_up = client.disconnect.await_count
+    await _link_goes_down(lock, client)
+
+    assert calls_while_up == 1
+    assert client.disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError(), _DBUS_ERROR, BleakError("gone")],
+    ids=["timeout", "dbus-error", "bleak-error"],
+)
+async def test_a_raising_request_on_a_down_link_disconnects_once_more_at_once(
+    error: Exception,
+) -> None:
+    """A down-link request that raises is followed at once by one more call."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(connected=False, errors=[error])
+
+    await lock.disconnect()
+
+    assert client.disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_request_raising_an_error_it_does_not_log_disconnects_once_more() -> (
+    None
+):
+    """A request error outside BLEAK_RETRY_EXCEPTIONS still escapes after one call."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(connected=False, errors=[RuntimeError()])
+
+    with pytest.raises(RuntimeError):
+        await lock.disconnect()
+
+    assert client.disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_raising_request_after_a_failed_write_disconnects_once_more() -> None:
+    """The request after a failed-write disconnect that raises is followed later."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(connected=True, errors=[BleakError("busy")])
+    lock._failed_write_disconnects.add(
+        asyncio.get_running_loop().create_task(asyncio.sleep(0))
+    )
+
+    await lock.disconnect()
+    calls_while_up = client.disconnect.await_count
+    await _link_goes_down(lock, client)
+
+    assert calls_while_up == 1
+    assert client.disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_raising_call_after_a_raising_request_is_not_repeated() -> None:
+    """When the further call raises too, no later drop or request adds another."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(
+        connected=False, errors=[BleakError("first"), BleakError("second")]
+    )
+
+    await lock.disconnect()
+    await _link_goes_down(lock, client)
+
+    assert client.disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_second_raising_request_adds_no_further_call() -> None:
+    """Two raising requests on a client are followed by one further call."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(
+        connected=False, errors=[BleakError("1"), None, BleakError("2")]
+    )
+
+    await lock.disconnect()
+    await lock.disconnect()
+
+    assert client.disconnect.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_a_link_that_drops_twice_gets_one_further_call() -> None:
+    """A second disconnected callback does not start a second further call."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(connected=True, errors=[TimeoutError()])
+
+    with patch.object(lock, "_shutdown_connection", AsyncMock()):
+        await lock.disconnect()
+    await _link_goes_down(lock, client)
+    await _link_goes_down(lock, client)
+
+    assert client.disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "level"),
+    [(BleakError("gone"), logging.DEBUG), (RuntimeError("bus"), logging.INFO)],
+    ids=["retry-exception", "other-exception"],
+)
+async def test_a_raising_further_call_is_logged_with_its_traceback(
+    caplog: pytest.LogCaptureFixture, error: Exception, level: int
+) -> None:
+    """The further call's error is logged with its traceback, never raised."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(connected=True, errors=[TimeoutError(), error])
+
+    with (
+        patch.object(lock, "_shutdown_connection", AsyncMock()),
+        caplog.at_level(logging.DEBUG, logger="yalexs_ble"),
+    ):
+        await lock.disconnect()
+        await _link_goes_down(lock, client)
+
+    assert [
+        (r.levelno, r.exc_info[1])
+        for r in caplog.records
+        if r.getMessage() == "mylock: Disconnect after a failed disconnect raised"
+        and r.exc_info
+    ] == [(level, error)]
+
+
+@pytest.mark.asyncio
+async def test_a_raising_request_on_a_proxy_client_gets_no_further_call() -> None:
+    """A client not on BlueZ is not disconnected again after its request raised."""
+    lock = _make_lock()
+    client = lock.client = _bluez_client(connected=False, errors=[TimeoutError()])
+    client.backend_id = "ESPHomeClient"
+
+    await lock.disconnect()
+    await _link_goes_down(lock, client)
+
+    client.disconnect.assert_awaited_once()

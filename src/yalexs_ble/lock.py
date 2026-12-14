@@ -8,6 +8,7 @@ from collections.abc import AsyncGenerator, Callable, Iterable
 from typing import Any, TypeVar, cast
 
 from bleak import BleakError
+from bleak.backends import BleakBackend
 from bleak_retry_connector import (
     BLEAK_RETRY_EXCEPTIONS,
     MAX_CONNECT_ATTEMPTS,
@@ -292,6 +293,9 @@ class Lock:
         self._disconnected_futures: set[asyncio.Future[None]] = set()
         self._failed_write_disconnects: set[asyncio.Task[None]] = set()
         self._closing = asyncio.Event()
+        # Set once a disconnect request on the client has raised.
+        self._disconnect_failed = False
+        self._second_disconnect: asyncio.Task[None] | None = None
 
     def set_name(self, name: str) -> None:
         self.name = name
@@ -301,6 +305,8 @@ class Lock:
         self._disconnected = True
         self.interrupt_exchanges()
         self._disconnected_futures.clear()
+        if self._disconnect_failed and self._second_disconnect is None:
+            self._start_second_disconnect()
         if self._disconnect_callback:
             self._disconnect_callback()
 
@@ -346,6 +352,7 @@ class Lock:
             self._failed_write_disconnects,
             self._closing,
             self._internal_state_callback,
+            self._after_failed_disconnect,
         )
         self.secure_session = SecureSession(
             self.client,
@@ -355,6 +362,7 @@ class Lock:
             self._failed_write_disconnects,
             self._closing,
             self.key_index,
+            self._after_failed_disconnect,
         )
         session = self.session
         secure_session = self.secure_session
@@ -1037,8 +1045,42 @@ class Lock:
         """Request a disconnect, logging a BLEAK_RETRY_EXCEPTIONS error it raises."""
         assert self.client is not None  # nosec
         await _disconnect_client(
-            self.client, self.name, "Failed to disconnect from lock"
+            self.client,
+            self.name,
+            "Failed to disconnect from lock",
+            self._after_failed_disconnect,
         )
+
+    async def _after_failed_disconnect(self) -> None:
+        """Disconnect a BlueZ client once more after a disconnect request on it raised.
+
+        The call is made once the link reads down: at once, or from disconnected().
+        """
+        if (
+            self._disconnect_failed
+            or self.client is None
+            or self.client.backend_id != BleakBackend.BLUEZ_DBUS
+        ):
+            return
+        self._disconnect_failed = True
+        if not self._link_up:
+            await self._start_second_disconnect()
+
+    def _start_second_disconnect(self) -> asyncio.Task[None]:
+        """Start the one further disconnect of a client whose request raised."""
+        task = asyncio.get_running_loop().create_task(self._disconnect_again())
+        self._second_disconnect = task
+        return task
+
+    async def _disconnect_again(self) -> None:
+        """Disconnect the client again, logging any error it raises."""
+        assert self.client is not None  # nosec
+        _LOGGER.debug("%s: Disconnecting again after a failed disconnect", self.name)
+        what = "Disconnect after a failed disconnect raised"
+        try:
+            await _disconnect_client(self.client, self.name, what)
+        except Exception:
+            _LOGGER.info("%s: %s", self.name, what, exc_info=True)
 
     async def _wait_for_disconnect_after_failed_write(self) -> None:
         """Wait for running failed-write disconnects; disconnect a link they left up."""

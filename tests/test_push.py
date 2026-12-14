@@ -12,6 +12,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from bleak.backends import BleakBackend
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 from bleak.exc import BleakDBusError, BleakError
@@ -9811,6 +9812,57 @@ async def test_disconnect_of_a_down_link_sends_one_request_per_link(
 
 
 @pytest.mark.asyncio
+async def test_a_raising_failed_write_disconnect_is_followed_by_one_call_at_the_drop() -> (  # noqa: E501
+    None
+):
+    """A failed-write disconnect that raises on BlueZ is followed at the drop."""
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:EE:F7")
+    client.backend_id = BleakBackend.BLUEZ_DBUS
+    client.next_write_error[WRITE_CHARACTERISTIC] = _GATT_ERROR
+    error = BleakDBusError("org.bluez.Error.Failed", ["Disconnect failed"])
+
+    with patch.object(
+        client, "disconnect", AsyncMock(side_effect=[error, None])
+    ) as disconnect:
+        with pytest.raises(BleakError):
+            await lock.lock_status()
+        await asyncio.wait(lock._failed_write_disconnects, timeout=1)
+        calls_while_up = disconnect.await_count
+        proxy.send_connected_false("the lock ends the link")
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+    assert calls_while_up == 1
+    assert disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_disconnect_raising_on_a_down_link_is_followed_at_once() -> (  # noqa: E501
+    None
+):
+    """A failed-write disconnect that raises after the drop is followed at once."""
+    proxy = EspProxy()
+    lock, client = await _lock_on_the_proxy(proxy, "AA:BB:CC:DD:EE:F8")
+    client.backend_id = BleakBackend.BLUEZ_DBUS
+    client.next_write_error[WRITE_CHARACTERISTIC] = _GATT_ERROR
+    link_up_at_call: list[bool] = []
+
+    async def disconnect() -> None:
+        link_up_at_call.append(client.is_connected)
+        if len(link_up_at_call) == 1:
+            client.link_down()
+            raise TimeoutError
+
+    with patch.object(client, "disconnect", disconnect):
+        with pytest.raises(BleakError):
+            await lock.lock_status()
+        await asyncio.wait(lock._failed_write_disconnects, timeout=1)
+
+    assert link_up_at_call == [True, False]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "error",
     [
@@ -9829,6 +9881,35 @@ async def test_a_failed_handshake_write_sends_one_disconnect(error: BleakError) 
         await push_lock._ensure_connected()
 
     assert proxy.log == ["connect", "disconnect request", "connected=False"]
+
+
+@pytest.mark.asyncio
+async def test_a_raising_failed_handshake_write_disconnect_is_followed_at_the_drop() -> (  # noqa: E501
+    None
+):
+    """A failed secure-write disconnect that raises on BlueZ is followed at the drop."""
+    proxy = EspProxy()
+    proxy.next_secure_write_error = _GATT_ERROR
+    push_lock = _never_started("AA:BB:CC:DD:EF:09", key="00" * 16)
+
+    with (
+        esp_connections(proxy),
+        patch.object(EspClient, "backend_id", BleakBackend.BLUEZ_DBUS),
+        patch.object(
+            EspClient,
+            "disconnect",
+            AsyncMock(side_effect=[BleakError("busy"), None, None]),
+        ) as disconnect,
+    ):
+        with pytest.raises(BleakError):
+            await push_lock._ensure_connected()
+        calls_while_up = disconnect.await_count
+        proxy.send_connected_false("the lock ends the link")
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+    assert calls_while_up == 2
+    assert disconnect.await_count == 3
 
 
 @pytest.mark.asyncio
