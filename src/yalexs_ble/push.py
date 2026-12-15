@@ -6,7 +6,7 @@ import functools
 import logging
 import struct
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar, cast
 
@@ -31,8 +31,6 @@ from .const import (
     SETUP_CONDITION_STATUSES,
     YALE_MFR_IDS,
     AuthState,
-    AutoLockMode,
-    AutoLockState,
     BatteryState,
     Brand,
     ConnectionInfo,
@@ -41,19 +39,36 @@ from .const import (
     LockState,
     LockStateValue,
     LockStatus,
+    RtcWrite,
+    StatusReply,
 )
-from .lock import ActivityLogOverrunError, Lock, validate_keycode_slot
+from .lock import (
+    ActivityLogOverrunError,
+    Lock,
+    validate_keycode_slot,
+    validate_parameter_id,
+    validate_parameter_value,
+    validate_rtc_offset,
+    validate_rtc_timestamp,
+    validate_status_type,
+    validate_timezone_info,
+    validate_unity_parameter_value,
+)
 from .session import (
     AuthError,
     BluetoothError,
     DisconnectedError,
     NoAdvertisementError,
+    NotRunningError,
     OperationFailedError,
     OperationIncompleteError,
     ResponseError,
+    ResultUnknownError,
     YaleXSBLEError,
 )
 from .util import (
+    _exc_cause,
+    _exc_type_and_cause,
     asyncio_timeout,
     encode_keycode_pin,
     is_disconnected_error,
@@ -175,25 +190,19 @@ AUTH_FAILURE_TO_START_REAUTH = 5
 # How long to wait before retrying battery after a timeout (5 minutes)
 BATTERY_TIMEOUT_COOLDOWN = 300
 
+# How long to wait before requesting door status again after a timeout (5 minutes).
+DOOR_STATUS_TIMEOUT_COOLDOWN = 300
+
 # How often to re-poll battery state in always_connected mode (10 minutes)
 BATTERY_REFRESH_INTERVAL = 600
 
-# How often to re-read the auto lock setting after a successful read (1 hour).
-# Auto lock is configuration state that changes rarely, so an hourly refresh
-# catches an out-of-band change while keeping the read off every keep-alive
-# cycle to save battery. Mirrors BATTERY_REFRESH_INTERVAL.
-AUTO_LOCK_READ_REFRESH_INTERVAL = 3600
+# How long the status poll asks for the lock status alone once the combined
+# poll stands down (24 hours).
+COMBINED_STATUS_POLL_FAILURE_BACKOFF = 86400
 
-# How long to stop reading the auto lock setting after it goes unanswered
-# (24 hours). The state is in memory, so a large value means "until restart".
-# Longer than BATTERY_TIMEOUT_COOLDOWN because an unanswered read points to a
-# lock that does not support the setting, so a long quiet window is wanted.
-AUTO_LOCK_READ_FAILURE_BACKOFF = 86400
-
-# How many consecutive unanswered reads before backing off. Three in a row is
-# the signal the lock does not support the setting; a success resets the count.
-# Ack timeouts and response timeouts both count toward this one threshold.
-AUTO_LOCK_READ_FAILURE_THRESHOLD = 3
+# Unanswered combined polls in a row that stand the combined poll down; more
+# than one, so that one lost notification does not.
+COMBINED_STATUS_POLL_FAILURE_THRESHOLD = 3
 
 # Consecutive failed activity drains before the drain is left alone for a
 # while; a lock whose log never ends would otherwise cost 32 reads per update.
@@ -208,22 +217,6 @@ ACTIVITY_DRAIN_MAX_OVERRUNS = 8
 
 # Receives each decoded activity log record and its backlog flag.
 LogRecordCallback = Callable[[LogRecord, bool], Awaitable[None]]
-
-# How long to wait for the 0xBB settings response after the READSETTING ack
-# before treating the read as unresolved. The ack completes the solicited wait;
-# the value follows moments later on the notify path. This must clear two bounds:
-# above SLOW_TIMEOUT (the 6s slow-connection supervision timeout, 600 in 10ms
-# units) so a slow but alive link is not struck before it could deliver, and
-# below KEEP_ALIVE_TIME so the next cycle sees it lapsed when the value never
-# comes. Mirrors the session command timeout.
-AUTO_LOCK_READ_RESPONSE_TIMEOUT = 10
-
-# Attempts for the on-demand auto lock write, fewer than DEFAULT_ATTEMPTS. The
-# write is user-initiated and confirmed by the lock's settings response, so a
-# lock that never confirms it should fail fast and report to the user.
-AUTO_LOCK_WRITE_ATTEMPTS = 2
-
-AUTO_LOCK_DEFAULT_DURATION = 90
 
 
 def _select_yale_payload(
@@ -242,6 +235,33 @@ def _select_yale_payload(
     # The scanner merges manufacturer data per company ID, so the payload under
     # one ID may be a cached frame while the current value arrives under the other.
     return min(present, key=lambda item: (len(item[1]) != 1, not item[1]))
+
+
+# Option name to the attribute configure() sets and the type its value has
+# besides None, which restores the attribute's default.
+_OPTIONS: dict[str, tuple[str, type]] = {
+    "always_connected": ("_always_connected", bool),
+    "battery_reporting": ("_battery_reporting", bool),
+    "clock": ("_clock", bool),
+    "door_sense": ("_door_sense_override", bool),
+    "parameters": ("_parameters", bool),
+    "secure_mode": ("_secure_mode", bool),
+    "status": ("_status", bool),
+    "unity_parameters": ("_unity_parameters", bool),
+    "unlatch": ("_unlatch", bool),
+}
+
+
+@dataclass(frozen=True)
+class ConfigureReport:
+    """The result of configure().
+
+    accepted holds the names passed that this version knows, ignored the names
+    passed that it does not.
+    """
+
+    accepted: frozenset[str]
+    ignored: frozenset[str]
 
 
 def operation_lock(func: WrapFuncType) -> WrapFuncType:
@@ -280,37 +300,81 @@ class AuthFailureHistory:
 _AUTH_FAILURE_HISTORY = AuthFailureHistory()
 
 
-def retry_bluetooth_connection_error(
-    func: WrapFuncType | None = None,
-    *,
-    attempts: int = DEFAULT_ATTEMPTS,
-    lock_operation: bool = False,
-) -> Any:
-    """
-    Define a wrapper to retry on bleak error.
+class _PendingTasks:
+    """Hold each address's running tasks of one kind until each ends."""
 
-    The accessory is allowed to disconnect us any time so
-    we need to retry the operation. Use bare as
-    ``@retry_bluetooth_connection_error`` for the default attempt count, or
-    ``@retry_bluetooth_connection_error(attempts=N)`` to override it.
-    ``lock_operation=True`` ends the attempts as ``OperationIncompleteError``
-    instead of retrying while a reported jam or setup condition takes precedence.
+    def __init__(self) -> None:
+        self._tasks: dict[str, set[asyncio.Task[None]]] = {}
+
+    def pending(self, address: str) -> set[asyncio.Task[None]]:
+        """Return the address's running tasks, whatever its letter case."""
+        return set(self._tasks.get(address.upper(), ()))
+
+    def record(self, address: str, task: asyncio.Task[None]) -> None:
+        """Hold task among the address's tasks until it ends."""
+        key = address.upper()
+        self._tasks.setdefault(key, set()).add(task)
+        task.add_done_callback(functools.partial(self._forget, key))
+
+    def _forget(self, key: str, task: asyncio.Task[None]) -> None:
+        """Remove task from the key's tasks."""
+        self._tasks[key].discard(task)
+
+
+_PENDING_TEARDOWNS = _PendingTasks()
+
+# How long a close's waiters wait from its start; at the deadline the close's
+# exchanges are interrupted.
+CLOSE_DEADLINE = 90.0
+
+# How long a stop's teardown waits for its canceled update; bleak's own bound on a
+# BlueZ disconnection.
+UPDATE_END_LIMIT = 10.0
+
+# How long after a stop its teardown waits for _connect_lock, which a connect or a
+# close holds.
+CONNECT_END_LIMIT = UPDATE_END_LIMIT + CLOSE_DEADLINE
+
+_PENDING_CLOSES = _PendingTasks()
+
+# Holds each close's task until it ends, after its waiters stop waiting for it.
+_RUNNING_CLOSES = _PendingTasks()
+
+
+def retry_bluetooth_connection_error(func: WrapFuncType) -> WrapFuncType:
+    """Retry a PushLock method on an AuthError or one of RETRYABLE_EXCEPTIONS.
+
+    A BleakNotFoundError is raised without a retry.
     """
-    if func is None:
-        return functools.partial(
-            retry_bluetooth_connection_error,
-            attempts=attempts,
-            lock_operation=lock_operation,
-        )
+    return _retry_on_connection_error(func, None)
+
+
+def _retry_lock_operation(func: WrapFuncType) -> WrapFuncType:
+    """Retry a lock operation as retry_bluetooth_connection_error does.
+
+    Before each retry it raises OperationIncompleteError while a jam or setup
+    condition the lock reported takes precedence, whatever position the lock
+    has reported since.
+    """
+    return _retry_on_connection_error(
+        func, lambda lock, error: lock._end_a_retry_under_precedence(error)
+    )
+
+
+def _retry_on_connection_error(
+    func: WrapFuncType,
+    before_retry: Callable[[PushLock, Exception | None], None] | None,
+) -> WrapFuncType:
+    """Wrap func in a loop of up to DEFAULT_ATTEMPTS attempts."""
 
     async def _async_wrap_retry_bluetooth_connection_error(
         self: PushLock, *args: Any, **kwargs: Any
     ) -> Any:
         _LOGGER.debug("%s: Starting retry loop", self.name)
-        max_attempts = attempts - 1
+        max_attempts = DEFAULT_ATTEMPTS - 1
         last_error: Exception | None = None
 
-        for attempt in range(attempts):
+        for attempt in range(DEFAULT_ATTEMPTS):
             try:
                 return await func(self, *args, **kwargs)
             except AuthError as err:
@@ -348,10 +412,8 @@ def retry_bluetooth_connection_error(
                 # a brief pause so the BLE stack can settle before reconnecting.
                 backoff = 0.25 if isinstance(err, RETRY_BACKOFF_EXCEPTIONS) else 0
             if attempt < max_attempts:
-                # Never re-send into a mechanism the lock reported as needing
-                # attention, whatever position it has reported since.
-                if lock_operation:
-                    self._end_a_retry_under_precedence(last_error)
+                if before_retry is not None:
+                    before_retry(self, last_error)
                 _LOGGER.debug(
                     "%s: %s error calling %s, retrying in %ss (%s/%s)...",
                     self.name,
@@ -416,6 +478,36 @@ def _securing_display(state: LockState) -> _Display:
     return _Display(LockStatus.LOCKING, LockStatus.LOCKING)
 
 
+class _RequestHold:
+    """The end time before which a request is not sent again."""
+
+    def __init__(self, cooldown: float) -> None:
+        self._cooldown = cooldown
+        self.until = NEVER_TIME
+
+    def skips(self, now: float, name: str, what: str) -> bool:
+        """Return True while the hold runs, logging the skip at debug."""
+        if now >= self.until:
+            return False
+        _LOGGER.debug(
+            "%s: Skipping %s request; not asking again for %d seconds",
+            name,
+            what,
+            self.until - now,
+        )
+        return True
+
+    def hold(self, now: float, name: str, what: str) -> None:
+        """Hold the request off for the cooldown from now, logged at info."""
+        _LOGGER.info(
+            "%s: %s request timed out; not asking again for %d seconds",
+            name,
+            what.capitalize(),
+            self._cooldown,
+        )
+        self.until = now + self._cooldown
+
+
 @dataclass(frozen=True)
 class _LockOperation:
     """A mechanical command with its transitional display and settled status."""
@@ -443,6 +535,8 @@ _UNLATCH_OPERATION = _LockOperation(
     functools.partial(_project_lock_status, LockStatus.UNLATCHING),
     LockStatus.UNLATCHED,
 )
+# The name of a lock operation in the errors for a PushLock that is not running.
+_OPERATION_CALL_NAME = "Lock operation"
 
 
 class PushLock:
@@ -502,9 +596,9 @@ class PushLock:
         self._cancel_deferred_update: asyncio.TimerHandle | None = None
         self._client: Lock | None = None
         self._connect_lock = asyncio.Lock()
-        self._seen_this_session: set[
-            type[LockStatus | DoorStatus | BatteryState | AuthState | AutoLockState]
-        ] = set()
+        self._closing = False
+        self._connect_task: asyncio.Task[None] | None = None
+        self._seen_this_session: set[type[LockStateValue | AuthState]] = set()
         self._disconnect_timer: asyncio.TimerHandle | None = None
         self._keep_alive_timer: asyncio.TimerHandle | None = None
         self._idle_disconnect_delay_pending_update = (
@@ -524,31 +618,18 @@ class PushLock:
         self._earliest_update_time = NEVER_TIME
         self._last_operation_complete_time = NEVER_TIME
         self._reconnect_backoff = 0.0
-        self._always_connected = always_connected
+        self._init_options(always_connected)
+        self._configure_report: ConfigureReport | None = None
         self._slow_params_set = False
-        # Earliest next battery poll attempt (cooldown)
-        self._earliest_battery_attempt_time = NEVER_TIME
+        self._battery_hold = _RequestHold(BATTERY_TIMEOUT_COOLDOWN)
+        self._door_status_hold = _RequestHold(DOOR_STATUS_TIMEOUT_COOLDOWN)
         # Scheduled battery refresh time (in always_connected mode)
         self._next_battery_refresh_time = NEVER_TIME
-        # Auto lock read backoff, mirroring the battery timers above. They
-        # persist across reconnects, so a lock that does not answer the read is
-        # left alone until its backoff lapses.
-        # Earliest next auto lock read after repeated unanswered reads.
-        self._earliest_auto_lock_read_time = NEVER_TIME
-        # Scheduled auto lock re-read time (in always_connected mode).
-        self._next_auto_lock_read_time = NEVER_TIME
-        # Consecutive auto lock reads whose READSETTING command timed out.
-        self._auto_lock_read_ack_failures = 0
-        # Consecutive auto lock reads that were acked but whose 0xBB value
-        # never arrived within the response window.
-        self._auto_lock_read_response_failures = 0
-        # Whether a read has been acked and is still waiting for its 0xBB value,
-        # and the deadline by which the value must arrive. Like the counts and
-        # timers above, these persist across reconnects so a lock that answers
-        # the ack but withholds the value still books its response timeout on the
-        # next connection rather than being re-asked forever.
-        self._awaiting_auto_lock_response = False
-        self._auto_lock_response_deadline = NEVER_TIME
+        # Earliest next combined lock and door status poll.
+        self._earliest_combined_status_poll_time = NEVER_TIME
+        # Unanswered combined polls in a row (see
+        # COMBINED_STATUS_POLL_FAILURE_THRESHOLD).
+        self._unanswered_combined_status_polls = 0
 
     @property
     def local_name(self) -> str | None:
@@ -578,6 +659,29 @@ class PushLock:
         return self._lock_state.door if self._lock_state else DoorStatus.UNKNOWN
 
     @property
+    def door_sense(self) -> bool:
+        """Return whether the lock is treated as having a door sensor.
+
+        The library sends a door request only when this is True, and a door
+        status the lock pushes is applied either way. The answer can change
+        once the lock info is read; _door_sense_resolved() holds the rule.
+        """
+        return self._door_sense_resolved()
+
+    @property
+    def battery_reporting(self) -> bool:
+        """Return whether the library polls the lock's battery.
+
+        The battery_reporting option decides when set. With it unset,
+        LockInfo.battery_reporting decides, so the answer is False until the
+        lock info is read and can change then. A battery value the lock pushes
+        is applied either way.
+        """
+        if self._battery_reporting is not None:
+            return self._battery_reporting
+        return bool(self._lock_info and self._lock_info.battery_reporting)
+
+    @property
     def lock_status(self) -> LockStatus:
         """Return the current lock status."""
         return self._lock_state.lock if self._lock_state else LockStatus.UNKNOWN
@@ -598,16 +702,6 @@ class PushLock:
         return self._lock_state.auth if self._lock_state else None
 
     @property
-    def auto_lock(self) -> AutoLockState | None:
-        """Return the current auto lock state."""
-        return self._lock_state.auto_lock if self._lock_state else None
-
-    @property
-    def auto_lock_prev(self) -> AutoLockState | None:
-        """Return the previous auto lock state."""
-        return self._lock_state.auto_lock_prev if self._lock_state else None
-
-    @property
     def lock_state(self) -> LockState | None:
         """Return the current lock state."""
         return self._lock_state
@@ -623,6 +717,18 @@ class PushLock:
         if self._lock_info is not None and (known := self._lock_info.brand) is not None:
             return known
         return self._brand or Brand.AUGUST
+
+    @property
+    def configure_report(self) -> ConfigureReport | None:
+        """Return the report of the last configure() call that returned, or None."""
+        return self._configure_report
+
+    @property
+    def options(self) -> dict[str, Any]:
+        """Return a new dict of each option name and the value it holds now."""
+        return {
+            name: getattr(self, field) for name, (field, _) in _OPTIONS.items()
+        } | self._unknown_options
 
     @property
     def connection_info(self) -> ConnectionInfo | None:
@@ -686,6 +792,81 @@ class PushLock:
         """Set the lock key."""
         self._lock_key = key
         self._lock_key_index = slot
+
+    def _init_options(self, always_connected: bool) -> None:
+        """Set each option's field to its default and record the defaults."""
+        self._always_connected = always_connected
+        self._battery_reporting: bool | None = None
+        self._door_sense_override: bool | None = None
+        # No library code acts on these: an accepted name tells a consumer that
+        # this version has the calls the name stands for.
+        self._clock: bool | None = None
+        self._parameters: bool | None = None
+        self._secure_mode: bool | None = None
+        self._status: bool | None = None
+        self._unity_parameters: bool | None = None
+        self._unlatch: bool | None = None
+        # The values configure() restores for an option given as None.
+        self._option_defaults: dict[str, bool | None] = {
+            field: getattr(self, field) for field, _ in _OPTIONS.values()
+        }
+        self._unknown_options: dict[str, Any] = {}
+
+    @classmethod
+    def supported_options(cls) -> frozenset[str]:
+        """Return the option names this version of configure() accepts."""
+        return frozenset(_OPTIONS)
+
+    def configure(self, options: Mapping[str, Any]) -> ConfigureReport:
+        """Set per-lock options before start() and return a ConfigureReport.
+
+        None restores a known option's value from before the first call. Raises
+        RuntimeError while the PushLock is running; validate() runs its cycle
+        without starting the PushLock. An accepted name is one this version
+        knows, not one whose value took effect. The options property returns the
+        value each option holds, and the door_sense and battery_reporting
+        properties return the answers the library acts on.
+        """
+        if self._running:
+            raise RuntimeError(f"{self.name}: configure() must run before start()")
+        accepted: dict[str, Any] = {}
+        ignored: dict[str, Any] = {}
+        for key, value in options.items():
+            if not isinstance(key, str):
+                # Checked before any write: the log line's join would raise
+                # later, after the writes, with a message that names no option.
+                raise TypeError(
+                    f"{self.name}: option name must be str, got {type(key).__name__}"
+                )
+            if (option := _OPTIONS.get(key)) is None:
+                # Unknown names are reported rather than refused, so a consumer
+                # written for another version of the library still runs.
+                ignored[key] = value
+                continue
+            if value is not None and not isinstance(value, option[1]):
+                raise TypeError(
+                    f"{self.name}: option {key!r} must be "
+                    f"{option[1].__name__} or None, got {type(value).__name__}"
+                )
+            accepted[key] = value
+        # Applied only after every value has passed, so a TypeError changes nothing.
+        for key, value in accepted.items():
+            field = _OPTIONS[key][0]
+            setattr(
+                self, field, self._option_defaults[field] if value is None else value
+            )
+        self._unknown_options.update(ignored)
+        _LOGGER.info(
+            "%s: Configured options: %s; ignored %s",
+            self.name,
+            ", ".join(f"{name}={value}" for name, value in sorted(accepted.items()))
+            or "none",
+            ", ".join(sorted(ignored)) or "none",
+        )
+        self._configure_report = ConfigureReport(
+            frozenset(accepted), frozenset(ignored)
+        )
+        return self._configure_report
 
     def set_ble_device(self, ble_device: BLEDevice) -> None:
         """Set the ble device."""
@@ -759,20 +940,20 @@ class PushLock:
                 return
             # Connected, so this hands back the link without a connect.
             lock = await self._ensure_connected()
-            info = self._lock_info
-            if info is None:
+            if self._lock_info is None:
                 return
             try:
-                asked = await self._poll_battery(lock, force=True)
-                if not asked and info.door_sense:
-                    await lock.door_status()
-                    asked = True
+                answered = await self._poll_battery(lock, force=True)
+                if not answered:
+                    answered = await self._poll_door_status(lock, force=True)
             except (TimeoutError, *RETRYABLE_EXCEPTIONS) as ex:
                 # The cycle at the floor's end retries and reports the link.
-                _LOGGER.debug("%s: Keep-alive read failed: %s", self.name, ex)
+                _LOGGER.debug(
+                    "%s: Keep-alive status poll failed: %s", self.name, _exc_cause(ex)
+                )
                 return
-            if asked:
-                # A request, so the floor check and the keep-alive count from it.
+            if answered:
+                # Only an answer is known to have restarted the lock's idle window.
                 self._last_operation_complete_time = time.monotonic()
                 self._reschedule_next_keep_alive()
 
@@ -816,7 +997,7 @@ class PushLock:
 
     def _reset_disconnect_timer(self) -> None:
         """Reset disconnect timer."""
-        if self._always_connected and self._running:
+        if self._always_connected or not self._running:
             return
         self._cancel_disconnect_timer()
         self._expected_disconnect = False
@@ -828,16 +1009,42 @@ class PushLock:
             timeout, self._disconnect_with_timer, timeout
         )
 
-    async def _execute_forced_disconnect(self, reason: str) -> None:
-        """Execute forced disconnection."""
+    async def _execute_forced_disconnect(self) -> None:
+        """Execute forced disconnection; each of its waits ends at its own bound."""
+        connect_deadline = self.loop.time() + CONNECT_END_LIMIT
         self._cancel_disconnect_timer()
-        _LOGGER.debug("%s: Executing forced disconnect: %s", self.name, reason)
+        _LOGGER.debug("%s: Executing forced disconnect: stopping", self.name)
         if (update_task := self._update_task) and not update_task.done():
             self._update_task = None
             update_task.cancel()
-            with contextlib.suppress(Exception, asyncio.CancelledError):
-                await update_task
-        await self._execute_disconnect()
+            await self._wait_at_most(
+                update_task,
+                UPDATE_END_LIMIT,
+                "%s: The canceled update did not end in %s seconds",
+            )
+        try:
+            async with asyncio.timeout_at(connect_deadline):
+                await self._connect_lock.acquire()
+        except TimeoutError:
+            _LOGGER.warning(
+                "%s: The connect or close did not end %s seconds after the stop",
+                self.name,
+                CONNECT_END_LIMIT,
+            )
+        else:
+            try:
+                await self._await_close_logging_errors(self._close_client())
+            finally:
+                self._connect_lock.release()
+
+    async def _wait_at_most(
+        self, task: asyncio.Task[Any], limit: float, warning: str
+    ) -> bool:
+        """Wait for task for at most limit seconds; log warning if it has not ended."""
+        done, _ = await asyncio.wait((task,), timeout=limit)
+        if not done:
+            _LOGGER.warning(warning, self.name, limit)
+        return bool(done)
 
     def _disconnect_with_timer(self, timeout: float) -> None:
         """
@@ -882,14 +1089,11 @@ class PushLock:
         await self._execute_disconnect()
 
     async def _async_handle_disconnected(self, exc: Exception) -> None:
-        """Clean up after a disconnect."""
-        _LOGGER.debug("%s: Disconnected due to %s, cleaning up", self.name, exc)
+        """Disconnect after a failed attempt of a retried call."""
         if self._connect_lock.locked():
-            _LOGGER.error(
-                "%s: Disconnected while connection was in progress, ignoring",
-                self.name,
-            )
+            _LOGGER.debug("%s: Connect lock held, skipping cleanup", self.name)
             return
+        _LOGGER.debug("%s: Cleaning up after %s", self.name, _exc_cause(exc))
         self._cancel_disconnect_timer()
         await self._execute_disconnect()
 
@@ -900,21 +1104,84 @@ class PushLock:
                 self._running and self._disconnect_timer
             ):  # If the timer was reset, don't disconnect
                 return
-            client = self._client
-            self._client = None
-            if client:
-                _LOGGER.debug("%s: Disconnecting", self.name)
-                await client.disconnect()
-                _LOGGER.debug("%s: Disconnect completed", self.name)
+            await self._close_client()
+
+    async def _close_client(self) -> None:
+        """Close the link of the Lock held in _client, if one is held."""
+        client = self._client
+        self._client = None
+        if not client:
+            return
+        _LOGGER.debug("%s: Disconnecting", self.name)
+        # The close runs on its own task, which a canceled caller or the deadline
+        # leaves running.
+        close = self.loop.create_task(self._close(client))
+        _RUNNING_CLOSES.record(self.address, close)
+        deadline = self.loop.create_task(self._close_until_deadline(client, close))
+        _PENDING_CLOSES.record(self.address, deadline)
+        caller = asyncio.current_task()
+        assert caller is not None  # nosec
+        try:
+            if caller.cancelling():
+                raise asyncio.CancelledError  # noqa: TRY301
+            await asyncio.shield(deadline)
+        except asyncio.CancelledError:
+            close.add_done_callback(self._log_close_error)
+            raise
+        if not close.done():
+            close.add_done_callback(self._log_close_error)
+            return
+        close.result()
+
+    async def _close(self, lock: Lock) -> None:
+        """Disconnect lock."""
+        try:
+            await lock.disconnect()
+        finally:
+            _LOGGER.debug("%s: Disconnect ended", self.name)
+
+    async def _close_until_deadline(
+        self, lock: Lock, close: asyncio.Task[None]
+    ) -> None:
+        """Wait for close until CLOSE_DEADLINE, then interrupt its exchanges."""
+        if not await self._wait_at_most(
+            close,
+            CLOSE_DEADLINE,
+            "%s: The close did not end in %s seconds; going ahead",
+        ):
+            lock.interrupt_exchanges()
+
+    def _log_close_error(self, close: asyncio.Task[None]) -> None:
+        """Log the error of a close that no caller awaits."""
+        # Home Assistant's runner terminates every task left running at process exit.
+        if close.cancelled():
+            return
+        exc = close.exception()
+        if exc is not None:
+            _LOGGER.info("%s: Disconnect raised", self.name, exc_info=exc)
+
+    async def _wait_for(self, tasks: _PendingTasks, what: str) -> None:
+        """Wait for every running task of the address in tasks to end."""
+        if pending := tasks.pending(self.address):
+            _LOGGER.debug(
+                "%s: Waiting for the running %s of the address", self.name, what
+            )
+            await asyncio.wait(pending)
+
+    async def _await_close_logging_errors(
+        self, close: Awaitable[None], what: str = "Disconnect raised"
+    ) -> None:
+        """Await close, logging an error it raises instead of raising it."""
+        try:
+            await close
+        except Exception:
+            _LOGGER.info("%s: %s", self.name, what, exc_info=True)
 
     async def _ensure_connected(self) -> Lock:
         """Ensure connection to device is established."""
         if self._connect_lock.locked():
             self._reset_disconnect_timer()
-            _LOGGER.debug(
-                "%s: Connection already in progress, waiting for it to complete",
-                self.name,
-            )
+            _LOGGER.debug("%s: Connect lock held", self.name)
         if self.is_connected:
             assert self._client is not None  # nosec
             self._reset_disconnect_timer()
@@ -925,27 +1192,39 @@ class PushLock:
                 assert self._client is not None  # type: ignore[unreachable] # nosec
                 self._reset_disconnect_timer()
                 return self._client
+            await self._close_client()
+            await self._wait_for(_PENDING_CLOSES, "link closes")
+            if self._closing:
+                raise self._not_running_error("Connect")
             self._client = self._get_lock_instance()
             max_attempts = 1 if self._first_update_future else MAX_CONNECT_ATTEMPTS
+            connect = self._connect_task = self.loop.create_task(
+                self._client.connect(max_attempts)
+            )
             try:
-                await self._client.connect(max_attempts)
+                await connect
             except BaseException as ex:  # Might be cancelled
                 _LOGGER.debug(
-                    "%s: Failed to connect due to %s, forcing disconnect", self.name, ex
+                    "%s: Failed to connect due to %s, forcing disconnect",
+                    self.name,
+                    _exc_cause(ex),
                 )
-                try:
-                    await self._client.disconnect()
-                except Exception:
-                    _LOGGER.exception(
-                        "%s: Failed to disconnect after failed connect", self.name
-                    )
+                await self._await_close_logging_errors(
+                    self._close_client(), "Failed to disconnect after failed connect"
+                )
+                # A canceled caller does not get here: _close_client re-raises its
+                # cancel.
+                if connect.cancelled():
+                    raise self._not_running_error("Connect") from ex
                 raise
+            finally:
+                self._connect_task = None
             self._next_disconnect_delay = self._idle_disconnect_delay
             self._reset_disconnect_timer()
+            # The request cooldowns and the combined poll's stand-down survive
+            # the reconnect, so a lock that does not answer is not asked again on
+            # each new connection.
             self._seen_this_session.clear()
-            # None of the auto lock read state is reset here: the backoff timers,
-            # both failure counts, and the pending-response flag all persist
-            # across reconnects, so the hold outlives the connection.
             self._slow_params_set = False
             return self._client
 
@@ -978,6 +1257,7 @@ class PushLock:
         self._operation_issued_at = NEVER_TIME
         self._operation_answered = False
         self._operation_failure = None
+        self._command_may_have_reached_lock = False
 
     @operation_lock
     async def _run_lock_operation(self, operation: _LockOperation) -> None:
@@ -991,7 +1271,8 @@ class PushLock:
         # counts from when it runs.
         self._operation_issued_at = time.monotonic()
         try:
-            await self._execute_lock_operation(operation)
+            with self._call_scope(_OPERATION_CALL_NAME):
+                await self._execute_lock_operation(operation)
         except Exception:
             self._operation_outcome = LockStatus.UNKNOWN
             raise
@@ -1186,17 +1467,14 @@ class PushLock:
         return incoming
 
     # Only called from _run_lock_operation, which holds the operation lock.
-    @retry_bluetooth_connection_error(lock_operation=True)
+    @_retry_lock_operation
     async def _execute_lock_operation(self, operation: _LockOperation) -> None:
         """Execute a lock operation."""
-        if not self._running:
-            raise RuntimeError(
-                f"{self.name}: Lock operation not possible because not running"
-            )
+        self._raise_if_stopped(_OPERATION_CALL_NAME)
         op_attr = operation.op_attr
         _LOGGER.debug("%s: Starting %s", self.name, op_attr)
         try:
-            lock = await self._ensure_connected()
+            lock = await self._connect_for(_OPERATION_CALL_NAME)
             self._end_a_retry_under_precedence(self._operation_failure)
             self._cancel_future_update()
             # Opened before the write: a status handled while the write is
@@ -1220,107 +1498,10 @@ class PushLock:
             _LOGGER.debug(
                 "%s: Failed to execute lock operation due to %s",
                 self.name,
-                ex,
+                _exc_cause(ex),
             )
             raise
         _LOGGER.debug("%s: Finished %s", self.name, op_attr)
-        self._complete_operation(time.monotonic())
-
-    @property
-    def auto_lock_durations(self) -> list[int]:
-        return [0, 10, 30, 60, 90, 120, 150, 180, 240, 300, 600, 1200, 1800]
-
-    @property
-    def auto_lock_modes(self) -> list[str]:
-        return ["off", "instant", "timer"]
-
-    async def set_auto_lock_mode(self, mode: AutoLockMode) -> None:
-        """Set auto lock setting."""
-        if mode == AutoLockMode.OFF:
-            if self.auto_lock and self.auto_lock.mode == AutoLockMode.OFF:
-                _LOGGER.debug("%s: Auto lock is already off", self.name)
-                return
-            await self._set_auto_lock_or_warn(AutoLockMode.OFF, 0)
-            return
-
-        duration = AUTO_LOCK_DEFAULT_DURATION
-        if self.auto_lock and self.auto_lock.mode != AutoLockMode.OFF:
-            duration = self.auto_lock.duration
-        elif self.auto_lock_prev and self.auto_lock_prev.mode != AutoLockMode.OFF:
-            # If the auto lock is currently off, use the previous duration
-            duration = self.auto_lock_prev.duration
-        await self._set_auto_lock_or_warn(mode, duration)
-
-    async def set_auto_lock_duration(self, duration: int) -> None:
-        """Set auto lock setting."""
-        if duration == 0:
-            if self.auto_lock and self.auto_lock.mode == AutoLockMode.OFF:
-                _LOGGER.debug("%s: Auto lock is already off", self.name)
-                return
-            await self._set_auto_lock_or_warn(AutoLockMode.OFF, 0)
-            return
-
-        mode = AutoLockMode.TIMER
-        if self.auto_lock and self.auto_lock.mode != AutoLockMode.OFF:
-            mode = self.auto_lock.mode
-        elif self.auto_lock_prev and self.auto_lock_prev.mode != AutoLockMode.OFF:
-            # If the auto lock is currently off, use the previous mode
-            mode = self.auto_lock_prev.mode
-        await self._set_auto_lock_or_warn(mode, duration)
-
-    async def _set_auto_lock_or_warn(self, mode: AutoLockMode, duration: int) -> None:
-        """Set auto lock, surfacing a write the lock never confirmed."""
-        try:
-            await self._set_auto_lock(mode, duration)
-        except TimeoutError as err:
-            _LOGGER.warning(
-                "%s: Lock did not confirm the auto lock setting write "
-                "after %s attempts; the lock may not support auto lock",
-                self.name,
-                AUTO_LOCK_WRITE_ATTEMPTS,
-            )
-            raise TimeoutError(
-                f"{self.name}: Lock did not confirm the auto lock setting write"
-            ) from err
-
-    @retry_bluetooth_connection_error(attempts=AUTO_LOCK_WRITE_ATTEMPTS)
-    async def _set_auto_lock(self, mode: AutoLockMode, duration: int) -> None:
-        """Set auto lock setting."""
-        if not self._running:
-            raise RuntimeError(
-                f"{self.name}: Set auto lock operation not possible because not running"
-            )
-        # Duration validation
-        if duration not in self.auto_lock_durations:
-            raise ValueError(f"Invalid auto lock duration: {duration}")
-        # Unlike lock/unlock/securemode, this path does not optimistically mutate
-        # _lock_state.auto_lock, so there is no prior value to restore on failure.
-        # Notify callbacks or the next poll surface the authoritative state.
-        try:
-            lock = await self._ensure_connected()
-            self._cancel_future_update()
-            await lock.set_auto_lock(mode, duration)
-            # A confirmed write both proves the lock supports auto lock (clear
-            # any failure backoff) and changes the value: drop AutoLockState and
-            # both deadlines so the next update reads the new value straight
-            # back, confirming the write and refreshing the display.
-            self._auto_lock_read_ack_failures = 0
-            self._auto_lock_read_response_failures = 0
-            self._awaiting_auto_lock_response = False
-            self._earliest_auto_lock_read_time = NEVER_TIME
-            self._next_auto_lock_read_time = NEVER_TIME
-            self._seen_this_session.discard(AutoLockState)
-        except Exception as ex:
-            # The retry_bluetooth_connection_error wrapper calls
-            # _async_handle_disconnected for RETRY_EXCEPTIONS /
-            # RETRY_BACKOFF_EXCEPTIONS only; AuthError, BleakNotFoundError and
-            # any other exception propagate without disconnecting.
-            _LOGGER.debug(
-                "%s: Failed to execute set auto lock operation due to %s",
-                self.name,
-                ex,
-            )
-            raise
         self._complete_operation(time.monotonic())
 
     async def get_keycode(self, slot: int) -> str | None:
@@ -1344,24 +1525,91 @@ class PushLock:
         validate_keycode_slot(slot)
         await self._run_on_lock("clear_keycode", lambda lock: lock.clear_keycode(slot))
 
+    async def get_parameter(self, parameter: int) -> int:
+        """Read one parameter from the lock and return the value it reports."""
+        validate_parameter_id(parameter)
+        return await self._run_on_lock(
+            f"get_parameter 0x{parameter:02X}",
+            lambda lock: lock.get_parameter(parameter),
+        )
+
+    async def set_parameter(self, parameter: int, value: int) -> int:
+        """Write one parameter and return the value field of the lock's reply."""
+        validate_parameter_id(parameter)
+        validate_parameter_value(value)
+        return await self._run_on_lock(
+            f"set_parameter 0x{parameter:02X}",
+            lambda lock: lock.set_parameter(parameter, value),
+        )
+
+    async def get_unity_parameter(self, parameter: int) -> int:
+        """Read one Unity parameter from the lock and return the value it reports.
+
+        Raises UnityParameterError when the lock reports an error for the parameter.
+        """
+        validate_parameter_id(parameter)
+        return await self._run_on_lock(
+            f"get_unity_parameter 0x{parameter:02X}",
+            lambda lock: lock.get_unity_parameter(parameter),
+        )
+
+    async def set_unity_parameter(self, parameter: int, value: int) -> int:
+        """Write one Unity parameter and return the value in the lock's reply.
+
+        Raises UnityParameterError when the lock reports an error for the parameter.
+        """
+        validate_parameter_id(parameter)
+        validate_unity_parameter_value(value)
+        return await self._run_on_lock(
+            f"set_unity_parameter 0x{parameter:02X}",
+            lambda lock: lock.set_unity_parameter(parameter, value),
+        )
+
+    async def get_status(self, status_type: int) -> StatusReply:
+        """Send a status poll for one status type and return its value and times."""
+        validate_status_type(status_type)
+        return await self._run_on_lock(
+            f"get_status 0x{status_type:02X}",
+            lambda lock: lock.get_status(status_type),
+        )
+
+    async def sync_rtc(self, *, offset: float = 0.0) -> RtcWrite:
+        """Set the lock's clock to the host's time plus offset seconds."""
+        validate_rtc_offset(offset)
+        return await self._run_on_lock(
+            "sync_rtc", lambda lock: lock.sync_rtc(offset=offset)
+        )
+
+    async def set_rtc(self, timestamp: int) -> RtcWrite:
+        """Set the lock's clock to timestamp, in seconds since 1970 UTC, as given."""
+        validate_rtc_timestamp(timestamp)
+        return await self._run_on_lock("set_rtc", lambda lock: lock.set_rtc(timestamp))
+
+    async def set_timezone_info(self, payload: bytes | bytearray) -> bytes:
+        """Send the lock's time zone and return the lock's reply.
+
+        payload is bytes 4 to 15 of the TimeZone_Info frame, passed through.
+        """
+        validate_timezone_info(payload)
+        return await self._run_on_lock(
+            "set_timezone_info", lambda lock: lock.set_timezone_info(payload)
+        )
+
     @operation_lock
     async def _run_on_lock(
         self, name: str, operation: Callable[[Lock], Awaitable[_T]]
     ) -> _T:
-        """Run a command that moves no motor; a failure is logged once at warning."""
-        if not self._running:
-            raise RuntimeError(f"{self.name}: {name} not possible because not running")
+        """Run a command that moves no motor; a failure is logged once at debug."""
         try:
-            outcome = await self._attempt_on_lock(name, operation)
+            with self._call_scope(name):
+                outcome = await self._attempt_on_lock(name, operation)
             if isinstance(outcome, TimeoutError):
                 raise TimeoutError(  # noqa: TRY301
                     f"{self.name}: lock did not answer {name}"
                 ) from outcome
         except Exception as err:
-            # A ResponseError's message can hold the rejected frame's hex.
-            detail = "" if isinstance(err, ResponseError) else f": {err}"
-            _LOGGER.warning(
-                "%s: %s failed: %s%s", self.name, name, type(err).__name__, detail
+            _LOGGER.debug(
+                "%s: %s failed: %s", self.name, name, _exc_type_and_cause(err)
             )
             raise
         return outcome
@@ -1372,11 +1620,8 @@ class PushLock:
     ) -> _T | TimeoutError:
         """Run one attempt; a TimeoutError from the command's wait is returned."""
         # Not reconnected to resend after a stop.
-        if not self._running:
-            raise RuntimeError(
-                f"{self.name}: stopped during {name}; its result is unknown"
-            )
-        lock = await self._ensure_connected()
+        self._raise_if_stopped(name)
+        lock = await self._connect_for(name)
         try:
             result = await operation(lock)
         except TimeoutError as err:
@@ -1385,6 +1630,46 @@ class PushLock:
         self._record_auth_success()
         self._complete_operation(time.monotonic())
         return result
+
+    @contextlib.contextmanager
+    def _call_scope(self, name: str) -> Iterator[None]:
+        """Start a call at name; on a stopped PushLock, a DisconnectedError raised in
+        it becomes the stopped error for name."""
+        self._command_may_have_reached_lock = False
+        try:
+            yield
+        except DisconnectedError as err:
+            if self._running:
+                raise
+            raise self._stopped_error(name) from err
+
+    async def _connect_for(self, name: str) -> Lock:
+        """Connect for an attempt at name, raising the stopped error for a stop during
+        the connect; past here its command may reach the lock."""
+        try:
+            lock = await self._ensure_connected()
+        except NotRunningError as err:
+            raise self._stopped_error(name) from err
+        self._raise_if_stopped(name)
+        self._command_may_have_reached_lock = True
+        return lock
+
+    def _raise_if_stopped(self, name: str) -> None:
+        """Raise the stopped error for name when the PushLock is not running."""
+        if not self._running:
+            raise self._stopped_error(name)
+
+    def _stopped_error(self, name: str) -> NotRunningError | ResultUnknownError:
+        """Return the error for a call stopped before or during name."""
+        if not self._command_may_have_reached_lock:
+            return self._not_running_error(name)
+        return ResultUnknownError(
+            f"{self.name}: stopped during {name}; its result is unknown"
+        )
+
+    def _not_running_error(self, name: str) -> NotRunningError:
+        """Return the error for name on a PushLock that is not running."""
+        return NotRunningError(f"{self.name}: {name} not possible because not running")
 
     def _complete_operation(self, now: float) -> None:
         """Mark an operation as complete and reset timers."""
@@ -1409,8 +1694,6 @@ class PushLock:
             self.door_status,
             self.battery,
             self.auth,
-            self.auto_lock,
-            self.auto_lock_prev,
             self.secure_status,
         )
 
@@ -1444,18 +1727,14 @@ class PushLock:
         changes: dict[str, Any] = {}
         for state in states:
             if isinstance(state, BatteryState) and state.voltage <= 3.0:
-                # A refused reading must not stand as seen, so _poll_battery
-                # can ask again; the cooldown paces that next ask.
+                # A refused reading must not suppress the next battery poll,
+                # which waits out the cooldown while battery_reporting is True.
                 self._seen_this_session.discard(BatteryState)
-                self._earliest_battery_attempt_time = (
-                    time.monotonic() + BATTERY_TIMEOUT_COOLDOWN
-                )
+                self._battery_hold.until = time.monotonic() + BATTERY_TIMEOUT_COOLDOWN
                 _LOGGER.warning(
-                    "%s: Battery voltage is impossible: %s; "
-                    "not asking again for %d seconds",
+                    "%s: Battery voltage is impossible: %s",
                     self.name,
                     state.voltage,
-                    BATTERY_TIMEOUT_COOLDOWN,
                 )
                 continue
             self._seen_this_session.add(type(state))
@@ -1486,21 +1765,6 @@ class PushLock:
             elif isinstance(state, BatteryState):
                 if lock_state.battery != state:
                     changes["battery"] = state
-            elif isinstance(state, AutoLockState):
-                # The 0xBB settings response arriving here carries the stored
-                # value and is the success signal for the read backoff: clear
-                # both failure counts, disarm the pending-response deadline the
-                # ack armed, and arm the refresh timer where the value lands.
-                self._auto_lock_read_ack_failures = 0
-                self._auto_lock_read_response_failures = 0
-                self._awaiting_auto_lock_response = False
-                self._earliest_auto_lock_read_time = NEVER_TIME
-                self._next_auto_lock_read_time = (
-                    time.monotonic() + AUTO_LOCK_READ_REFRESH_INTERVAL
-                )
-                if lock_state.auto_lock != state:
-                    changes["auto_lock"] = state
-                    changes["auto_lock_prev"] = lock_state.auto_lock
             else:
                 raise ValueError(f"Unexpected state type: {state}")
         self._apply_changes(lock_state, changes)
@@ -1524,9 +1788,14 @@ class PushLock:
         )
 
     async def validate(self) -> None:
-        """Validate lock credentials."""
+        """Validate the lock credentials by running an update."""
         _LOGGER.debug("%s: Starting validate", self.name)
-        await self._update()
+        await self._wait_for(_PENDING_TEARDOWNS, "teardowns")
+        try:
+            await self._update()
+        finally:
+            if not self._running:
+                await self._await_close_logging_errors(self._execute_disconnect())
         self._clear_reconnect_backoff()
         _LOGGER.debug("%s: Finished validate", self.name)
 
@@ -1538,26 +1807,22 @@ class PushLock:
         BatteryState is evicted to force a re-poll -- but only after the cooldown gate.
         force asks even when the reading is current.
 
-        Returns True if the lock was asked, whether or not it answered.
+        Returns True only when the lock answered.
         """
         assert self._lock_info is not None  # nosec
-        if not self._lock_info.battery_reporting:
-            _LOGGER.debug(
-                "%s: Needs battery workaround model %s",
-                self.name,
-                self._lock_info.model,
-            )
+        if not self.battery_reporting:
+            if self._battery_reporting is None:
+                _LOGGER.debug(
+                    "%s: Needs battery workaround model %s",
+                    self.name,
+                    self._lock_info.model,
+                )
             return False
 
         now = time.monotonic()
         # Skip while in cooldown, after a read the lock did not answer or a
         # reading that was thrown away.
-        if now < self._earliest_battery_attempt_time:
-            _LOGGER.debug(
-                "%s: Skipping battery request; not asking again for %d seconds",
-                self.name,
-                self._earliest_battery_attempt_time - now,
-            )
+        if self._battery_hold.skips(now, self.name, "battery"):
             return False
 
         # Periodic refresh: evict BatteryState once its deadline has passed.
@@ -1574,22 +1839,20 @@ class PushLock:
             await lock.battery()
             self._record_auth_success()
             self._next_battery_refresh_time = now + BATTERY_REFRESH_INTERVAL
-        except TimeoutError as err:
-            _LOGGER.info(
-                "%s: Battery request timed out (%s), will retry in %d "
-                "seconds. Continuing with other updates.",
-                self.name,
-                err,
-                BATTERY_TIMEOUT_COOLDOWN,
-            )
-            # Set cooldown to prevent repeated timeouts.
-            self._earliest_battery_attempt_time = now + BATTERY_TIMEOUT_COOLDOWN
+        except TimeoutError:
+            # The hold is for a request the lock received and did not answer, and a
+            # write that did not return ends the link, so its timeout is raised.
+            if lock._session_write_failed:
+                raise
+            self._battery_hold.hold(now, self.name, "battery")
+            return False
         except BleakError as err:
             _LOGGER.debug(
-                "%s: Battery request failed (%s), continuing with other updates.",
+                "%s: Battery request failed (%s)",
                 self.name,
-                err,
+                _exc_cause(err),
             )
+            return False
 
         return True
 
@@ -1601,7 +1864,7 @@ class PushLock:
             _LOGGER.warning(
                 "%s: Failed to probe lock info (%s), continuing with defaults",
                 self.name,
-                err,
+                _exc_cause(err),
             )
             lock_info = LockInfo(
                 manufacturer="Unknown",
@@ -1612,108 +1875,121 @@ class PushLock:
         _LOGGER.debug("Obtained lock info: %s", lock_info)
         return lock_info
 
-    def _arm_auto_lock_read_backoff_if_exhausted(self, now: float) -> bool:
-        """Arm the read backoff once the failure count hits the limit.
+    def _door_sense_resolved(self) -> bool:
+        """Return whether the lock is treated as having a door sensor.
 
-        A lock shows one shape at a time -- either silent to the command (ack
-        timeouts) or acking without the value (response timeouts) -- so only one
-        counter grows. Summing them lets whichever it is trip the one threshold
-        after AUTO_LOCK_READ_FAILURE_THRESHOLD failures in a row.
+        False for a model in NO_DOOR_SENSE_MODELS whatever the option says;
+        otherwise the door_sense option when set, else LockInfo.door_sense, or
+        False before the lock info is read.
         """
-        total = (
-            self._auto_lock_read_ack_failures + self._auto_lock_read_response_failures
-        )
-        if total < AUTO_LOCK_READ_FAILURE_THRESHOLD:
+        info = self._lock_info
+        # LockInfo.door_sense is False for a listed model and for an empty model
+        # string; only a listed model wins over the option.
+        if info is not None and info.model and not info.door_sense:
             return False
-        self._earliest_auto_lock_read_time = now + AUTO_LOCK_READ_FAILURE_BACKOFF
-        _LOGGER.info(
-            "%s: Auto lock setting request unresolved after %s attempts "
-            "(%s ack timeouts, %s response timeouts); the lock may not support "
-            "auto lock; not asking again for %d seconds",
-            self.name,
-            total,
-            self._auto_lock_read_ack_failures,
-            self._auto_lock_read_response_failures,
-            AUTO_LOCK_READ_FAILURE_BACKOFF,
-        )
-        self._auto_lock_read_ack_failures = 0
-        self._auto_lock_read_response_failures = 0
-        return True
+        if self._door_sense_override is not None:
+            return self._door_sense_override
+        return bool(info and info.door_sense)
 
-    async def _read_auto_lock_setting(self, lock: Lock) -> bool:
-        """Request the auto lock setting; return whether a read was issued.
+    async def _poll_door_status(self, lock: Lock, *, force: bool = False) -> bool:
+        """Request the door status if needed; return True only if the lock answered.
 
-        Mirrors _poll_battery's two-timer backoff. The solicited wait returns
-        the READSETTING acknowledgment, whose value field is a fixed zero; the
-        stored setting arrives afterwards on the notify path as the 0xBB
-        settings response. Issue the read only to trigger that response, which
-        the notify path decodes and applies; its arrival is the success signal
-        that arms the refresh timer (see _update_any_state).
-
-        A lock that never gives the value back is caught two ways, both counting
-        toward AUTO_LOCK_READ_FAILURE_THRESHOLD. A lock silent to the command
-        times out on the ack; a lock that acks but withholds the 0xBB leaves the
-        response deadline armed, and the next cycle sees it lapse with the value
-        still unseen. Either way, after THRESHOLD failures in a row the read
-        backs off for AUTO_LOCK_READ_FAILURE_BACKOFF seconds. All of this state
-        lives outside the reconnect reset so it survives disconnects.
+        force asks even when the reading is current or the combined poll is in use.
         """
-        now = time.monotonic()
-        # Skip while backed off after repeated unanswered reads.
-        if now < self._earliest_auto_lock_read_time:
+        if not self._door_sense_resolved():
             return False
-        # Resolve a read that was acked last cycle but is still waiting for its
-        # 0xBB value. The 0xBB clears this flag on the notify path the moment it
-        # lands, so if it is still set the value has not arrived.
-        if self._awaiting_auto_lock_response:
-            if now <= self._auto_lock_response_deadline:
-                # The value may still be in flight; do not re-read or strike.
-                return False
-            # Acked but the value never came: a response timeout, counted like
-            # an ack timeout. Fall through to re-read unless it armed the backoff.
-            self._awaiting_auto_lock_response = False
-            self._auto_lock_read_response_failures += 1
-            if self._arm_auto_lock_read_backoff_if_exhausted(now):
-                return False
-        # Periodic refresh: evict AutoLockState once its deadline has passed so
-        # the next cycle re-reads (always_connected only, as battery does).
-        if (
-            self._always_connected
-            and AutoLockState in self._seen_this_session
-            and now > self._next_auto_lock_read_time
+        if not force and (
+            DoorStatus in self._seen_this_session or self._combined_status_poll_in_use()
         ):
-            self._seen_this_session.discard(AutoLockState)
-        if AutoLockState in self._seen_this_session:
+            return False
+        now = time.monotonic()
+        if self._door_status_hold.skips(now, self.name, "door status"):
             return False
         try:
-            await lock.auto_lock_status()
+            await lock.door_status()
         except TimeoutError:
-            # Handle the timeout here, as _poll_battery does. A timeout that
-            # reaches _update's retry decorator is read as a lost connection and
-            # forces a reconnect; catching it locally keeps the connection up
-            # and the read on its backoff.
-            self._auto_lock_read_ack_failures += 1
-            self._arm_auto_lock_read_backoff_if_exhausted(now)
+            # The hold is for a request the lock received and did not answer, and a
+            # write that did not return ends the link, so its timeout is raised.
+            if lock._session_write_failed:
+                raise
+            self._door_status_hold.hold(now, self.name, "door status")
             return False
-        except BleakError as err:
-            # Mirror _poll_battery: a transport fault leaves the backoff alone
-            # (only a timeout arms it) and the update continues. A persistent
-            # fault surfaces on a later status poll or the disconnect callback.
-            _LOGGER.debug(
-                "%s: Auto lock setting request failed (%s), "
-                "continuing with other updates.",
-                self.name,
-                err,
-            )
-            return False
-        # The ack arrived; expect the 0xBB value within the response window --
-        # unless it already landed on the notify path during the await (same
-        # loop turn), in which case AutoLockState is already seen and there is
-        # nothing to wait for, so do not arm a deadline for a value in hand.
-        if AutoLockState not in self._seen_this_session:
-            self._awaiting_auto_lock_response = True
-            self._auto_lock_response_deadline = now + AUTO_LOCK_READ_RESPONSE_TIMEOUT
+        self._record_auth_success()
         return True
+
+    def _combined_status_poll_in_use(self) -> bool:
+        """Return whether the status poll asks for the door status as well."""
+        return (
+            self._running
+            and self._door_sense_override is True
+            and self._door_sense_resolved()
+            and time.monotonic() >= self._earliest_combined_status_poll_time
+        )
+
+    def _count_unanswered_combined_status_poll(self) -> None:
+        """Count an unanswered combined poll; at the threshold, stand it down."""
+        self._unanswered_combined_status_polls += 1
+        _LOGGER.debug(
+            "%s: Combined status poll unanswered, %d in a row",
+            self.name,
+            self._unanswered_combined_status_polls,
+        )
+        if (
+            self._unanswered_combined_status_polls
+            < COMBINED_STATUS_POLL_FAILURE_THRESHOLD
+        ):
+            return
+        # A door reading from before the stand-down must not hold the
+        # standalone door request off for the rest of the connection.
+        self._seen_this_session.discard(DoorStatus)
+        self._earliest_combined_status_poll_time = (
+            time.monotonic() + COMBINED_STATUS_POLL_FAILURE_BACKOFF
+        )
+        _LOGGER.warning(
+            "%s: The lock has not answered the combined lock and door status "
+            "poll %d times; polling the lock status alone for %d seconds and "
+            "the door status on its own request",
+            self.name,
+            self._unanswered_combined_status_polls,
+            COMBINED_STATUS_POLL_FAILURE_BACKOFF,
+        )
+
+    async def _poll_status(self, lock: Lock) -> None:
+        """Poll the lock status, and the door too while the combined poll is in use."""
+        if not self._combined_status_poll_in_use():
+            await lock.lock_status()
+            self._record_auth_success()
+            return
+        link_was_up = lock.is_connected and not lock._session_write_failed
+        try:
+            await lock.lock_and_door_status()
+        except TimeoutError:
+            if lock._session_write_failed:
+                # A write that does not return ends the link, so the poll counts as
+                # a drop, with no lock-only poll.
+                self._count_unanswered_combined_status_poll()
+                raise
+            # A lock that answers neither poll has shown nothing about the subtype,
+            # so this combined poll is counted only after the lock-only poll answers.
+            await lock.lock_status()
+            self._record_auth_success()
+            self._count_unanswered_combined_status_poll()
+        except RETRYABLE_EXCEPTIONS as err:
+            # TimeoutError is a member of RETRYABLE_EXCEPTIONS, so its clause
+            # stays above this one or the fallback above is never reached.
+            _LOGGER.debug(
+                "%s: Combined status poll failed with %s",
+                self.name,
+                _exc_type_and_cause(err),
+            )
+            # A poll on a link already down, or one the session refuses after a
+            # failed write, says nothing about the combined subtype.
+            if link_was_up and isinstance(err, DisconnectedError):
+                self._count_unanswered_combined_status_poll()
+            raise
+        else:
+            self._unanswered_combined_status_polls = 0
+            self._record_auth_success()
 
     @operation_lock
     async def _update(self) -> None:
@@ -1744,18 +2020,8 @@ class PushLock:
         # getting into a bad state.
         made_request = await self._poll_battery(lock)
 
-        if (
-            DoorStatus not in self._seen_this_session
-            and self._lock_info
-            and self._lock_info.door_sense
-        ):
+        if await self._poll_door_status(lock):
             made_request = True
-            await lock.door_status()
-            self._record_auth_success()
-
-        if await self._read_auto_lock_setting(lock):
-            made_request = True
-            self._record_auth_success()
 
         # Only ask for the lock status if we haven't seen
         # it this session since notify callbacks will happen
@@ -1766,9 +2032,17 @@ class PushLock:
         # state to keep the connection alive if we are always connected.
         #
         # A post-operation poll asks regardless; the seen reading may be stale.
+        #
+        # While the combined subtype is in use the poll fetches the door status
+        # as well, so a door status not seen this session is a reason to send it
+        # too (see _poll_status).
         if (
             self._force_lock_status_poll
             or LockStatus not in self._seen_this_session
+            or (
+                DoorStatus not in self._seen_this_session
+                and self._combined_status_poll_in_use()
+            )
             or (
                 not made_request
                 and self._always_connected
@@ -1776,10 +2050,9 @@ class PushLock:
             )
         ):
             made_request = True
-            await lock.lock_status()
+            await self._poll_status(lock)
             # Cleared only once a poll answered, so a failed poll retries.
             self._force_lock_status_poll = False
-            self._record_auth_success()
 
         _LOGGER.debug("%s: Finished update", self.name)
 
@@ -1898,7 +2171,7 @@ class PushLock:
             _LOGGER.debug(
                 "%s: Reading lock activity failed (%s), will retry on next update.",
                 self.name,
-                err,
+                _exc_cause(err),
             )
             return
         self._activity_drain_failures = 0
@@ -1909,7 +2182,7 @@ class PushLock:
             "%s: Reading lock activity keeps failing (%s); "
             "not trying again for %d seconds",
             self.name,
-            err,
+            _exc_cause(err),
             ACTIVITY_DRAIN_FAILURE_BACKOFF,
         )
 
@@ -2086,11 +2359,13 @@ class PushLock:
         self._schedule_future_update_with_debounce(next_update)
 
     async def start(self) -> Callable[[], None]:
-        """Start watching for updates."""
+        """Start watching for updates once the address's running teardowns end."""
+        await self._wait_for(_PENDING_TEARDOWNS, "teardowns")
         _LOGGER.debug("Waiting for advertisement callbacks for %s", self.name)
         if self._running:
             raise RuntimeError("Already running")
         self._running = True
+        self._closing = False
         self._clear_reconnect_backoff()
         self._first_update_future = asyncio.get_running_loop().create_future()
         if device := await get_device(self.address):
@@ -2100,41 +2375,62 @@ class PushLock:
         return self._cancel
 
     def _cancel(self) -> None:
+        self._closing = True
+        if self._client is not None:
+            self._client.mark_closing()
+        if self._connect_task is not None:
+            self._connect_task.cancel()
         self._running = False
+        if (future := self._first_update_future) is not None and not future.done():
+            future.set_exception(
+                NotRunningError(f"{self.name}: stopped before the first update")
+            )
+            # Retrieved so asyncio does not log it as never retrieved when no wait
+            # awaits the future.
+            future.exception()
         self._cancel_future_update()
+        if self._update_task is not None:
+            self._update_task.cancel()
+        self._cancel_keepalive_timer()
         if not self._operation_in_flight:
             # Kept while a command is in flight so a jam reported during it
             # still ends its attempts; the stopped exit resets it instead.
             self._reset_jam_state()
-        self.background_task(self._execute_forced_disconnect("stopping"))
+        _PENDING_TEARDOWNS.record(
+            self.address,
+            self.background_task(self._execute_forced_disconnect()),
+        )
 
-    def background_task(self, fut: Coroutine[Any, Any, Any]) -> None:
-        """Execute a background task."""
+    def background_task(self, fut: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        """Run fut as a logged background task and return the task."""
         task: asyncio.Task[Any] = asyncio.create_task(fut)
         self._background_tasks.add(task)
         task.add_done_callback(self._on_background_task_done)
+        return task
 
     def _on_background_task_done(self, task: asyncio.Task[Any]) -> None:
         """Remove finished task and log unexpected exceptions."""
         self._background_tasks.discard(task)
         if not task.cancelled() and (exc := task.exception()) is not None:
             _LOGGER.error(
-                "%s: Background task failed: %s", self.name, exc, exc_info=exc
+                "%s: Background task failed: %s",
+                self.name,
+                _exc_cause(exc),
+                exc_info=exc,
             )
 
     async def wait_for_first_update(self, timeout: float) -> None:
         """Wait for the first update."""
         if not self._running:
-            raise RuntimeError("Not running")
-        if not self._first_update_future:
+            raise self._not_running_error("wait_for_first_update")
+        if (future := self._first_update_future) is None:
             raise RuntimeError("Already waited for first update")
         try:
-            async with asyncio_timeout(timeout):
-                await self._first_update_future
-        except (TimeoutError, asyncio.CancelledError) as ex:
-            self._first_update_future.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._first_update_future
+            async with asyncio_timeout(timeout) as deadline:
+                await future
+        except TimeoutError as ex:
+            if not deadline.expired():
+                raise
             raise NoAdvertisementError(
                 "No advertisement received before timeout"
             ) from ex
@@ -2227,13 +2523,14 @@ class PushLock:
         self._update_task = asyncio.create_task(self._execute_deferred_update())
 
     def _set_update_state(self, exception: Exception | None) -> None:
-        """Set the update state."""
-        if not self._first_update_future:
+        """Resolve _first_update_future with the outcome while it is pending."""
+        future = self._first_update_future
+        if future is None or future.done():
             return
         if exception:
-            self._first_update_future.set_exception(exception)
+            future.set_exception(exception)
         else:
-            self._first_update_future.set_result(None)
+            future.set_result(None)
 
     async def _execute_deferred_update(self) -> None:  # noqa: PLR0915
         """Execute deferred update."""
@@ -2272,7 +2569,9 @@ class PushLock:
             wrapped_bleak_exc = BluetoothError(str(ex))
             wrapped_bleak_exc.__cause__ = ex
             self._set_update_state(wrapped_bleak_exc)
-            _LOGGER.debug("%s: not found error updating", self.name, exc_info=True)
+            _LOGGER.error(
+                "%s: Failed to connect to the lock: %s", self.name, _exc_cause(ex)
+            )
         except BleakError as ex:
             wrapped_bleak_exc = BluetoothError(str(ex))
             wrapped_bleak_exc.__cause__ = ex
