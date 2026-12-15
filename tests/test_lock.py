@@ -885,7 +885,8 @@ def host_clock(monkeypatch: pytest.MonkeyPatch) -> HostClock:
     """Run the clocks that lock.py and session.py read from one HostClock.
 
     asyncio.sleep advances the clock by its delay without waiting.
-    asyncio.wait advances the clock by its timeout without waiting.
+    asyncio.wait with a timeout advances the clock by it without waiting; one without a
+    timeout is the real asyncio.wait.
     """
     clock = HostClock()
     monkeypatch.setattr("yalexs_ble.lock.time", lambda: clock.now)

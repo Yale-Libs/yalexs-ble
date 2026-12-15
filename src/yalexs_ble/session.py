@@ -740,9 +740,9 @@ class Session:
 
         prepare, when given, is awaited with the command after the cooldown and
         before its checksum is written, and with a copy of the command before each
-        re-send. A command given a prepare is left holding the unencrypted bytes of
-        its last write. For a command written more than once, request_written is of
-        the last write before the reply.
+        re-send. The command is left holding the unencrypted bytes of its last write.
+        For a command written more than once, request_written is of the last write
+        before the reply.
         """
         try:
             async with self._command_scope(command), self._lock:
