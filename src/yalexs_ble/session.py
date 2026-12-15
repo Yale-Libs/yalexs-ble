@@ -249,19 +249,6 @@ class Session:
         if response[0x00] != 0xBB and response[0x00] != 0xAA:
             raise ResponseError(f"Incorrect flag in response: {response[0x00]}")
 
-    async def _write(
-        self,
-        command: bytearray,
-        command_name: str,
-        response_matcher: Callable[[bytes], bool] | None = None,
-        prepare: Callable[[bytearray], Awaitable[None]] | None = None,
-    ) -> tuple[bytes, ExchangeTimes]:
-        """Write under the lock."""
-        async with self._lock:
-            return await self._locked_write(
-                command, command_name, response_matcher, prepare
-            )
-
     def _disarm_wait(self) -> asyncio.Future[bytes] | None:
         """Disarm the solicited wait and return its future, if one was armed.
 
@@ -758,8 +745,8 @@ class Session:
         the last write before the reply.
         """
         try:
-            async with self._command_scope(command):
-                return await self._write(
+            async with self._command_scope(command), self._lock:
+                return await self._locked_write(
                     command, command_name, response_matcher, prepare
                 )
         except BleakError as err:

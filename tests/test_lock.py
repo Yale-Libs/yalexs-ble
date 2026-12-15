@@ -2374,6 +2374,25 @@ async def test_sync_rtc_writes_the_time_little_endian_at_bytes_4_to_7(
     assert _simple_checksum(written) == 0
 
 
+def _answer_each_write_0_35_s_on(
+    host_clock: HostClock,
+    session: Session,
+    *replies: bytes,
+    cipher: tuple[Callable[[bytes], bytes], Callable[[bytes], bytes]] | None = None,
+) -> list[tuple[float, bytes]]:
+    encrypt, decrypt = cipher or (bytes, bytes)
+    remaining = list(replies)
+    writes: list[tuple[float, bytes]] = []
+
+    async def write_gatt_char(_char: object, frame: bytes, _response: bool) -> None:
+        writes.append((host_clock.now, decrypt(frame)))
+        host_clock.advance(0.35)
+        session._notify(0, bytearray(encrypt(remaining.pop(0))))
+
+    session.client.write_gatt_char = write_gatt_char
+    return writes
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("start", "method", "args", "frames_at", "seconds", "written_at"),
@@ -2456,14 +2475,7 @@ async def test_sync_rtc_writes_at_its_moment_and_set_rtc_at_once(
     host_clock.now = start
     for at in frames_at:
         host_clock.due.append((at, lambda: session._notify(0, bytearray(LOCK_FRAME))))
-    writes: list[tuple[float, bytes]] = []
-
-    async def write_gatt_char(_char: object, frame: bytes, _response: bool) -> None:
-        writes.append((host_clock.now, bytes(frame)))
-        host_clock.advance(0.35)
-        session._notify(0, bytearray(CLOCK_WRITE_ACK))
-
-    session.client.write_gatt_char = write_gatt_char
+    writes = _answer_each_write_0_35_s_on(host_clock, session, CLOCK_WRITE_ACK)
 
     rtc_write = await call_method(lock, method, args)
 
@@ -2517,7 +2529,7 @@ async def test_a_sync_rtc_re_send_holds_the_second_for_its_own_moment(
     own moment; an attempt ended during its wait for the moment writes nothing.
     """
     lock, session = _connected_lock(key=CLOCK_KEY)
-    encrypt_at_the_lock, decrypt_at_the_lock = _lock_side_cipher()
+    encrypt_at_the_lock, _ = cipher = _lock_side_cipher()
     host_clock.now = 1000.3
     if refused_during_the_wait:
         host_clock.due.append(
@@ -2529,15 +2541,9 @@ async def test_a_sync_rtc_re_send_holds_the_second_for_its_own_moment(
             )
         )
         _stop_waits_at_their_due_call(host_clock, monkeypatch)
-    replies = [CORRUPT_CLOCK_WRITE_ACK, CLOCK_WRITE_ACK]
-    at_the_lock: list[tuple[float, bytes]] = []
-
-    async def write_gatt_char(_char: object, frame: bytes, _response: bool) -> None:
-        at_the_lock.append((host_clock.now, decrypt_at_the_lock(frame)))
-        host_clock.advance(0.35)
-        session._notify(0, bytearray(encrypt_at_the_lock(replies.pop(0))))
-
-    session.client.write_gatt_char = write_gatt_char
+    at_the_lock = _answer_each_write_0_35_s_on(
+        host_clock, session, CORRUPT_CLOCK_WRITE_ACK, CLOCK_WRITE_ACK, cipher=cipher
+    )
 
     rtc_write = await lock.sync_rtc()
 
@@ -2592,14 +2598,7 @@ async def test_a_reply_before_the_re_send_is_written_completes_the_sync_rtc(
     )
     if sleep_ends_at_the_reply:
         _stop_waits_at_their_due_call(host_clock, monkeypatch)
-    writes: list[tuple[float, bytes]] = []
-
-    async def write_gatt_char(_char: object, frame: bytes, _response: bool) -> None:
-        writes.append((host_clock.now, bytes(frame)))
-        host_clock.advance(0.35)
-        session._notify(0, bytearray(CORRUPT_CLOCK_WRITE_ACK))
-
-    session.client.write_gatt_char = write_gatt_char
+    writes = _answer_each_write_0_35_s_on(host_clock, session, CORRUPT_CLOCK_WRITE_ACK)
 
     rtc_write = await lock.sync_rtc()
 
@@ -2626,18 +2625,11 @@ async def test_a_reply_during_the_first_wait_for_the_moment_does_not_answer_the_
     host_clock.due.append(
         (1000.6, lambda: session._notify(0, bytearray(CLOCK_WRITE_ACK)))
     )
-    writes: list[float] = []
-
-    async def write_gatt_char(_char: object, _frame: bytes, _response: bool) -> None:
-        writes.append(host_clock.now)
-        host_clock.advance(0.35)
-        session._notify(0, bytearray(CLOCK_WRITE_ACK))
-
-    session.client.write_gatt_char = write_gatt_char
+    writes = _answer_each_write_0_35_s_on(host_clock, session, CLOCK_WRITE_ACK)
 
     rtc_write = await lock.sync_rtc()
 
-    assert writes == [pytest.approx(1001.0)]
+    assert [at for at, _ in writes] == [pytest.approx(1001.0)]
     assert rtc_write.second == 1001
     assert (
         rtc_write.times.request_written,
