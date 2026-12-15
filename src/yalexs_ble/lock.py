@@ -882,6 +882,7 @@ class Lock:
     def _keycode_access_command(
         self, credential_type: int, access_type: int, start_time: int, end_time: int
     ) -> bytearray:
+        """Build the KeyCode_Access frame: schedule and credential type."""
         assert self.session is not None  # nosec
         cmd = self.session.build_command(Commands.KEYCODE_ACCESS)
         cmd[0x04:0x08] = util._int_to_bytes(start_time, 4)
