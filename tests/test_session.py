@@ -2387,7 +2387,7 @@ async def _after_a_failed_write(session: Session) -> None:
 async def test_a_nop_on_a_link_refused_for_writes_raises_and_writes_nothing(
     refuse: Callable[[Session], Awaitable[None]],
 ) -> None:
-    """write_nop refuses a link that is down, stopped, or after a failed write."""
+    """write_nop refuses a link that is down, closing, or after a failed write."""
     session = _make_session([])
     session.client.write_gatt_char = AsyncMock()
     await refuse(session)

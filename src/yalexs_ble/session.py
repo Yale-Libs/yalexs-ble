@@ -465,6 +465,7 @@ class Session:
         closing_write: bool = False,
         progress: OperationProgress | None = None,
     ) -> None:
+        """Write the command as an ATT Write Request while holding _frame_writes."""
         async with self._frame_writes:
             await self._write_frame(
                 command,

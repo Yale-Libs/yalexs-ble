@@ -219,6 +219,7 @@ The library takes the lease back in three cases:
 When it takes the lease back, the library releases the lock at once and does not wait for the holder:
 
 - It cancels the task that runs `operation` and an exchange open in another task. An open exchange raises `asyncio.CancelledError`, and its wait is closed, so a frame that arrives later answers nothing.
+- At a stop, an exchange open at that moment is not cancelled. It ends at its current attempt, and the library then cancels the task that runs `operation` and releases the lock.
 - The `Nop`s stop, and a command or a status poll that waited for the lease runs.
 - `lease_lock()` raises `TimeoutError` at the watchdog or at the longest time. Its message says the lease was taken back and why: `<lock>: the lease <name> was taken back after <watchdog> seconds with no exchange`, or `<lock>: the lease <name> was taken back at its longest time, <seconds> seconds`. At a stop it raises `ResultUnknownError`, `<lock>: stopped during <name>; its result is unknown`.
 
