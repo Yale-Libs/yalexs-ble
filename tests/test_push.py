@@ -46,7 +46,6 @@ from tests.helpers import (
     _activity_push_lock,
     _advertisement,
     _failure_lines,
-    _keycode_push_lock,
     _known_state,
     _loop_clock_moves_on,
     _loop_errors,
@@ -2873,6 +2872,17 @@ def _lines_with(caplog: pytest.LogCaptureFixture, text: str) -> list[tuple[int, 
     return [
         (r.levelno, r.getMessage()) for r in caplog.records if text in r.getMessage()
     ]
+
+
+def _keycode_push_lock() -> tuple[PushLock, MagicMock]:
+    """A running PushLock whose connected Lock is a mock."""
+    push_lock = _named_push_lock("aa:bb:cc:dd:ee:30", always_connected=False)
+    push_lock._running = True
+    lock = MagicMock()
+    lock.get_keycode = AsyncMock(return_value="135790")
+    lock.set_keycode = AsyncMock()
+    lock.clear_keycode = AsyncMock()
+    return push_lock, lock
 
 
 @pytest.mark.asyncio

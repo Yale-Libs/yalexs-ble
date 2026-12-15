@@ -21,10 +21,10 @@ from tests.helpers import (
     _activity_push_lock,
     _failure_lines,
     _idle_link,
-    _keycode_push_lock,
     _known_state,
     _loop_clock_moves_on,
     _loop_errors,
+    _mocked_lock_push_lock,
     _named_push_lock,
     _operational_push_lock,
     _patched_host_clock,
@@ -40,6 +40,8 @@ from yalexs_ble.const import (
     DoorStatus,
     ExchangeTimes,
     LockStatus,
+    StatusReply,
+    StatusType,
 )
 from yalexs_ble.lease import LeasedLock, LeaseEndedError
 from yalexs_ble.lock import Lock, response_matcher
@@ -189,14 +191,13 @@ def _held_until(
 @pytest.mark.asyncio
 async def test_a_lease_entered_while_a_command_runs_waits_then_connects() -> None:
     """A lease waits for a command to end, then connects; its watchdog waits."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock, lock = _mocked_lock_push_lock()
     running, release = asyncio.Event(), asyncio.Event()
     events: list[str] = []
 
-    async def slow_get_keycode(_slot: int) -> str:
+    async def slow_get_status(_status_type: int) -> None:
         running.set()
         await release.wait()
-        return "135790"
 
     async def connect() -> MagicMock:
         events.append("connect")
@@ -206,9 +207,9 @@ async def test_a_lease_entered_while_a_command_runs_waits_then_connects() -> Non
         events.append("operation")
         return "leased"
 
-    lock.get_keycode = AsyncMock(side_effect=slow_get_keycode)
+    lock.get_status.side_effect = slow_get_status
     with patch.object(push_lock, "_ensure_connected", AsyncMock(side_effect=connect)):
-        command = asyncio.create_task(push_lock.get_keycode(1))
+        command = asyncio.create_task(push_lock.get_status(StatusType.BATTERY))
         await asyncio.wait_for(running.wait(), 1)
         lease = asyncio.create_task(
             push_lock.lease_lock("test_lease", operation, watchdog=0.01)
@@ -225,7 +226,7 @@ async def test_a_lease_entered_while_a_command_runs_waits_then_connects() -> Non
 @pytest.mark.asyncio
 async def test_a_lease_on_a_lock_that_is_not_running_raises_not_running() -> None:
     """A lease on a stopped PushLock calls nothing and connects nothing."""
-    push_lock, _ = _keycode_push_lock()
+    push_lock, _ = _mocked_lock_push_lock()
     push_lock._running = False
     operation = AsyncMock()
 
@@ -318,7 +319,7 @@ async def test_a_lease_with_a_bad_limit_is_refused_before_anything(
 ) -> None:
     """A watchdog or max_time that is not an int or float above zero is refused
     before anything."""
-    push_lock, _ = _keycode_push_lock()
+    push_lock, _ = _mocked_lock_push_lock()
     operation = AsyncMock()
 
     with (
@@ -374,8 +375,8 @@ async def test_an_update_due_during_a_lease_runs_after_it(
 
 
 async def _a_command(push_lock: PushLock, lock: MagicMock) -> AsyncMock:
-    await push_lock.get_keycode(1)
-    return cast(AsyncMock, lock.get_keycode)
+    await push_lock.get_status(StatusType.BATTERY)
+    return cast(AsyncMock, lock.get_status)
 
 
 async def _another_lease(push_lock: PushLock, _lock: MagicMock) -> AsyncMock:
@@ -392,7 +393,7 @@ async def test_a_command_or_lease_called_during_a_lease_runs_after_it(
     second: Callable[[PushLock, MagicMock], Coroutine[Any, Any, AsyncMock]],
 ) -> None:
     """A command or a second lease waits for the lease to end."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock, lock = _mocked_lock_push_lock()
     entered, release = asyncio.Event(), asyncio.Event()
 
     with _connected_to(push_lock, lock):
@@ -933,7 +934,7 @@ async def test_a_lease_idle_for_its_watchdog_is_taken_back_before_its_cleanup(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The waiting command runs while the cancelled holder still cleans up."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock, lock = _mocked_lock_push_lock()
     cleaning, cleaned = asyncio.Event(), asyncio.Event()
 
     async def operation(_leased: LeasedLock) -> None:
@@ -950,9 +951,9 @@ async def test_a_lease_idle_for_its_watchdog_is_taken_back_before_its_cleanup(
         lease = asyncio.create_task(
             push_lock.lease_lock("test_lease", operation, watchdog=0.02)
         )
-        waiting = asyncio.create_task(push_lock.get_keycode(1))
+        waiting = asyncio.create_task(push_lock.get_status(StatusType.BATTERY))
         message = await _taken_back(lease)
-        assert await asyncio.wait_for(waiting, 1) == "135790"
+        assert await asyncio.wait_for(waiting, 1) is lock.get_status.return_value
         assert cleaning.is_set()
         cleaned.set()
 
@@ -991,13 +992,12 @@ async def test_an_exchange_in_the_cleanup_of_a_taken_back_lease_raises() -> None
 @pytest.mark.asyncio
 async def test_a_new_lease_from_the_cleanup_waits_behind_a_waiting_command() -> None:
     """A lease the cleanup takes runs after what was waiting."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock, lock = _mocked_lock_push_lock()
     order: list[str] = []
     cleaned = asyncio.Event()
 
-    async def get_keycode(_slot: int) -> str:
+    async def get_status(_status_type: int) -> None:
         order.append("command")
-        return "135790"
 
     async def cleanup(_leased: LeasedLock) -> None:
         order.append("cleanup lease")
@@ -1009,12 +1009,12 @@ async def test_a_new_lease_from_the_cleanup_waits_behind_a_waiting_command() -> 
             await push_lock.lease_lock("cleanup_lease", cleanup)
             cleaned.set()
 
-    lock.get_keycode = AsyncMock(side_effect=get_keycode)
+    lock.get_status.side_effect = get_status
     with _connected_to(push_lock, lock):
         lease = asyncio.create_task(
             push_lock.lease_lock("test_lease", operation, watchdog=0.02)
         )
-        waiting = asyncio.create_task(push_lock.get_keycode(1))
+        waiting = asyncio.create_task(push_lock.get_status(StatusType.BATTERY))
         await _taken_back(lease)
         await asyncio.wait_for(waiting, 1)
         await asyncio.wait_for(cleaned.wait(), 1)
@@ -1025,10 +1025,10 @@ async def test_a_new_lease_from_the_cleanup_waits_behind_a_waiting_command() -> 
 @pytest.mark.asyncio
 async def test_a_command_called_inside_its_own_lease_lets_the_watchdog_lapse() -> None:
     """The command waits for the lease, and the watchdog takes it back."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock, lock = _mocked_lock_push_lock()
 
-    async def operation(_leased: LeasedLock) -> str | None:
-        return await push_lock.get_keycode(1)
+    async def operation(_leased: LeasedLock) -> StatusReply:
+        return await push_lock.get_status(StatusType.BATTERY)
 
     with _connected_to(push_lock, lock):
         message = await _taken_back(
@@ -1038,7 +1038,7 @@ async def test_a_command_called_inside_its_own_lease_lets_the_watchdog_lapse() -
     assert message == _WATCHDOG_TAKE_BACK.format(0.02)
     await asyncio.sleep(0)
 
-    lock.get_keycode.assert_not_awaited()
+    lock.get_status.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1232,7 +1232,7 @@ async def test_an_auth_error_a_lease_lets_through_is_counted_and_not_run_again(
     earlier_failures: int, raised: type[Exception], auth: AuthState | None
 ) -> None:
     """Below the threshold DisconnectedError; at it, AuthError and the state."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock, lock = _mocked_lock_push_lock()
     for _ in range(earlier_failures):
         _AUTH_FAILURE_HISTORY.auth_failed(push_lock.address)
     operation = AsyncMock(side_effect=AuthError("wrong key"))
@@ -1326,7 +1326,7 @@ async def test_lock_statuses_pushed_during_a_lease_are_shown_in_order() -> None:
 @pytest.mark.asyncio
 async def test_a_max_time_above_lease_max_time_lasts_lease_max_time() -> None:
     """The larger max_time is accepted, and LEASE_MAX_TIME bounds the lease."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock, lock = _mocked_lock_push_lock()
 
     with (
         patch("yalexs_ble.push.LEASE_MAX_TIME", 0.02),
@@ -1463,7 +1463,7 @@ async def test_a_lease_that_ends_by_an_error_is_logged_once_at_debug(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """One debug line names the lease, the error's class and its message."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock, lock = _mocked_lock_push_lock()
     operation = AsyncMock(side_effect=_RefusedError("the lock refused it"))
 
     with (
@@ -2022,7 +2022,7 @@ async def test_a_lease_is_taken_back_once_whichever_limit_comes_first(
     watchdog: float, max_time: float, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The later limit does nothing once the lease has been taken back."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock, lock = _mocked_lock_push_lock()
 
     with caplog.at_level(logging.ERROR), _connected_to(push_lock, lock):
         await _taken_back(
@@ -2038,7 +2038,7 @@ async def test_a_lease_is_taken_back_once_whichever_limit_comes_first(
 @pytest.mark.asyncio
 async def test_a_stop_after_a_lease_was_taken_back_takes_nothing_back() -> None:
     """A stop once the lease has ended raises nothing."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock, lock = _mocked_lock_push_lock()
 
     with _connected_to(push_lock, lock):
         await _taken_back(
@@ -2081,7 +2081,7 @@ async def test_an_error_raised_in_the_turn_its_longest_time_lapses_is_raised(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The take-back does nothing, and the error is handled as when none fired."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock, lock = _mocked_lock_push_lock()
 
     async def operation(_leased: LeasedLock) -> None:
         await _yield_to_a_turn_with_timers_due_within(0.5)
@@ -2106,7 +2106,7 @@ async def test_an_error_raised_in_the_turn_its_longest_time_lapses_is_raised(
 async def test_an_operation_running_at_its_longest_time_takes_no_further_step() -> None:
     """A step that operation queued before the take-back gets CancelledError instead of
     running."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock, lock = _mocked_lock_push_lock()
     steps: list[str] = []
 
     async def operation(_leased: LeasedLock) -> None:
@@ -2126,7 +2126,7 @@ async def test_an_operation_running_at_its_longest_time_takes_no_further_step() 
 @pytest.mark.asyncio
 async def test_a_command_after_a_lease_keeps_its_attempts() -> None:
     """The library's own calls still connect again after a lost link."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock, lock = _mocked_lock_push_lock()
     ensure_connected = AsyncMock(side_effect=[lock, TimeoutError(), lock])
 
     with (
@@ -2134,7 +2134,10 @@ async def test_a_command_after_a_lease_keeps_its_attempts() -> None:
         patch.object(push_lock, "_async_handle_disconnected", new_callable=AsyncMock),
     ):
         await push_lock.lease_lock("test_lease", AsyncMock())
-        assert await push_lock.get_keycode(200) == "135790"
+        assert (
+            await push_lock.get_status(StatusType.BATTERY)
+            is lock.get_status.return_value
+        )
 
     assert ensure_connected.await_count == 3
 
@@ -2142,7 +2145,7 @@ async def test_a_command_after_a_lease_keeps_its_attempts() -> None:
 @pytest.mark.asyncio
 async def test_a_bleak_error_naming_a_disconnect_is_raised_as_disconnected() -> None:
     """A lost link's BleakError let through is raised as DisconnectedError."""
-    push_lock, lock = _keycode_push_lock()
+    push_lock, lock = _mocked_lock_push_lock()
     operation = AsyncMock(side_effect=BleakError("Device disconnected"))
 
     with (
@@ -2962,12 +2965,12 @@ async def test_the_keep_alive_after_a_lease_on_a_lost_link_counts_from_its_retur
 
 
 @pytest.mark.asyncio
-async def test_the_keep_alive_after_a_keycode_read_counts_from_its_reply() -> None:
-    """A keycode read counts from its reply, not from its frame 15 s before."""
-    push_lock, lock = _keycode_push_lock()
+async def test_the_keep_alive_after_a_status_poll_counts_from_its_reply() -> None:
+    """A status poll counts from its reply, not from its frame 15 s before."""
+    push_lock, lock = _mocked_lock_push_lock()
     lock.session.time_since_last_write.return_value = 15.0
     with patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)):
-        await push_lock.get_keycode(200)
+        await push_lock.get_status(StatusType.BATTERY)
         assert _keep_alive_due_in(push_lock) == pytest.approx(KEEP_ALIVE_TIME, abs=0.5)
 
 

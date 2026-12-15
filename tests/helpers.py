@@ -540,14 +540,12 @@ def _failure_lines(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
     ]
 
 
-def _keycode_push_lock() -> tuple[PushLock, MagicMock]:
+def _mocked_lock_push_lock() -> tuple[PushLock, MagicMock]:
     """A running PushLock whose connected Lock is a mock."""
     push_lock = _named_push_lock("aa:bb:cc:dd:ee:30", always_connected=False)
     push_lock._running = True
     lock = MagicMock()
-    lock.get_keycode = AsyncMock(return_value="135790")
-    lock.set_keycode = AsyncMock()
-    lock.clear_keycode = AsyncMock()
+    lock.get_status = AsyncMock()
     return push_lock, _idle_link(lock)
 
 
