@@ -3,13 +3,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from time import monotonic
+from time import monotonic, time
 
 from async_interrupt import interrupt
 from bleak import BleakClient
-from bleak_retry_connector import BleakError
+from bleak_retry_connector import BLEAK_RETRY_EXCEPTIONS, BleakError
 from cryptography.hazmat.primitives.ciphers import (
     Cipher,
     CipherContext,
@@ -22,6 +22,7 @@ from .const import (
     READ_CHARACTERISTIC,
     RESPONSE_FRAME_LEN,
     WRITE_CHARACTERISTIC,
+    ExchangeTimes,
     OperationError,
 )
 
@@ -38,6 +39,26 @@ ACK_TIMEOUT = 8.0
 
 # Whole-operation budget, command write to op-response.
 OPERATION_RESPONSE_TIMEOUT = 12.0
+
+
+async def _disconnect_client(
+    client: BleakClient,
+    name: str,
+    what: str,
+    disconnect_failed: Callable[[], Awaitable[None]] | None = None,
+) -> None:
+    """Disconnect client, logging a BLEAK_RETRY_EXCEPTIONS error it raises at DEBUG.
+
+    disconnect_failed is awaited after any error the request raises.
+    """
+    try:
+        await client.disconnect()
+    except Exception as err:
+        if disconnect_failed is not None:
+            await disconnect_failed()
+        if not isinstance(err, BLEAK_RETRY_EXCEPTIONS):
+            raise
+        _LOGGER.debug("%s: %s", name, what, exc_info=True)
 
 
 class YaleXSBLEError(Exception):
@@ -60,6 +81,14 @@ class KeycodeError(YaleXSBLEError):
         self.error = error
         name = error.name if isinstance(error, OperationError) else "unknown error"
         super().__init__(f"{command} failed: {name} (0x{error:02X})")
+
+
+class NotRunningError(YaleXSBLEError):
+    """The PushLock was not running when sending a command or at its first update."""
+
+
+class ResultUnknownError(YaleXSBLEError):
+    """The PushLock stopped during a command that may have reached the lock."""
 
 
 class DisconnectedError(YaleXSBLEError):
@@ -122,7 +151,10 @@ class Session:
         name: str,
         lock: asyncio.Lock,
         disconnected_futures: set[asyncio.Future[None]],
+        failed_write_disconnects: set[asyncio.Task[None]],
+        closing: asyncio.Event,
         state_callback: Callable[[bytes], None] | None = None,
+        disconnect_failed: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Init the session."""
         self.name = name
@@ -151,9 +183,13 @@ class Session:
         self._result_callback: Callable[[bytes], None] | None = None
         self._state_callback = state_callback
         self._disconnected_futures = disconnected_futures
+        self._failed_write_disconnects = failed_write_disconnects
+        self._closing = closing
+        self._disconnect_failed = disconnect_failed
         self._first_request = True
         self._last_callback_time = -86400.0
         self._enable_cooldown = False
+        self._disconnect_task: asyncio.Task[None] | None = None
         self.loop = asyncio.get_running_loop()
 
     def set_key(self, key: bytes | bytearray) -> None:
@@ -212,16 +248,6 @@ class Session:
 
         if response[0x00] != 0xBB and response[0x00] != 0xAA:
             raise ResponseError(f"Incorrect flag in response: {response[0x00]}")
-
-    async def _write(
-        self,
-        command: bytearray,
-        command_name: str,
-        response_matcher: Callable[[bytes], bool] | None = None,
-    ) -> bytes:
-        """Write under the lock."""
-        async with self._lock:
-            return await self._locked_write(command, command_name, response_matcher)
 
     def _disarm_wait(self) -> asyncio.Future[bytes] | None:
         """Disarm the solicited wait and return its future, if one was armed.
@@ -381,79 +407,112 @@ class Session:
         if (future := self._disarm_wait()) is not None and not future.done():
             future.set_result(decrypted_data)
 
-    def _encrypt_command(self, command: bytearray, command_name: str) -> None:
-        # NOTE: The last two bytes are not encrypted
-        # General idea seems to be that if the last byte
-        # of the command indicates an offline key offset (is non-zero),
-        # the command is "secure" and encrypted with the offline key
+    async def _write_command(
+        self,
+        command: bytearray,
+        command_name: str,
+        *,
+        closing_write: bool = False,
+        progress: OperationProgress | None = None,
+    ) -> None:
+        """Encrypt the command and write it.
+
+        A write that fails ends the link, unless closing_write is set.
+        """
+        if self._closing.is_set() and not closing_write:
+            raise DisconnectedError(f"{self.name}: closing")
+        if progress is not None:
+            # Set before the write: an errored write may still have delivered.
+            progress.write_attempted = True
         assert self.cipher_encrypt is not None, "Cipher not set"  # nosec
-        plainText = command[0x00:0x10]
-        cipherText = self.cipher_encrypt.update(plainText)
-        util._copy(command, cipherText)
+        # Each write is encrypted afresh, a retry included, because on the plain
+        # session the lock's CBC context advances with each frame it decrypts.
+        frame = self.cipher_encrypt.update(command[0x00:0x10]) + command[0x10:]
         _LOGGER.debug(
-            "%s: Encrypted command %s: %s", self.name, command_name, command.hex()
+            "%s: Writing command %s to %s: %s",
+            self.name,
+            command_name,
+            self.write_characteristic,
+            frame.hex(),
         )
+        try:
+            await self.client.write_gatt_char(self.write_characteristic, frame, True)
+        except BaseException:
+            # The lock may not have received this frame, and on the plain session
+            # the next frame would then decrypt at the lock to other bytes.
+            if not closing_write and self.client.is_connected:
+                task = self.loop.create_task(self._disconnect_after_failed_write())
+                self._disconnect_task = task
+                self._failed_write_disconnects.add(task)
+            raise
+
+    async def _disconnect_after_failed_write(self) -> None:
+        """Disconnect the client so the next connection starts a fresh cipher."""
+        _LOGGER.debug("%s: Disconnecting after a failed write", self.name)
+        what = "Disconnect after a failed write raised"
+        try:
+            await _disconnect_client(
+                self.client, self.name, what, self._disconnect_failed
+            )
+        except Exception:
+            _LOGGER.info("%s: %s", self.name, what, exc_info=True)
+
+    def _check_link_for_write(self) -> None:
+        if not self.client.is_connected:
+            raise DisconnectedError(f"{self.name}: disconnected")
+        if self._disconnect_task is not None:
+            raise DisconnectedError(f"{self.name}: a write on this session failed")
 
     async def _locked_write(
         self,
         command: bytearray,
         command_name: str,
         response_matcher: Callable[[bytes], bool] | None = None,
-    ) -> bytes:
-        if not self.client.is_connected:
-            raise BleakError("disconnected")
-        self._encrypt_command(command, command_name)
-
-        future: asyncio.Future[bytes] | None = None
-        try:
-            # The loop never exhausts: the last attempt re-raises, so the only
-            # ways out are break and raise.
-            for attempt in range(3):  # pragma: no branch
-                future = self.loop.create_future()
-                self._notify_future = future
-                self._notify_matcher = response_matcher
-                _LOGGER.debug(
-                    "%s: Writing command to %s: %s",
-                    self.name,
-                    self.write_characteristic,
-                    command.hex(),
-                )
-                _LOGGER.debug("%s: Waiting for response", self.name)
+        prepare: Callable[[bytearray], Awaitable[None]] | None = None,
+    ) -> tuple[bytes, ExchangeTimes]:
+        if prepare is not None:
+            await prepare(command)
+        # The loop never exhausts: the last attempt re-raises, so the only
+        # ways out are break and raise.
+        for attempt in range(3):  # pragma: no branch
+            future = self.loop.create_future()
+            self._notify_future = future
+            self._notify_matcher = response_matcher
+            try:
                 async with util.asyncio_timeout(RESPONSE_TIMEOUT):
-                    try:
-                        await self.client.write_gatt_char(
-                            self.write_characteristic, command, True
-                        )
-                        result = await future
-                    except ResponseError:
-                        if attempt == 2:
-                            raise
-                        _LOGGER.debug("%s: Invalid response, retrying", self.name)
-                        continue
-                    else:
-                        break
-        finally:
-            # A timeout or a disconnect interrupt leaves the wait armed with a
-            # future the waiter has abandoned. Disarm it so a late frame
-            # cannot leak this command's matcher into a later wait. (On the
-            # paths that resolved the wait this is a no-op.)
-            self._disarm_wait()
-            # A frame can fail the wait while the GATT write itself is still
-            # in flight; if the write then raises, the ResponseError set on
-            # the future is never awaited. Retrieve it so asyncio does not
-            # log "exception was never retrieved" with no context. suppress
-            # covers the pending and cancelled states, where there is
-            # nothing to retrieve. The None check guards only create_future
-            # itself raising on the first attempt, which would otherwise turn
-            # into a NameError here that masks the real error; no test can
-            # reach it.
-            if future is not None:  # pragma: no branch
+                    if attempt:
+                        await self._wait_for_cooldown(future)
+                        if prepare is not None:
+                            await self._prepare_unless_answered(
+                                command, prepare, future
+                            )
+                    if not future.done():
+                        if prepare is not None:
+                            self._write_checksum(command)
+                        self._check_link_for_write()
+                        request_written = time()
+                        await self._write_command(command, command_name)
+                        _LOGGER.debug("%s: Waiting for response", self.name)
+                    result = await future
+                    reply_received = time()
+                break
+            except ResponseError:
+                if attempt == 2:
+                    raise
+                _LOGGER.debug("%s: Invalid response, retrying", self.name)
+            finally:
+                # Only a frame that completes the wait disarms it, so the other exits
+                # rely on this call.
+                self._disarm_wait()
+                # A frame can fail the wait while the write is in flight, and if the
+                # write then raises, asyncio would log the never-retrieved
+                # ResponseError with no context.
                 with contextlib.suppress(
                     asyncio.CancelledError, asyncio.InvalidStateError
                 ):
                     future.exception()
         _LOGGER.debug("%s: Got response: %s", self.name, result.hex())
-        return result
+        return result, ExchangeTimes(request_written, reply_received)
 
     async def _locked_write_operation(
         self,
@@ -473,9 +532,7 @@ class Session:
         The acknowledgment deadline only serves a retry, so a command that is not
         retried after its write skips it and waits on the op-response alone.
         """
-        if not self.client.is_connected:
-            raise BleakError("disconnected")
-        self._encrypt_command(command, command_name)
+        self._check_link_for_write()
 
         attempt_start = monotonic()
         ack_future: asyncio.Future[bytes] = self.loop.create_future()
@@ -488,18 +545,8 @@ class Session:
         self._operation_progress = progress
         self._result_callback = result_callback
         try:
-            _LOGGER.debug(
-                "%s: Writing command to %s: %s",
-                self.name,
-                self.write_characteristic,
-                command.hex(),
-            )
-            # Set before the call: an errored write may still have delivered.
-            progress.write_attempted = True
             async with util.asyncio_timeout(ACK_TIMEOUT):
-                await self.client.write_gatt_char(
-                    self.write_characteristic, command, True
-                )
+                await self._write_command(command, command_name, progress=progress)
             if write_success_callback is not None:
                 # Contained: the lock may already be running the operation.
                 try:
@@ -573,7 +620,9 @@ class Session:
             try:
                 await self._start_notify(self._notify)
             except BleakError as err:
-                _LOGGER.debug("%s: Failed to start notify: %s", self.name, err)
+                _LOGGER.debug(
+                    "%s: Failed to start notify: %s", self.name, util._exc_cause(err)
+                )
                 if "not found" in str(err):
                     raise AuthError(f"{self.name}: {err}") from err
                 raise
@@ -587,36 +636,55 @@ class Session:
             await self.client.start_notify(self.read_characteristic, callback)
             # Workaround for MacOS to allow restarting notify
         except ValueError:
-            await self.stop_notify()
             if not self.client.is_connected:
                 return
             await self.client.start_notify(self.read_characteristic, callback)
 
-    async def stop_notify(self) -> None:
-        """Stop notify."""
-        if not self.client.is_connected or not self._notifications_started:
-            return
-        _LOGGER.debug("%s: Stopping notify: %s", self.name, type(self))
-        try:
-            await self.client.stop_notify(self.read_characteristic)
-        except EOFError as err:
-            _LOGGER.debug("%s: D-Bus stopping notify: %s", self.name, err)
-        except BleakError as err:
-            _LOGGER.debug("%s: Bleak error stopping notify: %s", self.name, err)
+    def cooling_down(self) -> bool:
+        """Whether the cooldown after the last notification is still running."""
+        return self._cooldown_remaining() > 0
 
-    async def _wait_for_cooldown(self) -> None:
-        while (
-            self._enable_cooldown
-            and (cooldown_remain := monotonic() - self._last_callback_time)
-            < COOLDOWN_TIME
-        ):
-            _LOGGER.debug(
-                "%s: Waiting %s for lock to settle", self.name, cooldown_remain
-            )
+    def _cooldown_remaining(self) -> float:
+        """Return the seconds of cooldown left, 0 or less when none is running."""
+        if not self._enable_cooldown:
+            return 0.0
+        return COOLDOWN_TIME - (monotonic() - self._last_callback_time)
+
+    async def _wait_for_cooldown(
+        self, answer: asyncio.Future[bytes] | None = None
+    ) -> None:
+        """Wait out the cooldown, unless answer is done first."""
+        while answer is None or not answer.done():
+            remaining = self._cooldown_remaining()
+            if remaining <= 0:
+                return
+            _LOGGER.debug("%s: Waiting %s for lock to settle", self.name, remaining)
             # If we send commands to fast the lock may crash and stop
             # advertising. This is a workaround to avoid that since
             # it means a battery pull is required to recover.
-            await asyncio.sleep(COOLDOWN_TIME - cooldown_remain)
+            if answer is None:
+                await asyncio.sleep(remaining)
+            else:
+                await asyncio.wait((answer,), timeout=remaining)
+
+    async def _prepare_unless_answered(
+        self,
+        command: bytearray,
+        prepare: Callable[[bytearray], Awaitable[None]],
+        answer: asyncio.Future[bytes],
+    ) -> None:
+        """Run prepare on a copy of command, kept unless answer is done by then."""
+        filled = bytearray(command)
+        prepared = asyncio.ensure_future(prepare(filled))
+        try:
+            await asyncio.wait((prepared, answer), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            # cancel() also marks a finished prepare's exception as retrieved.
+            prepared.cancel()
+        if answer.done():
+            return
+        prepared.result()
+        command[:] = filled
 
     def _raise_for_bleak_error(self, err: BleakError) -> None:
         """Raise AuthError or DisconnectedError for a BleakError that means one."""
@@ -631,7 +699,6 @@ class Session:
     async def _command_scope(self, command: bytearray) -> AsyncIterator[None]:
         """Prepare a command and guard its exchange against a disconnect."""
         await self._wait_for_cooldown()
-        assert self.cipher_encrypt is not None, "Cipher not set"  # nosec
         self._write_checksum(command)
         disconnected_future = asyncio.get_running_loop().create_future()
         disconnected_futures = self._disconnected_futures
@@ -658,14 +725,41 @@ class Session:
         write times out). Without a matcher the first valid frame answers, as
         before.
         """
+        reply, _ = await self.execute_timed(command, command_name, response_matcher)
+        return reply
+
+    async def execute_timed(
+        self,
+        command: bytearray,
+        command_name: str,
+        response_matcher: Callable[[bytes], bool] | None = None,
+        *,
+        prepare: Callable[[bytearray], Awaitable[None]] | None = None,
+    ) -> tuple[bytes, ExchangeTimes]:
+        """Execute command as execute() does; also return the times of its exchange.
+
+        prepare, when given, is awaited with the command after the cooldown and
+        before its checksum is written, and with a copy of the command before each
+        re-send. The command is left holding the unencrypted bytes of its last write.
+        For a command written more than once, request_written is of the last write
+        before the reply.
+        """
         try:
-            async with self._command_scope(command):
-                return await self._write(command, command_name, response_matcher)
+            async with self._command_scope(command), self._lock:
+                return await self._locked_write(
+                    command, command_name, response_matcher, prepare
+                )
         except BleakError as err:
             self._raise_for_bleak_error(err)
             raise
         finally:
             self._first_request = False
+
+    async def write_without_reply(self, command: bytearray, command_name: str) -> None:
+        """Write the close's command and await its ATT Write Response, not a frame."""
+        async with self._command_scope(command), self._lock:
+            self._check_link_for_write()
+            await self._write_command(command, command_name, closing_write=True)
 
     async def execute_operation(
         self,
