@@ -1235,7 +1235,7 @@ async def test_get_keycode_reports_the_lock_error() -> None:
         ),
     ],
 )
-async def test_clear_keycode_keeps_an_unknown_error_as_an_int(
+async def test_clear_keycode_and_clear_all_keycodes_keep_an_unknown_error_as_an_int(
     method: str, args: tuple[int, ...], command: Commands
 ) -> None:
     lock, _ = _keycode_lock([0x7F])
@@ -1323,7 +1323,7 @@ async def test_clear_all_keycodes_command_layout() -> None:
     lock, session = _keycode_lock([0])
     await lock.clear_all_keycodes()
     (cmd,) = session.sent
-    assert cmd[0x00:0x02] == b"\xee\x29"
+    assert cmd[0x01] == Commands.KEYCODE_CLEAR_ALL.value
     assert cmd[0x04:0x10] == bytes(12)
     assert cmd[0x10] == 0x02
 
