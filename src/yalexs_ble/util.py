@@ -108,6 +108,16 @@ def is_disconnected_error(error: Exception) -> bool:
     )
 
 
+def _exc_cause(exc: BaseException) -> str:
+    """Return the exception's message, or its type name when it has none."""
+    return str(exc) or type(exc).__name__
+
+
+def _exc_detail(exc: BaseException) -> str:
+    """Return ": " and the exception's message, or "" when it has none."""
+    return f": {exc}" if str(exc) else ""
+
+
 @dataclass
 class ValidatedLockConfig:
     """A validated lock configuration."""
