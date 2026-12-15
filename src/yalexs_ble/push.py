@@ -1347,8 +1347,8 @@ class PushLock:
         cleared first, and clear_keycode does that for a caller that wants it.
         """
         validate_keycode_slot(slot)
-        encode_keycode_pin(pin)
         validate_credential_type(credential_type)
+        encode_keycode_pin(pin)
         validate_keycode_access(access_type, start_time, end_time)
         await self._run_on_lock(
             "set_keycode",
@@ -1371,9 +1371,9 @@ class PushLock:
     ) -> None:
         """Clear a keypad slot; the PIN field is pin, or seven 0xFF when pin is None."""
         validate_keycode_slot(slot)
+        validate_credential_type(credential_type)
         if pin is not None:
             encode_keycode_pin(pin)
-        validate_credential_type(credential_type)
         await self._run_on_lock(
             "clear_keycode",
             lambda lock: lock.clear_keycode(slot, pin, credential_type=credential_type),

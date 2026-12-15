@@ -740,6 +740,20 @@ KEYCODE_BAD_ARGUMENTS = [
     ),
     pytest.param(
         "set_keycode",
+        {"slot": 1, "pin": "12a4", "credential_type": 0x100},
+        ValueError,
+        r"Credential type is not an unsigned one-byte value \(0 to 0xFF\): 256$",
+        id="set-keycode-a-bad-credential-type-and-a-bad-pin",
+    ),
+    pytest.param(
+        "clear_keycode",
+        {"slot": 1, "pin": "12a4", "credential_type": 0x100},
+        ValueError,
+        r"Credential type is not an unsigned one-byte value \(0 to 0xFF\): 256$",
+        id="clear-keycode-a-bad-credential-type-and-a-bad-pin",
+    ),
+    pytest.param(
+        "set_keycode",
         {"slot": 1, "pin": "135790", "access_type": -1},
         ValueError,
         r"access_type is not an unsigned one-byte value \(0 to 0xFF\): -1$",

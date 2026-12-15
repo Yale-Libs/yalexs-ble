@@ -944,8 +944,8 @@ class Lock:
         cleared first. ``credential_type`` goes into all three frames.
         """
         validate_keycode_slot(slot)
-        encoded = util.encode_keycode_pin(pin)
         validate_credential_type(credential_type)
+        encoded = util.encode_keycode_pin(pin)
         validate_keycode_access(access_type, start_time, end_time)
         assert self.session is not None  # nosec
 
