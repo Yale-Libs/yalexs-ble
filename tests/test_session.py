@@ -3,12 +3,17 @@
 import asyncio
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from bleak import BleakError
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers import (
+    Cipher,
+    CipherContext,
+    algorithms,
+    modes,
+)
 
 from yalexs_ble import util
 from yalexs_ble.const import Commands, OperationError, SettingType
@@ -39,9 +44,17 @@ from yalexs_ble.session import (
 # (Timed 1800: both uint16 timers set to 1800).
 READ_ACK = bytes.fromhex("aa0400282800000000000000000000000200")
 READ_ANSWER = bytes.fromhex("bb0400fb2800000008070807000000000000")
+READ_MATCHER = _settings_response_matcher(
+    Commands.READSETTING.value, SettingType.AUTOLOCK.value
+)
 # The same value frame with its checksum byte cleared, so _validate_response
 # rejects it the way a corrupted frame off the air is rejected.
 CORRUPT_ANSWER = bytes.fromhex("bb0400002800000008070807000000000000")
+
+
+def _connected_client(**attributes: object) -> MagicMock:
+    """Return a connected mock client whose disconnect can be awaited."""
+    return MagicMock(is_connected=True, disconnect=AsyncMock(), **attributes)
 
 
 def _make_session(received: list[bytes], key: bytes | None = None) -> Session:
@@ -49,8 +62,16 @@ def _make_session(received: list[bytes], key: bytes | None = None) -> Session:
 
     Pass-through crypto by default; with ``key``, the real CBC contexts.
     """
-    client = MagicMock(is_connected=True)
-    session = Session(client, "testlock", asyncio.Lock(), set(), received.append)
+    client = _connected_client()
+    session = Session(
+        client,
+        "testlock",
+        asyncio.Lock(),
+        set(),
+        set(),
+        asyncio.Event(),
+        received.append,
+    )
     if key is None:
         session.decrypt = bytes  # type: ignore[method-assign, assignment]
         session.cipher_encrypt = MagicMock(update=bytes)
@@ -69,9 +90,6 @@ async def test_settings_wait_skips_ack_and_completes_on_value_frame() -> None:
     """
     received: list[bytes] = []
     session = _make_session(received)
-    matcher = _settings_response_matcher(
-        Commands.READSETTING.value, SettingType.AUTOLOCK.value
-    )
 
     async def deliver(*_args: object, **_kwargs: object) -> None:
         # The wait is armed before the GATT write, so both response frames
@@ -82,7 +100,7 @@ async def test_settings_wait_skips_ack_and_completes_on_value_frame() -> None:
         session._notify(0, bytearray(READ_ANSWER))
 
     session.client.write_gatt_char = AsyncMock(side_effect=deliver)
-    result = await session.execute(bytearray(18), "auto_lock_status", matcher)
+    result = await session.execute(bytearray(18), "auto_lock_status", READ_MATCHER)
 
     assert result == READ_ANSWER
     assert received == [READ_ACK, READ_ANSWER]
@@ -132,57 +150,6 @@ async def test_the_answering_frame_reaches_the_callback_before_the_wait() -> Non
     assert result == READ_ACK
     assert received == [READ_ACK]
     assert armed_at_hand_off == [True]
-
-
-@pytest.mark.asyncio
-async def test_corrupt_frame_disarms_the_wait_and_the_command_is_retried() -> None:
-    """A frame that fails the checksum ends the wait, and the write is repeated.
-
-    The corrupt frame resolves the future with a ResponseError, so the matcher
-    must be cleared with it -- otherwise the retry re-arms the wait with the
-    previous command's matcher still in place. The staged operation wait skips
-    corrupt frames instead; this is the plain path, where re-writing a settings
-    command costs nothing.
-    """
-    received: list[bytes] = []
-    session = _make_session(received)
-    matcher = _settings_response_matcher(
-        Commands.READSETTING.value, SettingType.AUTOLOCK.value
-    )
-    frames = [CORRUPT_ANSWER, READ_ANSWER]
-
-    async def deliver(*_args: object, **_kwargs: object) -> None:
-        session._notify(0, bytearray(frames.pop(0)))
-
-    session.client.write_gatt_char = AsyncMock(side_effect=deliver)
-    result = await session.execute(bytearray(18), "auto_lock_status", matcher)
-
-    assert result == READ_ANSWER
-    assert session.client.write_gatt_char.await_count == 2
-    # The corrupt frame was withheld from the state callback; only the valid
-    # one reached it, and only it answered.
-    assert received == [READ_ANSWER]
-
-
-@pytest.mark.asyncio
-async def test_corrupt_frame_on_every_attempt_raises_and_leaves_the_slot_empty() -> (
-    None
-):
-    """Three corrupt frames exhaust the retries and the error reaches the caller."""
-    received: list[bytes] = []
-    session = _make_session(received)
-
-    async def deliver(*_args: object, **_kwargs: object) -> None:
-        session._notify(0, bytearray(CORRUPT_ANSWER))
-
-    session.client.write_gatt_char = AsyncMock(side_effect=deliver)
-
-    with pytest.raises(ResponseError):
-        await session._locked_write(bytearray(18), "auto_lock_status")
-
-    assert session.client.write_gatt_char.await_count == 3
-    assert session._notify_future is None
-    assert session._notify_matcher is None
 
 
 def _short_timeout(_seconds: float) -> object:
@@ -360,17 +327,33 @@ async def test_the_command_builders_emit_exactly_one_response_frame() -> None:
 
 
 SESSION_KEY = bytes(range(16))
+# The plain session's cipher mode, as the lock uses it.
+PLAIN_SESSION_MODE = modes.CBC(bytes(0x10))
 
 
-def _lock_side_frames(*plaintexts: bytes) -> list[bytes]:
-    """Encrypt frames the way the lock does, as one chained stream.
+def _session_cipher(
+    mode: modes.CBC | modes.ECB = PLAIN_SESSION_MODE,
+) -> Cipher[modes.CBC | modes.ECB]:
+    """Return an AES cipher keyed with SESSION_KEY in mode."""
+    return Cipher(algorithms.AES(SESSION_KEY), mode)
 
-    The first 16 bytes are one CBC block and the last two travel in the clear,
-    and the context chains across frames, which is why a frame that reaches
+
+def _frame_through(context: CipherContext) -> Callable[[bytes], bytes]:
+    """Return a function that runs a frame's first 16 bytes through context."""
+    return lambda frame: context.update(frame[0x00:0x10]) + frame[0x10:]
+
+
+def _lock_side_frames(
+    *plaintexts: bytes, mode: modes.CBC | modes.ECB = PLAIN_SESSION_MODE
+) -> list[bytes]:
+    """Encrypt frames the way the lock does, as one stream in mode.
+
+    The first 16 bytes are one block and the last two travel in the clear. In
+    CBC the context chains across frames, which is why a frame that reaches
     our decryptor out of step desynchronizes every frame after it.
     """
-    encryptor = Cipher(algorithms.AES(SESSION_KEY), modes.CBC(bytes(0x10))).encryptor()
-    return [encryptor.update(p[0:0x10]) + p[0x10:0x12] for p in plaintexts]
+    encrypt = _frame_through(_session_cipher(mode).encryptor())
+    return [encrypt(p) for p in plaintexts]
 
 
 @pytest.mark.asyncio
@@ -421,14 +404,7 @@ async def test_an_unsolicited_invalid_frame_is_withheld_from_state(
 
 @pytest.mark.asyncio
 async def test_a_short_frame_ends_an_armed_wait_and_the_command_is_re_sent() -> None:
-    """A wrong-length frame reaches the waiter instead of costing it a timeout.
-
-    The checksum helper indexes 18 bytes unconditionally, so before the gate a
-    short frame raised IndexError out of the callback with the wait still
-    armed, and the caller paid the whole response timeout before it could try
-    again. The gate ends the wait with a ResponseError, so the command goes
-    out again straight away.
-    """
+    """A short frame fails the wait at once, and the command is written again."""
     received: list[bytes] = []
     session = _make_session(received)
     frames = [bytearray(9), bytearray(READ_ANSWER)]
@@ -450,7 +426,7 @@ async def test_an_empty_notification_leaves_an_armed_wait_armed() -> None:
 
     The real response is still in flight when the empty notification lands;
     failing the wait would re-send the command while it is, and the lock
-    would decrypt the duplicate as garbage. The wait stays armed and the
+    would receive the command twice. The wait stays armed and the
     real frame answers it, with no second write.
     """
     received: list[bytes] = []
@@ -526,14 +502,24 @@ async def test_an_over_length_frame_is_refused_and_logged_a_level_above(
     assert [r.levelname for r in drops] == ["WARNING", "INFO"]
 
 
-def _secure_on_air(frame: bytes | bytearray) -> bytes:
-    """Encrypt a frame the way the lock sends it on the secure channel.
+def _lock_decryptor(mode: modes.CBC | modes.ECB) -> Callable[[bytes], bytes]:
+    """Return a function that decrypts written frames as the lock does."""
+    return _frame_through(_session_cipher(mode).decryptor())
 
-    The first 16 bytes are one ECB block and the last two travel in the clear,
-    which is the same shape as the plain channel with a different mode.
-    """
-    encryptor = Cipher(algorithms.AES(SESSION_KEY), modes.ECB()).encryptor()  # nosec
-    return encryptor.update(bytes(frame[0x00:0x10])) + bytes(frame[0x10:0x12])
+
+def _make_secure_session() -> SecureSession:
+    """Create a SecureSession keyed with SESSION_KEY on a mock client."""
+    session = SecureSession(
+        _connected_client(),
+        "testlock",
+        asyncio.Lock(),
+        set(),
+        set(),
+        asyncio.Event(),
+        1,
+    )
+    session.set_key(SESSION_KEY)
+    return session
 
 
 @pytest.mark.asyncio
@@ -545,13 +531,11 @@ async def test_a_secure_session_handshake_frame_still_answers_its_wait() -> None
     callback both run on the handshake. A handshake reply has to clear them,
     and it carries no state callback to fall back on.
     """
-    client = MagicMock(is_connected=True)
-    session = SecureSession(client, "testlock", asyncio.Lock(), set(), 1)
-    session.set_key(SESSION_KEY)
+    session = _make_secure_session()
     # The lock's reply to the key exchange, checksummed as the lock stamps it.
     answer = session.build_command(0x02)
     session._write_checksum(answer)
-    on_air = _secure_on_air(answer)
+    [on_air] = _lock_side_frames(bytes(answer), mode=modes.ECB())  # nosec
 
     async def deliver(*_args: object, **_kwargs: object) -> None:
         session._notify(0, bytearray(on_air))
@@ -561,6 +545,63 @@ async def test_a_secure_session_handshake_frame_still_answers_its_wait() -> None
     assert len(on_air) == RESPONSE_FRAME_LEN
     result = await session.execute(session.build_command(0x01), "KEY_EXCHANGE")
     assert result == bytes(answer)
+
+
+def _poll(session: Session) -> Awaitable[bytes]:
+    return session.execute(session.build_command(Commands.GETSTATUS), "lock_status")
+
+
+def _operation(
+    session: Session,
+    progress: OperationProgress | None = None,
+    *,
+    response_timeout: float = 5.0,
+    write_success_callback: Callable[[], None] | None = None,
+    result_callback: Callable[[bytes], None] | None = None,
+) -> Awaitable[bytes]:
+    return session.execute_operation(
+        session.build_operation_command(Commands.LOCK, 0x04),
+        "force_securemode",
+        ack_matcher=_ack_matcher(0x0B, 0x04),
+        response_matcher=_operation_response_matcher(0x0B),
+        response_timeout=response_timeout,
+        progress=OperationProgress() if progress is None else progress,
+        write_success_callback=write_success_callback,
+        result_callback=result_callback,
+    )
+
+
+@pytest.mark.parametrize(
+    ("make_session", "mode"),
+    [
+        pytest.param(
+            lambda: _make_session([], SESSION_KEY), PLAIN_SESSION_MODE, id="cbc"
+        ),
+        pytest.param(_make_secure_session, modes.ECB(), id="secure-ecb"),  # nosec
+    ],
+)
+@pytest.mark.asyncio
+async def test_every_attempt_decrypts_at_the_lock_to_the_command(
+    make_session: Callable[[], Session], mode: modes.CBC | modes.ECB
+) -> None:
+    """A retried write decrypts at the lock to the command, as the first one does."""
+    session = make_session()
+    decrypt_at_the_lock = _lock_decryptor(mode)
+    expected = session.build_command(Commands.GETSTATUS)
+    session._write_checksum(expected)
+    at_the_lock: list[bytes] = []
+
+    async def deliver(_char: object, frame: bytes, _response: bool) -> None:
+        at_the_lock.append(decrypt_at_the_lock(frame))
+        # A short frame fails each attempt's wait, so all three attempts are written.
+        session._notify(0, bytearray(9))
+
+    session.client.write_gatt_char = AsyncMock(side_effect=deliver)
+
+    with pytest.raises(ResponseError):
+        await _poll(session)
+
+    assert at_the_lock == [expected] * 3
 
 
 @pytest.mark.asyncio
@@ -665,14 +706,11 @@ def _make_operation_session(
     Only cipher_encrypt is set (execute_operation asserts it); cipher_decrypt
     is left None so notify frames pass through Session.decrypt unmodified.
     """
-    client = MagicMock()
-    client.is_connected = True
-    client.write_gatt_char = AsyncMock()
-    session = Session(client, "mylock", asyncio.Lock(), set(), state_callback)
-    session.cipher_encrypt = Cipher(
-        algorithms.AES(bytes(16)),
-        modes.CBC(bytes(16)),
-    ).encryptor()
+    client = _connected_client(write_gatt_char=AsyncMock())
+    session = Session(
+        client, "mylock", asyncio.Lock(), set(), set(), asyncio.Event(), state_callback
+    )
+    session.cipher_encrypt = _session_cipher().encryptor()
     return session, client
 
 
@@ -700,6 +738,7 @@ async def test_execute_operation_happy_path() -> None:
     write_cb = MagicMock(side_effect=lambda: order.append("write"))
     progress = OperationProgress()
     command = session.build_operation_command(Commands.LOCK, 0x04)
+    session._write_checksum(command)
     ack = _with_checksum(_ACK_SECUREMODE)
     op_response = _with_checksum(_OP_RESPONSE_OK)
 
@@ -713,19 +752,13 @@ async def test_execute_operation_happy_path() -> None:
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
-    result = await session.execute_operation(
-        command,
-        "force_securemode",
-        ack_matcher=_ack_matcher(0x0B, 0x04),
-        response_matcher=_operation_response_matcher(0x0B),
-        response_timeout=5.0,
-        progress=progress,
-        write_success_callback=write_cb,
-    )
+    result = await _operation(session, progress, write_success_callback=write_cb)
     await feeder
 
     assert result == bytes(op_response)
     assert client.write_gatt_char.await_count == 1
+    frame = client.write_gatt_char.await_args.args[1]
+    assert _lock_decryptor(PLAIN_SESSION_MODE)(frame) == command
     assert progress.write_attempted is True
     assert progress.acknowledged is True
     write_cb.assert_called_once()
@@ -761,7 +794,6 @@ async def test_execute_operation_happy_path_with_the_ack_inside_the_write() -> N
     session, client = _make_operation_session(record_ack)
     write_cb = MagicMock(side_effect=lambda: order.append("write"))
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     ack = _with_checksum(_ACK_SECUREMODE)
     op_response = _with_checksum(_OP_RESPONSE_OK)
     client.write_gatt_char.side_effect = _write_delivering(session, [ack])
@@ -771,15 +803,7 @@ async def test_execute_operation_happy_path_with_the_ack_inside_the_write() -> N
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
-    result = await session.execute_operation(
-        command,
-        "force_securemode",
-        ack_matcher=_ack_matcher(0x0B, 0x04),
-        response_matcher=_operation_response_matcher(0x0B),
-        response_timeout=5.0,
-        progress=progress,
-        write_success_callback=write_cb,
-    )
+    result = await _operation(session, progress, write_success_callback=write_cb)
     await feeder
 
     assert result == bytes(op_response)
@@ -802,7 +826,6 @@ async def test_a_raising_write_success_callback_does_not_abort_the_staged_wait(
     session, client = _make_operation_session()
     write_cb = MagicMock(side_effect=RuntimeError("hook bug"))
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     ack = _with_checksum(_ACK_SECUREMODE)
     op_response = _with_checksum(_OP_RESPONSE_OK)
 
@@ -814,15 +837,7 @@ async def test_a_raising_write_success_callback_does_not_abort_the_staged_wait(
 
     feeder = asyncio.create_task(feed())
     with caplog.at_level("ERROR", logger="yalexs_ble.session"):
-        result = await session.execute_operation(
-            command,
-            "force_securemode",
-            ack_matcher=_ack_matcher(0x0B, 0x04),
-            response_matcher=_operation_response_matcher(0x0B),
-            response_timeout=5.0,
-            progress=progress,
-            write_success_callback=write_cb,
-        )
+        result = await _operation(session, progress, write_success_callback=write_cb)
     await feeder
 
     assert result == bytes(op_response)
@@ -837,7 +852,6 @@ async def test_the_result_callback_runs_once_before_the_wait_resolves() -> None:
     """The result callback runs once, on the op-response, before the wait resolves."""
     session, client = _make_operation_session()
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     ack = _with_checksum(_ACK_SECUREMODE)
     other_opcode = _with_checksum("bb0a000000000000000000000000001f0200")
     settled = _with_checksum(_SETTLED_STATUS)
@@ -855,15 +869,7 @@ async def test_the_result_callback_runs_once_before_the_wait_resolves() -> None:
             session._notify(0, bytearray(frame))
 
     feeder = asyncio.create_task(feed())
-    result = await session.execute_operation(
-        command,
-        "force_securemode",
-        ack_matcher=_ack_matcher(0x0B, 0x04),
-        response_matcher=_operation_response_matcher(0x0B),
-        response_timeout=5.0,
-        progress=progress,
-        result_callback=result_cb,
-    )
+    result = await _operation(session, progress, result_callback=result_cb)
     await feeder
 
     assert result == bytes(op_response)
@@ -878,7 +884,6 @@ async def test_a_raising_result_callback_still_completes_the_staged_wait(
     session, client = _make_operation_session()
     result_cb = MagicMock(side_effect=RuntimeError("callback bug"))
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     ack = _with_checksum(_ACK_SECUREMODE)
     op_response = _with_checksum(_OP_RESPONSE_OK)
 
@@ -890,15 +895,7 @@ async def test_a_raising_result_callback_still_completes_the_staged_wait(
 
     feeder = asyncio.create_task(feed())
     with caplog.at_level("ERROR", logger="yalexs_ble.session"):
-        result = await session.execute_operation(
-            command,
-            "force_securemode",
-            ack_matcher=_ack_matcher(0x0B, 0x04),
-            response_matcher=_operation_response_matcher(0x0B),
-            response_timeout=5.0,
-            progress=progress,
-            result_callback=result_cb,
-        )
+        result = await _operation(session, progress, result_callback=result_cb)
     await feeder
 
     assert result == bytes(op_response)
@@ -913,7 +910,6 @@ async def test_execute_operation_ignores_foreign_frames() -> None:
     seen: list[bytes] = []
     session, client = _make_operation_session(seen.append)
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     ack = _with_checksum(_ACK_SECUREMODE)
     settled = _with_checksum(_SETTLED_STATUS)
     foreign_ack = _with_checksum(_FOREIGN_ACK)
@@ -932,14 +928,7 @@ async def test_execute_operation_ignores_foreign_frames() -> None:
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
-    result = await session.execute_operation(
-        command,
-        "force_securemode",
-        ack_matcher=_ack_matcher(0x0B, 0x04),
-        response_matcher=_operation_response_matcher(0x0B),
-        response_timeout=5.0,
-        progress=progress,
-    )
+    result = await _operation(session, progress)
     await feeder
 
     assert result == bytes(op_response)
@@ -961,7 +950,6 @@ async def test_a_repeated_acknowledgment_is_inert_and_the_operation_completes() 
     """
     session, client = _make_operation_session()
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     ack = _with_checksum(_ACK_SECUREMODE)
     op_response = _with_checksum(_OP_RESPONSE_OK)
     escaped: list[BaseException] = []
@@ -979,14 +967,7 @@ async def test_a_repeated_acknowledgment_is_inert_and_the_operation_completes() 
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
-    result = await session.execute_operation(
-        command,
-        "force_securemode",
-        ack_matcher=_ack_matcher(0x0B, 0x04),
-        response_matcher=_operation_response_matcher(0x0B),
-        response_timeout=5.0,
-        progress=progress,
-    )
+    result = await _operation(session, progress)
     await feeder
 
     assert escaped == []
@@ -1005,7 +986,6 @@ async def test_operation_wait_skips_a_corrupt_frame_and_completes() -> None:
     """
     session, client = _make_operation_session()
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     ack = _with_checksum(_ACK_SECUREMODE)
     op_response = _with_checksum(_OP_RESPONSE_OK)
     # The op-response frame with its checksum field broken, so it decodes as
@@ -1022,14 +1002,7 @@ async def test_operation_wait_skips_a_corrupt_frame_and_completes() -> None:
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
-    result = await session.execute_operation(
-        command,
-        "force_securemode",
-        ack_matcher=_ack_matcher(0x0B, 0x04),
-        response_matcher=_operation_response_matcher(0x0B),
-        response_timeout=5.0,
-        progress=progress,
-    )
+    result = await _operation(session, progress)
     await feeder
 
     # The corrupt frame neither answered the command nor ended the wait.
@@ -1049,7 +1022,6 @@ async def test_operation_wait_skips_a_corrupt_frame_after_the_acknowledgment() -
     """
     session, client = _make_operation_session()
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     ack = _with_checksum(_ACK_SECUREMODE)
     op_response = _with_checksum(_OP_RESPONSE_OK)
     corrupt = bytearray(op_response)
@@ -1064,14 +1036,7 @@ async def test_operation_wait_skips_a_corrupt_frame_after_the_acknowledgment() -
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
-    result = await session.execute_operation(
-        command,
-        "force_securemode",
-        ack_matcher=_ack_matcher(0x0B, 0x04),
-        response_matcher=_operation_response_matcher(0x0B),
-        response_timeout=5.0,
-        progress=progress,
-    )
+    result = await _operation(session, progress)
     await feeder
 
     assert result == bytes(op_response)
@@ -1098,14 +1063,7 @@ async def test_operation_progress_is_cleared_so_the_plain_path_still_retries() -
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
-    await session.execute_operation(
-        session.build_operation_command(Commands.LOCK, 0x04),
-        "force_securemode",
-        ack_matcher=_ack_matcher(0x0B, 0x04),
-        response_matcher=_operation_response_matcher(0x0B),
-        response_timeout=5.0,
-        progress=progress,
-    )
+    await _operation(session, progress)
     await feeder
 
     assert session._operation_progress is None
@@ -1121,9 +1079,7 @@ async def test_operation_progress_is_cleared_so_the_plain_path_still_retries() -
         session._notify(0, bytearray(frames.pop(0)))
 
     client.write_gatt_char = AsyncMock(side_effect=deliver)
-    result = await session.execute(
-        session.build_command(Commands.GETSTATUS), "lock_status"
-    )
+    result = await _poll(session)
 
     assert result == bytes(good)
     assert client.write_gatt_char.await_count == 2
@@ -1134,7 +1090,6 @@ async def test_execute_operation_op_response_before_ack() -> None:
     """The op-response alone completes the wait; the ack stage is superseded."""
     session, client = _make_operation_session()
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     op_response = _with_checksum(_OP_RESPONSE_OK)
 
     async def feed() -> None:
@@ -1142,14 +1097,7 @@ async def test_execute_operation_op_response_before_ack() -> None:
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
-    result = await session.execute_operation(
-        command,
-        "force_securemode",
-        ack_matcher=_ack_matcher(0x0B, 0x04),
-        response_matcher=_operation_response_matcher(0x0B),
-        response_timeout=5.0,
-        progress=progress,
-    )
+    result = await _operation(session, progress)
     await feeder
 
     assert result == bytes(op_response)
@@ -1172,7 +1120,6 @@ async def test_a_stale_same_opcode_op_response_completes_a_fresh_wait(
     """
     session, client = _make_operation_session()
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     # The same bytes a previous lock-opcode command's op-response carries.
     stale_op_response = _with_checksum(_OP_RESPONSE_OK)
 
@@ -1183,14 +1130,7 @@ async def test_a_stale_same_opcode_op_response_completes_a_fresh_wait(
 
     feeder = asyncio.create_task(feed())
     with caplog.at_level("INFO", logger="yalexs_ble.session"):
-        result = await session.execute_operation(
-            command,
-            "force_securemode",
-            ack_matcher=_ack_matcher(0x0B, 0x04),
-            response_matcher=_operation_response_matcher(0x0B),
-            response_timeout=5.0,
-            progress=progress,
-        )
+        result = await _operation(session, progress)
     await feeder
 
     assert result == bytes(stale_op_response)
@@ -1206,23 +1146,22 @@ async def test_execute_operation_ack_timeout(
     monkeypatch.setattr("yalexs_ble.session.ACK_TIMEOUT", 0.05)
     session, client = _make_operation_session()
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
 
     with pytest.raises(TimeoutError) as exc_info:
-        await session.execute_operation(
-            command,
-            "force_securemode",
-            ack_matcher=_ack_matcher(0x0B, 0x04),
-            response_matcher=_operation_response_matcher(0x0B),
-            response_timeout=5.0,
-            progress=progress,
-        )
+        await _operation(session, progress)
 
     # A plain TimeoutError, not the non-retryable OperationIncompleteError:
     # nothing was acknowledged, so the command may still be retried.
     assert not isinstance(exc_info.value, OperationIncompleteError)
     assert client.write_gatt_char.await_count == 1
     assert progress.acknowledged is False
+
+
+def _patch_session_clock(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
+    """Patch monotonic in session.py to return clock["now"], which starts at 1000.0."""
+    clock = {"now": 1000.0}
+    monkeypatch.setattr("yalexs_ble.session.monotonic", lambda: clock["now"])
+    return clock
 
 
 @pytest.mark.asyncio
@@ -1233,7 +1172,7 @@ async def test_the_no_ack_wait_completes_on_the_op_response_alone(
     session, _ = _make_operation_session()
     op_response = _with_checksum(_OP_RESPONSE_UNLOCK_OK)
     # A pinned clock makes the recorded op-response wait the whole budget.
-    monkeypatch.setattr("yalexs_ble.session.monotonic", lambda: 1000.0)
+    _patch_session_clock(monkeypatch)
     stage_waits = _spy_stage_waits(monkeypatch)
 
     async def feed() -> None:
@@ -1379,12 +1318,10 @@ async def test_stage_deadlines_run_from_the_command_issue(
     """Both stage timeouts subtract the time already spent in the attempt."""
     session, client = _make_operation_session()
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     ack = _with_checksum(_ACK_SECUREMODE)
     op_response = _with_checksum(_OP_RESPONSE_OK)
 
-    clock = {"now": 1000.0}
-    monkeypatch.setattr("yalexs_ble.session.monotonic", lambda: clock["now"])
+    clock = _patch_session_clock(monkeypatch)
 
     async def write_taking_half_a_second(*args: object, **kwargs: object) -> None:
         clock["now"] += 0.5
@@ -1412,14 +1349,7 @@ async def test_stage_deadlines_run_from_the_command_issue(
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
-    result = await session.execute_operation(
-        command,
-        "force_securemode",
-        ack_matcher=_ack_matcher(0x0B, 0x04),
-        response_matcher=_operation_response_matcher(0x0B),
-        response_timeout=12.0,
-        progress=progress,
-    )
+    result = await _operation(session, progress, response_timeout=12.0)
     await feeder
 
     assert result == bytes(op_response)
@@ -1462,21 +1392,44 @@ async def test_execute_with_response_matcher_skips_nonmatching_and_bad_frames() 
     assert session.client.write_gatt_char.await_count == 2
 
 
+def _cooldown_on_a_patched_clock(
+    session: Session, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, float]:
+    """Enable session's cooldown and return _patch_session_clock's clock."""
+    session.enable_cooldown()
+    return _patch_session_clock(monkeypatch)
+
+
+def _cooldown_lines(caplog: pytest.LogCaptureFixture) -> list[tuple[str, str]]:
+    """Return the level and message of each cooldown wait's debug line."""
+    return [
+        (r.levelname, r.getMessage())
+        for r in caplog.records
+        if "for lock to settle" in r.getMessage()
+    ]
+
+
+# Shorter than one cooldown pause, so a pause the test does not expect fails it.
+LESS_THAN_A_PAUSE = COOLDOWN_TIME / 2
+
+
 @pytest.mark.asyncio
 async def test_cooldown_paces_a_command_behind_the_last_frame(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """With the cooldown enabled, a command waits out the rest of COOLDOWN_TIME.
 
-    Both write paths share this wait. A command sent too soon after a frame
-    can stop the lock advertising, which needs a battery pull to recover, so
-    the session paces itself off the last frame it saw.
+    Both write paths share this wait, and its debug line gives the seconds left.
+    A command sent too soon after a frame can stop the lock advertising, which
+    needs a battery pull to recover, so the session paces itself off the last
+    frame it saw.
     """
     session, _ = _make_operation_session()
-    session.enable_cooldown()
-    clock = {"now": 1000.0}
-    monkeypatch.setattr("yalexs_ble.session.monotonic", lambda: clock["now"])
-    session._last_callback_time = clock["now"] - 0.2
+    clock = _cooldown_on_a_patched_clock(session, monkeypatch)
+    # These values are exact in binary, and the gap differs from the seconds left,
+    # so the line shows which of the two it gives.
+    gap = 0.0625
+    session._last_callback_time = clock["now"] - gap
     slept: list[float] = []
 
     async def fake_sleep(delay: float) -> None:
@@ -1484,9 +1437,14 @@ async def test_cooldown_paces_a_command_behind_the_last_frame(
         clock["now"] += delay
 
     monkeypatch.setattr("yalexs_ble.session.asyncio.sleep", fake_sleep)
-    await session._wait_for_cooldown()
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.session"):
+        await session._wait_for_cooldown()
 
-    assert slept == [pytest.approx(COOLDOWN_TIME - 0.2)]
+    remaining = COOLDOWN_TIME - gap
+    assert _cooldown_lines(caplog) == [
+        ("DEBUG", f"mylock: Waiting {remaining} for lock to settle")
+    ]
+    assert slept == [remaining]
 
 
 @pytest.mark.asyncio
@@ -1500,9 +1458,7 @@ async def test_execute_operation_pays_the_cooldown_before_its_write(
     path rather than writing straight away.
     """
     session, client = _make_operation_session()
-    session.enable_cooldown()
-    clock = {"now": 1000.0}
-    monkeypatch.setattr("yalexs_ble.session.monotonic", lambda: clock["now"])
+    clock = _cooldown_on_a_patched_clock(session, monkeypatch)
     session._last_callback_time = clock["now"] - 0.2
     slept: list[float] = []
     real_sleep = asyncio.sleep
@@ -1523,18 +1479,102 @@ async def test_execute_operation_pays_the_cooldown_before_its_write(
         session._notify(0, bytearray(op_response))
 
     feeder = asyncio.create_task(feed())
-    result = await session.execute_operation(
-        session.build_operation_command(Commands.LOCK, 0x04),
-        "force_securemode",
-        ack_matcher=_ack_matcher(0x0B, 0x04),
-        response_matcher=_operation_response_matcher(0x0B),
-        response_timeout=5.0,
-        progress=OperationProgress(),
-    )
+    result = await _operation(session)
     await feeder
 
     assert result == bytes(op_response)
     assert slept == [pytest.approx(COOLDOWN_TIME - 0.2)]
+
+
+@pytest.mark.asyncio
+async def test_a_corrupt_frame_ends_the_wait_and_the_re_send_waits_out_the_cooldown(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A re-send waits COOLDOWN_TIME after the last frame; a new frame restarts it."""
+    received: list[bytes] = []
+    session = _make_session(received)
+    clock = _cooldown_on_a_patched_clock(session, monkeypatch)
+    frames = [CORRUPT_ANSWER, READ_ANSWER]
+    written_at: list[float] = []
+
+    async def deliver(*_args: object, **_kwargs: object) -> None:
+        written_at.append(clock["now"])
+        session._notify(0, bytearray(frames.pop(0)))
+
+    frame_during_pause = [READ_ACK]
+
+    async def fake_wait(_futures: object, timeout: float) -> None:
+        if frame_during_pause:
+            # A frame not answering the command arrives halfway through the pause.
+            clock["now"] += timeout / 2
+            session._notify(0, bytearray(frame_during_pause.pop()))
+        else:
+            clock["now"] += timeout
+
+    monkeypatch.setattr("yalexs_ble.session.asyncio.wait", fake_wait)
+    session.client.write_gatt_char = AsyncMock(side_effect=deliver)
+    start = clock["now"]
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.session"):
+        result = await session.execute(bytearray(18), "get_parameter", READ_MATCHER)
+
+    assert result == READ_ANSWER
+    assert written_at == [start, pytest.approx(start + 1.5 * COOLDOWN_TIME)]
+    # The corrupt frame was withheld from the state callback.
+    assert received == [READ_ACK, READ_ANSWER]
+    assert (
+        _cooldown_lines(caplog)
+        == [("DEBUG", f"testlock: Waiting {COOLDOWN_TIME} for lock to settle")] * 2
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_answer_during_the_re_send_pause_is_taken_without_a_re_send(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The previous write's answer, arriving during the pause, ends it and is taken."""
+    received: list[bytes] = []
+    session = _make_session(received)
+    # The clock stands still, so only the answer can end the pause.
+    _cooldown_on_a_patched_clock(session, monkeypatch)
+
+    async def deliver(*_args: object, **_kwargs: object) -> None:
+        session._notify(0, bytearray(CORRUPT_ANSWER))
+        # The answer lands after the corrupt frame has ended the first wait.
+        session.loop.call_soon(session._notify, 0, bytearray(READ_ANSWER))
+
+    session.client.write_gatt_char = AsyncMock(side_effect=deliver)
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.session"):
+        async with asyncio.timeout(LESS_THAN_A_PAUSE):
+            result = await session.execute(bytearray(18), "get_parameter")
+
+    assert result == READ_ANSWER
+    assert session.client.write_gatt_char.await_count == 1
+    assert received == [READ_ANSWER]
+    assert _cooldown_lines(caplog) == [
+        ("DEBUG", f"testlock: Waiting {COOLDOWN_TIME} for lock to settle")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_frame_after_the_cooldown_cannot_answer_a_command_before_its_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first attempt is written without the re-send pause."""
+    session = _make_session([])
+    clock = _cooldown_on_a_patched_clock(session, monkeypatch)
+    # A frame arrived after execute() had waited out its cooldown, while the command
+    # waited for the session lock, so the test calls _locked_write directly.
+    session._last_callback_time = clock["now"]
+    session.client.write_gatt_char = AsyncMock(
+        side_effect=_write_delivering(session, [bytearray(READ_ANSWER)])
+    )
+    # A valid frame that a wait with no matcher would take arrives on the next turn.
+    session.loop.call_soon(session._notify, 0, bytearray(READ_ACK))
+    async with asyncio.timeout(LESS_THAN_A_PAUSE):
+        result = await session._locked_write(bytearray(18), "get_parameter")
+
+    assert result == READ_ANSWER
+    assert session.client.write_gatt_char.await_count == 1
 
 
 # =========================================================================== #
@@ -1564,7 +1604,6 @@ async def test_execute_operation_disconnect_after_ack_is_operation_incomplete() 
     """Disconnect AFTER the ack -> non-retryable OperationIncompleteError."""
     session, client = _make_operation_session()
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     ack = _with_checksum(_ACK_SECUREMODE)
 
     async def feed() -> None:
@@ -1575,14 +1614,7 @@ async def test_execute_operation_disconnect_after_ack_is_operation_incomplete() 
 
     feeder = asyncio.create_task(feed())
     with pytest.raises(OperationIncompleteError):
-        await session.execute_operation(
-            command,
-            "force_securemode",
-            ack_matcher=_ack_matcher(0x0B, 0x04),
-            response_matcher=_operation_response_matcher(0x0B),
-            response_timeout=5.0,
-            progress=progress,
-        )
+        await _operation(session, progress)
     await feeder
 
 
@@ -1597,7 +1629,6 @@ async def test_ack_and_disconnect_in_one_turn_is_operation_incomplete() -> None:
     """
     session, client = _make_operation_session()
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     ack = _with_checksum(_ACK_SECUREMODE)
 
     async def feed() -> None:
@@ -1608,14 +1639,7 @@ async def test_ack_and_disconnect_in_one_turn_is_operation_incomplete() -> None:
 
     feeder = asyncio.create_task(feed())
     with pytest.raises(OperationIncompleteError):
-        await session.execute_operation(
-            command,
-            "force_securemode",
-            ack_matcher=_ack_matcher(0x0B, 0x04),
-            response_matcher=_operation_response_matcher(0x0B),
-            response_timeout=5.0,
-            progress=progress,
-        )
+        await _operation(session, progress)
     await feeder
 
     assert progress.acknowledged is True
@@ -1633,7 +1657,6 @@ async def test_op_response_and_disconnect_in_one_turn_returns_the_result() -> No
     """
     session, client = _make_operation_session()
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     ack = _with_checksum(_ACK_SECUREMODE)
     op_response = _with_checksum(_OP_RESPONSE_OK)
 
@@ -1646,14 +1669,7 @@ async def test_op_response_and_disconnect_in_one_turn_returns_the_result() -> No
         _fire_disconnect(session)
 
     feeder = asyncio.create_task(feed())
-    result = await session.execute_operation(
-        command,
-        "force_securemode",
-        ack_matcher=_ack_matcher(0x0B, 0x04),
-        response_matcher=_operation_response_matcher(0x0B),
-        response_timeout=5.0,
-        progress=progress,
-    )
+    result = await _operation(session, progress)
     await feeder
 
     assert result == bytes(op_response)
@@ -1701,7 +1717,6 @@ async def test_op_response_and_stage_two_timeout_in_one_turn_returns_the_result(
     """Op-response and stage-2 timeout due in one event-loop turn: the result stands."""
     session, client = _make_operation_session()
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     ack = _with_checksum(_ACK_SECUREMODE)
     op_response = _with_checksum(_OP_RESPONSE_OK)
     stage_waits = _spy_stage_waits(monkeypatch)
@@ -1718,14 +1733,7 @@ async def test_op_response_and_stage_two_timeout_in_one_turn_returns_the_result(
         time.sleep(armed + 0.1)  # noqa: ASYNC251
 
     feeder = asyncio.create_task(feed())
-    result = await session.execute_operation(
-        command,
-        "force_securemode",
-        ack_matcher=_ack_matcher(0x0B, 0x04),
-        response_matcher=_operation_response_matcher(0x0B),
-        response_timeout=0.2,
-        progress=progress,
-    )
+    result = await _operation(session, progress, response_timeout=0.2)
     await feeder
 
     assert result == bytes(op_response)
@@ -1739,7 +1747,6 @@ async def test_an_op_response_behind_the_stage_two_timeout_returns_the_result(
     """The same race with the timeout due first: the result still stands."""
     session, client = _make_operation_session()
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
     ack = _with_checksum(_ACK_SECUREMODE)
     op_response = _with_checksum(_OP_RESPONSE_OK)
     stage_waits = _spy_stage_waits(monkeypatch)
@@ -1756,14 +1763,7 @@ async def test_an_op_response_behind_the_stage_two_timeout_returns_the_result(
         time.sleep(armed + 0.15)  # noqa: ASYNC251
 
     feeder = asyncio.create_task(feed())
-    result = await session.execute_operation(
-        command,
-        "force_securemode",
-        ack_matcher=_ack_matcher(0x0B, 0x04),
-        response_matcher=_operation_response_matcher(0x0B),
-        response_timeout=0.2,
-        progress=progress,
-    )
+    result = await _operation(session, progress, response_timeout=0.2)
     await feeder
 
     assert result == bytes(op_response)
@@ -1775,7 +1775,6 @@ async def test_execute_operation_disconnect_before_ack_stays_retryable() -> None
     """Disconnect BEFORE the ack -> plain DisconnectedError (retryable)."""
     session, client = _make_operation_session()
     progress = OperationProgress()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
 
     async def feed() -> None:
         await _spin_until_written(client)
@@ -1783,14 +1782,7 @@ async def test_execute_operation_disconnect_before_ack_stays_retryable() -> None
 
     feeder = asyncio.create_task(feed())
     with pytest.raises(DisconnectedError) as exc_info:
-        await session.execute_operation(
-            command,
-            "force_securemode",
-            ack_matcher=_ack_matcher(0x0B, 0x04),
-            response_matcher=_operation_response_matcher(0x0B),
-            response_timeout=5.0,
-            progress=progress,
-        )
+        await _operation(session, progress)
     await feeder
 
     # Retryable: not the non-retryable type, and nothing was acknowledged.
@@ -1805,14 +1797,7 @@ async def test_execute_operation_key_error_on_write_raises_auth_error() -> None:
     client.write_gatt_char = AsyncMock(side_effect=BleakError("Unlikely Error"))
 
     with pytest.raises(AuthError):
-        await session.execute_operation(
-            session.build_operation_command(Commands.LOCK, 0x04),
-            "force_securemode",
-            ack_matcher=_ack_matcher(0x0B, 0x04),
-            response_matcher=_operation_response_matcher(0x0B),
-            response_timeout=5.0,
-            progress=OperationProgress(),
-        )
+        await _operation(session)
 
 
 @pytest.mark.asyncio
@@ -1829,42 +1814,21 @@ async def test_execute_operation_rejects_a_used_progress_record(
 ) -> None:
     """A record from a previous attempt is refused before anything is written."""
     session, client = _make_operation_session()
-    command = session.build_operation_command(Commands.LOCK, 0x04)
 
     with pytest.raises(ValueError, match="fresh OperationProgress"):
-        await session.execute_operation(
-            command,
-            "force_securemode",
-            ack_matcher=_ack_matcher(0x0B, 0x04),
-            response_matcher=_operation_response_matcher(0x0B),
-            response_timeout=5.0,
-            progress=used,
-        )
+        await _operation(session, used)
     client.write_gatt_char.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_execute_operation_not_connected_raises_disconnected() -> None:
-    """The pre-write connected-guard raises, converted to DisconnectedError.
-
-    The one exit taken before the write call, so it is where write_attempted
-    stays False: a caller that must never re-send a command reads that
-    record, and every later exit has to report the command as possibly
-    delivered.
-    """
+    """An operation on a down link raises DisconnectedError with no write attempted."""
     session, client = _make_operation_session()
     client.is_connected = False
     progress = OperationProgress()
 
     with pytest.raises(DisconnectedError):
-        await session.execute_operation(
-            session.build_operation_command(Commands.LOCK, 0x04),
-            "force_securemode",
-            ack_matcher=_ack_matcher(0x0B, 0x04),
-            response_matcher=_operation_response_matcher(0x0B),
-            response_timeout=5.0,
-            progress=progress,
-        )
+        await _operation(session, progress)
 
     assert progress.write_attempted is False
 
@@ -1883,17 +1847,205 @@ async def test_errored_write_still_reports_the_write_as_attempted() -> None:
     progress = OperationProgress()
 
     with pytest.raises(BleakError, match="write failed"):
-        await session.execute_operation(
-            session.build_operation_command(Commands.LOCK, 0x04),
-            "force_securemode",
-            ack_matcher=_ack_matcher(0x0B, 0x04),
-            response_matcher=_operation_response_matcher(0x0B),
-            response_timeout=5.0,
-            progress=progress,
-        )
+        await _operation(session, progress)
 
     assert progress.write_attempted is True
     assert progress.acknowledged is False
+
+
+async def _never_returns(*_args: object, **_kwargs: object) -> None:
+    await asyncio.Event().wait()
+
+
+def _lose_the_link(client: MagicMock) -> Callable[..., Awaitable[None]]:
+    async def write(*_args: object, **_kwargs: object) -> None:
+        client.is_connected = False
+        raise BleakError("write failed")
+
+    return write
+
+
+REFUSED_AFTER_A_FAILED_WRITE = r"^testlock: a write on this session failed$"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run", "write", "raised", "raised_next", "writes", "disconnects", "next_match"),
+    [
+        pytest.param(
+            _poll,
+            lambda _client: BleakError("write failed"),
+            BleakError,
+            DisconnectedError,
+            1,
+            1,
+            REFUSED_AFTER_A_FAILED_WRITE,
+            id="poll-write-raises",
+        ),
+        pytest.param(
+            _poll,
+            lambda _client: _never_returns,
+            TimeoutError,
+            DisconnectedError,
+            1,
+            1,
+            REFUSED_AFTER_A_FAILED_WRITE,
+            id="poll-write-hangs",
+        ),
+        pytest.param(
+            _operation,
+            lambda _client: BleakError("write failed"),
+            BleakError,
+            DisconnectedError,
+            1,
+            1,
+            REFUSED_AFTER_A_FAILED_WRITE,
+            id="operation-write-raises",
+        ),
+        pytest.param(
+            _poll,
+            lambda _client: None,
+            TimeoutError,
+            TimeoutError,
+            2,
+            0,
+            None,
+            id="poll-answer-missing",
+        ),
+        pytest.param(
+            _poll,
+            _lose_the_link,
+            BleakError,
+            DisconnectedError,
+            1,
+            0,
+            r"^testlock: disconnected$",
+            id="poll-link-down-during-write",
+        ),
+    ],
+)
+async def test_a_write_that_raises_or_hangs_ends_the_link_only_while_it_is_up(
+    run: Callable[[Session], Awaitable[bytes]],
+    write: Callable[[MagicMock], object],
+    raised: type[BaseException],
+    raised_next: type[BaseException],
+    writes: int,
+    disconnects: int,
+    next_match: str | None,
+) -> None:
+    """A write that raises or hangs ends a live link and the next command is refused."""
+    session = _make_session([])
+    session.client.write_gatt_char = AsyncMock(side_effect=write(session.client))
+
+    with patch.object(util, "asyncio_timeout", _short_timeout):
+        with pytest.raises(raised):
+            await run(session)
+        with pytest.raises(raised_next, match=next_match):
+            await run(session)
+    await asyncio.sleep(0)
+
+    assert session.client.write_gatt_char.await_count == writes
+    assert session.client.disconnect.await_count == disconnects
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "level"),
+    [
+        (BleakError("disconnect refused"), logging.DEBUG),
+        (TimeoutError(), logging.DEBUG),
+        (AttributeError("no attribute"), logging.DEBUG),
+        (EOFError("eof"), logging.DEBUG),
+        (BrokenPipeError("pipe"), logging.DEBUG),
+        (RuntimeError("backend fault"), logging.INFO),
+    ],
+    ids=[
+        "bleak_error",
+        "timeout",
+        "attribute_error",
+        "eof_error",
+        "broken_pipe",
+        "runtime_error",
+    ],
+)
+async def test_a_raised_disconnect_after_a_failed_write_logs_debug_for_a_known_failure(
+    error: Exception,
+    level: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A BLEAK_RETRY_EXCEPTIONS error is logged at DEBUG and other errors at INFO."""
+    session = _make_session([])
+    session.client.write_gatt_char = AsyncMock(side_effect=BleakError("write failed"))
+    session.client.disconnect = AsyncMock(side_effect=error)
+
+    with caplog.at_level(logging.DEBUG, logger="yalexs_ble.session"):
+        with pytest.raises(BleakError, match="write failed"):
+            await _poll(session)
+        await asyncio.sleep(0)
+
+    [record] = [
+        r
+        for r in caplog.records
+        if r.getMessage() == "testlock: Disconnect after a failed write raised"
+    ]
+    assert record.levelno == level
+    assert record.exc_info[1] is error
+    assert not [
+        r for r in caplog.records if r.levelno == logging.ERROR and r is not record
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_closing_session_refuses_a_write_before_encrypting_it() -> None:
+    """A closing session raises DisconnectedError without encrypting or writing."""
+    session = _make_session([])
+    session.cipher_encrypt = MagicMock()
+    session.client.write_gatt_char = AsyncMock()
+    session._closing.set()
+
+    with pytest.raises(DisconnectedError):
+        await session._write_command(bytearray(18), "x")
+
+    session.client.write_gatt_char.assert_not_awaited()
+    session.cipher_encrypt.update.assert_not_called()
+    assert not session._failed_write_disconnects
+    assert session._disconnect_task is None
+
+
+@pytest.mark.asyncio
+async def test_a_refused_operation_write_is_not_an_attempted_write() -> None:
+    """A closing session's refused operation write raises DisconnectedError and
+    leaves write_attempted False.
+    """
+    session, client = _make_operation_session()
+    session._closing.set()
+    progress = OperationProgress()
+
+    with pytest.raises(DisconnectedError):
+        await session.execute_operation(
+            session.build_operation_command(Commands.UNLOCK, 0x0A),
+            "force_unlatch",
+            ack_matcher=_ack_matcher(0x0A, 0x0A),
+            response_matcher=_operation_response_matcher(0x0A),
+            response_timeout=OPERATION_RESPONSE_TIMEOUT,
+            progress=progress,
+            retry_after_write=False,
+        )
+
+    client.write_gatt_char.assert_not_awaited()
+    assert progress.write_attempted is False
+
+
+@pytest.mark.asyncio
+async def test_a_closing_session_writes_the_close_s_own_frame() -> None:
+    """A closing session still writes the close's own frame."""
+    session = _make_session([])
+    session.client.write_gatt_char = AsyncMock()
+    session._closing.set()
+
+    await session._write_command(bytearray(18), "x", closing_write=True)
+
+    session.client.write_gatt_char.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1911,14 +2063,7 @@ async def test_a_write_error_after_the_acknowledgment_is_operation_incomplete(
     )
 
     with pytest.raises(OperationIncompleteError, match=str(error)):
-        await session.execute_operation(
-            session.build_operation_command(Commands.LOCK, 0x04),
-            "force_securemode",
-            ack_matcher=_ack_matcher(0x0B, 0x04),
-            response_matcher=_operation_response_matcher(0x0B),
-            response_timeout=5.0,
-            progress=progress,
-        )
+        await _operation(session, progress)
 
     assert client.write_gatt_char.await_count == 1
     assert progress.acknowledged is True
@@ -1936,14 +2081,7 @@ async def test_a_write_timeout_after_the_acknowledgment_is_operation_incomplete(
     )
 
     with pytest.raises(OperationIncompleteError, match="TimeoutError"):
-        await session.execute_operation(
-            session.build_operation_command(Commands.LOCK, 0x04),
-            "force_securemode",
-            ack_matcher=_ack_matcher(0x0B, 0x04),
-            response_matcher=_operation_response_matcher(0x0B),
-            response_timeout=5.0,
-            progress=progress,
-        )
+        await _operation(session, progress)
 
     assert client.write_gatt_char.await_count == 1
 
@@ -1965,14 +2103,7 @@ async def test_a_write_error_after_the_op_response_returns_the_result(
         error,
     )
 
-    result = await session.execute_operation(
-        session.build_operation_command(Commands.LOCK, 0x04),
-        "force_securemode",
-        ack_matcher=_ack_matcher(0x0B, 0x04),
-        response_matcher=_operation_response_matcher(0x0B),
-        response_timeout=5.0,
-        progress=progress,
-    )
+    result = await _operation(session, progress)
 
     assert result == bytes(op_response)
     assert client.write_gatt_char.await_count == 1
@@ -1992,28 +2123,11 @@ async def test_a_write_error_after_an_unacknowledged_op_response_logs_the_comple
     )
 
     with caplog.at_level("INFO", logger="yalexs_ble.session"):
-        result = await session.execute_operation(
-            session.build_operation_command(Commands.LOCK, 0x04),
-            "force_securemode",
-            ack_matcher=_ack_matcher(0x0B, 0x04),
-            response_matcher=_operation_response_matcher(0x0B),
-            response_timeout=5.0,
-            progress=progress,
-        )
+        result = await _operation(session, progress)
 
     assert result == bytes(op_response)
     assert progress.acknowledged is False
     assert "completed on its op-response; no acknowledgment was received" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_execute_settings_not_connected_raises_disconnected() -> None:
-    """The settings/poll path's pre-write connected-guard also raises."""
-    session, client = _make_operation_session()
-    client.is_connected = False
-
-    with pytest.raises(DisconnectedError):
-        await session.execute(session.build_command(Commands.GETSTATUS), "status")
 
 
 @pytest.mark.asyncio
@@ -2059,14 +2173,7 @@ async def test_execute_operation_generic_bleak_error_is_reraised() -> None:
     client.write_gatt_char = AsyncMock(side_effect=BleakError("GATT write failed"))
 
     with pytest.raises(BleakError):
-        await session.execute_operation(
-            session.build_operation_command(Commands.LOCK, 0x04),
-            "force_securemode",
-            ack_matcher=_ack_matcher(0x0B, 0x04),
-            response_matcher=_operation_response_matcher(0x0B),
-            response_timeout=5.0,
-            progress=OperationProgress(),
-        )
+        await _operation(session)
 
 
 # =========================================================================== #
