@@ -312,8 +312,8 @@ class Lock:
         self._disconnected_futures: set[asyncio.Future[None]] = set()
         self._failed_write_disconnects: set[asyncio.Task[None]] = set()
         self._closing = asyncio.Event()
-        # Set once a disconnect request on the client has raised.
-        self._disconnect_failed = False
+        # Set once a disconnect request on a BlueZ client has raised.
+        self._disconnect_request_raised = False
         self._second_disconnect: asyncio.Task[None] | None = None
 
     def set_name(self, name: str) -> None:
@@ -324,7 +324,7 @@ class Lock:
         self._disconnected = True
         self.interrupt_exchanges()
         self._disconnected_futures.clear()
-        if self._disconnect_failed and self._second_disconnect is None:
+        if self._disconnect_request_raised and self._second_disconnect is None:
             self._start_second_disconnect()
         if self._disconnect_callback:
             self._disconnect_callback()
@@ -990,13 +990,13 @@ class Lock:
 
         The call is made once the link reads down: at once, or from disconnected().
         """
+        assert self.client is not None  # nosec
         if (
-            self._disconnect_failed
-            or self.client is None
+            self._disconnect_request_raised
             or self.client.backend_id != BleakBackend.BLUEZ_DBUS
         ):
             return
-        self._disconnect_failed = True
+        self._disconnect_request_raised = True
         if not self._link_up:
             await self._start_second_disconnect()
 
