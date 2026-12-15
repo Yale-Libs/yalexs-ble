@@ -1653,7 +1653,8 @@ class PushLock:
             with self._call_scope(name):
                 outcome = await self._attempt_on_lock(name, operation)
             if isinstance(outcome, TimeoutError):
-                if (leased := self._leased_lock) and leased._taken_back.done():
+                leased = self._leased_lock
+                if leased is not None and leased._taken_back.done():
                     raise outcome  # noqa: TRY301
                 raise TimeoutError(  # noqa: TRY301
                     f"{self.name}: lock did not answer {name}"

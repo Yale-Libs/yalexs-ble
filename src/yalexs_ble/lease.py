@@ -142,11 +142,8 @@ class LeasedLock:
             outcome_kept = not self._taken_back.done()
         finally:
             self._end()
-            if (
-                not outcome_kept
-                and (held := self._operation) is not None
-                and not self._operation_cancelled
-            ):
+            held = self._operation
+            if not outcome_kept and held is not None and not self._operation_cancelled:
                 if held.done():
                     self._log_operation_error(held)
                 else:
