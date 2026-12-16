@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from enum import Enum, IntEnum, IntFlag
 from typing import NotRequired, Self, TypedDict, TypeVar, cast
+
+# A monotonic timestamp ~one day in the past, used as a "never happened /
+# no deadline" sentinel. Makes no assumption about the clock's epoch.
+NEVER_TIME = time.monotonic() - 86400.0
 
 COMMAND_SERVICE_UUID = "0000fe24-0000-1000-8000-00805f9b34fb"
 WRITE_CHARACTERISTIC = "bd4ac611-0b45-11e3-8ffd-0800200c9a66"
@@ -58,6 +63,7 @@ class Commands(IntEnum):
     GETSTATUS = 0x02
     WRITESETTING = 0x03
     READSETTING = 0x04
+    CLEARLOG = 0x06
     UNLOCK = 0x0A
     LOCK = 0x0B
     KEYCODE_SET = 0x27
@@ -68,9 +74,12 @@ class Commands(IntEnum):
     KEYCODE_GET = 0x39
 
 
-# The log_type at byte 4 of the GETLOG reply that ends the log, the vendor's
-# GetLogError record.
+# The log_type at byte 4 of a GetLogError, the GETLOG reply that says the log is
+# empty unless its dirty bit is set.
 LOG_TYPE_GET_LOG_ERROR = 0x80
+# Bit 3 of byte 5 of a GetLogError, its dirty bit. The lock sets it while it
+# writes a record, so the log is not empty.
+GET_LOG_ERROR_DIRTY_BIT = 0x08
 
 
 class OperationError(IntEnum):

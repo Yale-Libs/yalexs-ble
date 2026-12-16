@@ -11,9 +11,8 @@ from dataclasses import dataclass, replace
 from typing import Any, TypeVar, cast
 
 from bleak.backends.scanner import AdvertisementData
-from bleak.exc import BleakDBusError, BleakError
+from bleak.exc import BleakError
 from bleak_retry_connector import (
-    BLEAK_RETRY_EXCEPTIONS,
     MAX_CONNECT_ATTEMPTS,
     BleakNotFoundError,
     BLEDevice,
@@ -21,13 +20,13 @@ from bleak_retry_connector import (
 )
 from lru import LRU  # pylint: disable=no-name-in-module
 
-from .activity_log import LogRecord, parse_log_event_packet
+from .activity_drain import ActivityDrain, LogRecordCallback
 from .const import (
     APPLE_MFR_ID,
     HAP_ENCRYPTED_FIRST_BYTE,
     HAP_FIRST_BYTE,
-    LOG_TYPE_GET_LOG_ERROR,
     MANUAL_INTERVENTION_STATUSES,
+    NEVER_TIME,
     SETUP_CONDITION_STATUSES,
     YALE_MFR_IDS,
     AuthState,
@@ -42,8 +41,10 @@ from .const import (
     LockStateValue,
     LockStatus,
 )
-from .lock import ActivityLogOverrunError, Lock, validate_keycode_slot
+from .lock import Lock, validate_keycode_slot
 from .session import (
+    RETRY_BACKOFF_EXCEPTIONS,
+    RETRYABLE_EXCEPTIONS,
     AuthError,
     BluetoothError,
     DisconnectedError,
@@ -67,10 +68,6 @@ _ADV_LOGGER = logging.getLogger("yalexs_ble_adv")
 
 WrapFuncType = TypeVar("WrapFuncType", bound=Callable[..., Any])
 _T = TypeVar("_T")
-
-# A monotonic timestamp ~one day in the past, used as a "never happened /
-# no deadline" sentinel. Makes no assumption about the clock's epoch.
-NEVER_TIME = time.monotonic() - 86400.0
 
 DEFAULT_ATTEMPTS = 4
 
@@ -160,12 +157,6 @@ TRANSITIONAL_READINGS = frozenset(
     {LockStatus.LOCKING, LockStatus.UNLOCKING, LockStatus.UNLATCHING}
 )
 
-RETRY_BACKOFF_EXCEPTIONS = (BleakDBusError, DisconnectedError)
-
-RETRY_EXCEPTIONS = (ResponseError, *BLEAK_RETRY_EXCEPTIONS)
-
-RETRYABLE_EXCEPTIONS = (*RETRY_BACKOFF_EXCEPTIONS, *RETRY_EXCEPTIONS)
-
 # 255 seems to be broadcast randomly when
 # there is no update from the lock.
 VALID_ADV_VALUES = {0, 1}
@@ -194,20 +185,6 @@ AUTO_LOCK_READ_FAILURE_BACKOFF = 86400
 # the signal the lock does not support the setting; a success resets the count.
 # Ack timeouts and response timeouts both count toward this one threshold.
 AUTO_LOCK_READ_FAILURE_THRESHOLD = 3
-
-# Consecutive failed activity drains before the drain is left alone for a
-# while; a lock whose log never ends would otherwise cost 32 reads per update.
-ACTIVITY_DRAIN_FAILURE_THRESHOLD = 3
-ACTIVITY_DRAIN_FAILURE_BACKOFF = 3600
-# Delay before the first drain, so the first update is not held up by the
-# backlog and has freed the adapter slot before the lock is asked again.
-ACTIVITY_PRIME_DELAY = 10.0
-# Consecutive drains that read records but never reach the end marker before
-# the log counts as one that never ends rather than a deep backlog.
-ACTIVITY_DRAIN_MAX_OVERRUNS = 8
-
-# Receives each decoded activity log record and its backlog flag.
-LogRecordCallback = Callable[[LogRecord, bool], Awaitable[None]]
 
 # How long to wait for the 0xBB settings response after the READSETTING ack
 # before treating the read as unresolved. The ack completes the solicited wait;
@@ -490,13 +467,16 @@ class PushLock:
         self._callbacks: list[
             Callable[[LockState, LockInfo, ConnectionInfo], None]
         ] = []
-        self._activity_callbacks: list[LogRecordCallback] = []
-        # Records still to be flagged backlog; None until the next drain reads
-        # the unread count.
-        self._backlog_remaining: int | None = None
-        self._activity_drain_pending = False
-        self._activity_drain_failures = self._activity_overruns = 0
-        self._earliest_activity_drain_time = NEVER_TIME
+        self._activity_drain = ActivityDrain(
+            lock_name=lambda: self.name,
+            address=lambda: self.address,
+            brand=lambda: self.brand,
+            status=lambda: (self.lock_status, self.door_status),
+            may_start=lambda: self._running and self.is_connected,
+            hold_for_read=self._hold_for_drain_read,
+            start_task=self._logged_task,
+        )
+        self._activity_drain_read_holds_lock = False
         self._update_task: asyncio.Task[None] | None = None
         self.loop = asyncio.get_running_loop()
         self._cancel_deferred_update: asyncio.TimerHandle | None = None
@@ -666,21 +646,9 @@ class PushLock:
     ) -> Callable[[], None]:
         """Register an async callback for every log record and its backlog flag.
 
-        Returns the remover. Callbacks run under the operation lock, so one must
-        not await a command of this PushLock.
+        Returns the remover.
         """
-        if not self._activity_callbacks:
-            self._backlog_remaining = None
-            self._activity_drain_pending = True
-            if self._running and self._lock_info is not None:
-                # Past the first update, so nothing else would drain soon.
-                self._schedule_future_update_with_debounce(ACTIVITY_PRIME_DELAY)
-        self._activity_callbacks.append(callback)
-
-        def unregister_log_record_callback() -> None:
-            self._activity_callbacks.remove(callback)
-
-        return unregister_log_record_callback
+        return self._activity_drain.register(callback)
 
     def set_lock_key(self, key: str, slot: int) -> None:
         """Set the lock key."""
@@ -947,6 +915,7 @@ class PushLock:
             # both failure counts, and the pending-response flag all persist
             # across reconnects, so the hold outlives the connection.
             self._slow_params_set = False
+            self._activity_drain.owe()
             return self._client
 
     async def securemode(self) -> None:
@@ -1135,11 +1104,20 @@ class PushLock:
         self._jammed_hold_deadline = NEVER_TIME
         self._cancel_jam_hold_timer()
 
+    def _a_command_holds_the_lock(self) -> bool:
+        """True while a holder other than a drain read has the operation lock.
+
+        A lock operation's exit clears a cycle armed now, so the cycle retries;
+        a drain read hands the lock back, so the cycle queues behind it.
+        """
+        return (
+            self._operation_lock.locked() and not self._activity_drain_read_holds_lock
+        )
+
     def _jam_hold_ended(self) -> None:
         """Poll the lock now that the display hold has ended."""
         self._jam_hold_timer = None
-        if self._operation_lock.locked():
-            # The operation's exit would clear a cycle armed now, so retry.
+        if self._a_command_holds_the_lock():
             self._schedule_jam_hold_timer(OPERATION_IN_PROGRESS_DEFER_SECONDS)
             return
         # Forced: the held status already counts as this session's reading.
@@ -1344,6 +1322,10 @@ class PushLock:
         validate_keycode_slot(slot)
         await self._run_on_lock("clear_keycode", lambda lock: lock.clear_keycode(slot))
 
+    async def clear_log(self) -> None:
+        """Discard every unread record in the lock's activity log."""
+        await self._run_on_lock("clear_log", lambda lock: lock.clear_log())
+
     @operation_lock
     async def _run_on_lock(
         self, name: str, operation: Callable[[Lock], Awaitable[_T]]
@@ -1390,10 +1372,6 @@ class PushLock:
         """Mark an operation as complete and reset timers."""
         self._last_operation_complete_time = now
         self._clear_reconnect_backoff()
-        if self._activity_callbacks and self._backlog_remaining is None:
-            # A lock operation cancelled any pending update, the one that reads
-            # the unread count included.
-            self._schedule_future_update_with_debounce(ACTIVITY_PRIME_DELAY)
         self._reset_disconnect_timer()
         self._reschedule_next_keep_alive()
 
@@ -1425,7 +1403,8 @@ class PushLock:
             self._seen_this_session.discard(LockStatus)
         if lock_state.lock != display.lock:
             changes["lock"] = display.lock
-            self._activity_drain_pending = True
+            if display.settled:
+                self._activity_drain.lock_change_settled()
         if lock_state.secure != display.secure:
             changes["secure"] = display.secure
 
@@ -1482,7 +1461,7 @@ class PushLock:
             elif isinstance(state, DoorStatus):
                 if lock_state.door != state:
                     changes["door"] = state
-                    self._activity_drain_pending = True
+                    self._activity_drain.owe()
             elif isinstance(state, BatteryState):
                 if lock_state.battery != state:
                     changes["battery"] = state
@@ -1735,6 +1714,8 @@ class PushLock:
             "%s: Starting update (has_lock_info: %s)", self.name, has_lock_info
         )
         lock = await self._ensure_connected()
+        # A drain that failed while the link stayed up is still owed; this is its retry.
+        self._activity_drain.start()
         if not self._lock_info:
             self._lock_info = await self._probe_lock_info(lock)
 
@@ -1769,11 +1750,7 @@ class PushLock:
         if (
             self._force_lock_status_poll
             or LockStatus not in self._seen_this_session
-            or (
-                not made_request
-                and self._always_connected
-                and not self._activity_drain_due()
-            )
+            or (not made_request and self._always_connected)
         ):
             made_request = True
             await lock.lock_status()
@@ -1787,11 +1764,8 @@ class PushLock:
         # Notify consumers that the update is complete, even if nothing changed.
         self._callback_state(current)
 
-        if await self._poll_activity(lock, first_update=not has_lock_info):
-            made_request = True
-
         if not has_lock_info:
-            # On first update free up the connection
+            # On first update free up the connection once it is idle
             # so we can bring other locks online if
             # the bluetooth adapter is out of connections
             # slots. We reset the timer to a low number
@@ -1807,111 +1781,26 @@ class PushLock:
             self._last_operation_complete_time = time.monotonic()
             self._reschedule_next_keep_alive()
 
-    def _activity_drain_due(self) -> bool:
-        """True when a registered consumer is owed a drain and no backoff holds it."""
-        return bool(
-            self._activity_callbacks
-            and self._activity_drain_pending
-            and time.monotonic() >= self._earliest_activity_drain_time
-        )
-
-    async def _poll_activity(self, lock: Lock, *, first_update: bool) -> bool:
-        """Drain the activity log if one is due; True if the lock was asked."""
-        if not self._activity_drain_due():
-            return False
-        if first_update:
-            self._schedule_future_update_with_debounce(ACTIVITY_PRIME_DELAY)
-            return False
-        await self._drain_activity(lock)
-        return True
-
-    async def _drain_activity(self, lock: Lock) -> None:
-        """Read the lock's activity log and deliver every record to every callback.
-
-        A drain with no count reads the unread count first. A failed drain
-        stays pending; a cancellation during delivery loses that record for the
-        callbacks not yet run.
-        """
-        # Consumed before the await so a change during the drain is kept.
-        self._activity_drain_pending = False
-        records = 0
-        try:
-            if self._backlog_remaining is None:
-                self._backlog_remaining = await lock.unread_event_count()
-            async with contextlib.aclosing(lock.drain_lock_activity()) as replies:
-                # Stop when no callback is left or a new backlog was armed.
-                while self._activity_callbacks and self._backlog_remaining is not None:
-                    if (reply := await anext(replies, None)) is None:
-                        break
-                    records += 1
-                    if reply[0x04] == LOG_TYPE_GET_LOG_ERROR:
-                        # The log is empty, so no later record is backlog.
-                        backlog = False
-                        self._backlog_remaining = 0
-                    else:
-                        # None: a backlog armed during this read.
-                        backlog = self._backlog_remaining != 0
-                        if self._backlog_remaining:
-                            self._backlog_remaining -= 1
-                    record = parse_log_event_packet(reply, self.brand)
-                    for callback in tuple(self._activity_callbacks):
-                        if callback not in self._activity_callbacks:
-                            continue
-                        try:
-                            await callback(record, backlog)
-                        except Exception:  # pylint: disable=broad-except
-                            _LOGGER.warning(
-                                "%s: Unexpected error in a log record callback"
-                                " (log_type 0x%02X)",
-                                self.name,
-                                record.log_type,
-                                exc_info=True,
-                            )
-        except BaseException as err:
-            self._activity_drain_pending = True
-            if not isinstance(err, (BleakError, TimeoutError, ResponseError)):
-                raise
-            self._note_activity_drain_failure(err, records)
-            return
-        self._activity_drain_failures = 0
-        self._activity_overruns = 0
-
-    def _note_activity_drain_failure(self, err: Exception, records: int) -> None:
-        """Count a failed drain; after enough in a row, leave the log alone a while."""
-        if isinstance(err, ActivityLogOverrunError):
-            self._activity_overruns += 1
-            if records and self._activity_overruns < ACTIVITY_DRAIN_MAX_OVERRUNS:
-                # A deep backlog, not a failure: carry on shortly.
-                _LOGGER.debug(
-                    "%s: Activity log is deeper than one drain, continuing shortly",
-                    self.name,
-                )
-                self._schedule_future_update_with_debounce(ACTIVITY_PRIME_DELAY)
-                return
-            # Nothing read, or no end after many chunks: a log that never ends.
-            self._activity_overruns = 0
-            strikes = ACTIVITY_DRAIN_FAILURE_THRESHOLD
-        else:
-            strikes = 1
-        self._activity_drain_failures += strikes
-        if self._activity_drain_failures < ACTIVITY_DRAIN_FAILURE_THRESHOLD:
-            _LOGGER.debug(
-                "%s: Reading lock activity failed (%s), will retry on next update.",
-                self.name,
-                err,
-            )
-            return
-        self._activity_drain_failures = 0
-        self._earliest_activity_drain_time = (
-            time.monotonic() + ACTIVITY_DRAIN_FAILURE_BACKOFF
-        )
-        _LOGGER.warning(
-            "%s: Reading lock activity keeps failing (%s); "
-            "not trying again for %d seconds",
-            self.name,
-            err,
-            ACTIVITY_DRAIN_FAILURE_BACKOFF,
-        )
+    async def _hold_for_drain_read(
+        self, read: Callable[[Lock], Awaitable[_T]]
+    ) -> tuple[_T, float] | None:
+        """Run read on the link under the operation lock, never connecting."""
+        # This yield lets a task created in the loop turn in which the last reply
+        # arrived ask for the operation lock before the drain does.
+        await asyncio.sleep(0)
+        async with self._operation_lock:
+            if not self._activity_drain.has_readers:
+                return None
+            if (lock := self._client) is None:
+                raise DisconnectedError("Lock is not connected")
+            started = time.monotonic()
+            self._activity_drain_read_holds_lock = True
+            try:
+                result = await read(lock)
+            finally:
+                self._activity_drain_read_holds_lock = False
+            self._complete_operation(time.monotonic())
+        return result, started
 
     async def _set_slow_connection_params(self, lock: Lock) -> None:
         """Set slow BLE connection parameters to conserve battery."""
@@ -2102,6 +1991,7 @@ class PushLock:
     def _cancel(self) -> None:
         self._running = False
         self._cancel_future_update()
+        self._activity_drain.cancel()
         if not self._operation_in_flight:
             # Kept while a command is in flight so a jam reported during it
             # still ends its attempts; the stopped exit resets it instead.
@@ -2110,9 +2000,13 @@ class PushLock:
 
     def background_task(self, fut: Coroutine[Any, Any, Any]) -> None:
         """Execute a background task."""
-        task: asyncio.Task[Any] = asyncio.create_task(fut)
-        self._background_tasks.add(task)
+        self._background_tasks.add(self._logged_task(fut))
+
+    def _logged_task(self, coro: Coroutine[Any, Any, _T]) -> asyncio.Task[_T]:
+        """Run coro as a task whose unexpected exception is logged."""
+        task = asyncio.create_task(coro)
         task.add_done_callback(self._on_background_task_done)
+        return task
 
     def _on_background_task_done(self, task: asyncio.Task[Any]) -> None:
         """Remove finished task and log unexpected exceptions."""
@@ -2213,9 +2107,7 @@ class PushLock:
             return
         if self._wait_for_the_floor(now):
             return
-        if self._operation_lock.locked():
-            # The cycle is re-armed rather than created, so no task sits on the
-            # operation lock waiting for the motor to stop.
+        if self._a_command_holds_the_lock():
             _LOGGER.debug(
                 "%s: Rescheduling update until the operation lock is released",
                 self.name,
