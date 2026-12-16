@@ -984,7 +984,7 @@ def _with_checksum(hex_str: str) -> bytes:
 # A LOCK_EVENTS_UNREAD reply captured on 2026-07-26 from a Yale lock: 242 records.
 DEPTH_FRAME = bytes.fromhex("bb02004609000000f2000000000000000200")
 # Built to the same layout with 0xDEADBEEF in the count at byte[8:12].
-NEGATIVE_DEPTH_FRAME = _with_checksum("bb02000009000000efbeadde000000000200")
+TOP_BIT_DEPTH_FRAME = _with_checksum("bb02000009000000efbeadde000000000200")
 
 
 # Built GETLOG replies, each holding one activity record: byte[2] is the
@@ -1120,13 +1120,11 @@ async def test_a_poll_is_not_answered_by_a_frame_of_another_subtype(
 def _built_depth_frame(count: int) -> bytes:
     """Build a LOCK_EVENTS_UNREAD reply to DEPTH_FRAME's layout, count at [8:12]."""
     return _with_checksum(
-        "bb02000009000000"
-        + count.to_bytes(4, "little", signed=True).hex()
-        + "000000000200"
+        "bb02000009000000" + count.to_bytes(4, "little").hex() + "000000000200"
     )
 
 
-_BUILT_COUNTS = (0, 1023, 1024, 1025, 1500, 0x7FFFFFFF, -1)
+_BUILT_COUNTS = (0, 1023, 1024, 1025, 1500, 0x7FFFFFFF, 0xFFFFFFFF)
 
 
 @pytest.mark.asyncio
@@ -1135,14 +1133,14 @@ _BUILT_COUNTS = (0, 1023, 1024, 1025, 1500, 0x7FFFFFFF, -1)
     [
         (DEPTH_FRAME, 242),
         *((_built_depth_frame(count), count) for count in _BUILT_COUNTS),
-        (NEGATIVE_DEPTH_FRAME, -559038737),
+        (TOP_BIT_DEPTH_FRAME, 0xDEADBEEF),
     ],
     ids=["captured", *(str(count) for count in _BUILT_COUNTS), "top-bit-set"],
 )
-async def test_unread_event_count_returns_the_signed_four_byte_count(
+async def test_unread_event_count_returns_the_unsigned_four_byte_count(
     frame: bytes, unread: int
 ) -> None:
-    """The LOCK_EVENTS_UNREAD poll returns [8:12] signed, as read, from one request."""
+    """The LOCK_EVENTS_UNREAD poll returns [8:12] unsigned, from one request."""
     lock, session = _connected_lock()
     write = _answered_by(session, frame)
     session.client.write_gatt_char = write

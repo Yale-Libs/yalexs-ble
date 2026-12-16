@@ -924,7 +924,7 @@ class Lock:
         response = await self._poll_status(
             StatusType.LOCK_EVENTS_UNREAD, "unread_event_count"
         )
-        return util._bytes_to_int(response[0x08:0x0C], signed=True)
+        return util._bytes_to_int(response[0x08:0x0C])
 
     @raise_if_not_connected
     async def battery(self) -> BatteryState:

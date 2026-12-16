@@ -54,7 +54,7 @@ async def _get_log(lock: Lock) -> bytes:
 
 def _drainable_count(count: int) -> int:
     """Return count, or raise ResponseError for a count the drain does not read."""
-    if count < 0 or count >= UNREAD_COUNT_LIMIT:
+    if count >= UNREAD_COUNT_LIMIT:
         raise ResponseError(f"Unread count {count} is not a depth")
     return count
 
@@ -183,7 +183,7 @@ class ActivityDrain:
                 return await lock.get_log()
             first = await lock.unread_event_count()
             if first < UNREAD_COUNT_LIMIT:
-                return _drainable_count(first)
+                return first
             await lock.clear_log()
             count = _drainable_count(await lock.unread_event_count())
             _LOGGER.warning(

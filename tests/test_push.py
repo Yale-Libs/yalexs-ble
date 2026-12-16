@@ -4615,6 +4615,8 @@ async def test_the_largest_readable_count_is_read() -> None:
         ),
         pytest.param(1500, 0, [], id="above-the-limit"),
         pytest.param(0x7FFFFFFF, 0, [], id="largest-signed-count"),
+        pytest.param(0xDEADBEEF, 0, [], id="top-bit-set"),
+        pytest.param(0xFFFFFFFF, 0, [], id="largest-count"),
         pytest.param(
             UNREAD_COUNT_LIMIT,
             2,
@@ -4668,8 +4670,6 @@ async def test_a_count_too_large_to_read_clears_the_log_and_the_drain_reads_on(
 @pytest.mark.parametrize(
     ("count", "reread", "clear_log_failure", "reads_per_drain", "clears", "refused"),
     [
-        pytest.param(-1, None, None, 1, 0, -1, id="below-zero"),
-        pytest.param(-559038737, None, None, 1, 0, -559038737, id="top-bit-set"),
         pytest.param(
             UNREAD_COUNT_LIMIT,
             None,
@@ -4690,12 +4690,12 @@ async def test_a_count_too_large_to_read_clears_the_log_and_the_drain_reads_on(
         ),
         pytest.param(
             UNREAD_COUNT_LIMIT,
-            -1,
+            0xFFFFFFFF,
             None,
             2,
             ACTIVITY_DRAIN_FAILURE_THRESHOLD,
-            -1,
-            id="below-zero-after-the-clear",
+            0xFFFFFFFF,
+            id="top-bit-set-after-the-clear",
         ),
     ],
 )
