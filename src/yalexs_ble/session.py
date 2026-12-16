@@ -471,7 +471,7 @@ class Session:
 
     @property
     def write_failed(self) -> bool:
-        """Return True once a write on this session has raised while the link was up."""
+        """Return True once a failed write on this session has started a disconnect."""
         return self._disconnect_task is not None
 
     def _check_link_for_write(self) -> None:
