@@ -44,8 +44,13 @@ from .const import (
 )
 from .lease import LEASE_MAX_TIME, LEASE_WATCHDOG, LeasedLock, _require_above_zero
 from .lock import (
+    KEYCODE_ACCESS_ALWAYS,
+    KEYCODE_CREDENTIAL_ALL,
+    KEYCODE_CREDENTIAL_PIN,
     ActivityLogOverrunError,
     Lock,
+    validate_credential_type,
+    validate_keycode_access,
     validate_keycode_slot,
     validate_parameter_id,
     validate_parameter_value,
@@ -70,6 +75,7 @@ from .session import (
 )
 from .util import (
     _exc_cause,
+    _exc_detail,
     _exc_type_and_cause,
     asyncio_timeout,
     encode_keycode_pin,
@@ -1513,25 +1519,89 @@ class PushLock:
         self._complete_operation(time.monotonic())
 
     async def get_keycode(self, slot: int) -> str | None:
-        """Read the PIN in a keypad slot; None if the slot is empty."""
+        """Read the PIN in a keypad slot; None for a PIN field of seven 0xFF."""
         validate_keycode_slot(slot)
         return await self._run_on_lock(
             "get_keycode", lambda lock: lock.get_keycode(slot)
         )
 
-    async def set_keycode(self, slot: int, pin: str) -> None:
+    async def set_keycode(
+        self,
+        slot: int,
+        pin: str,
+        *,
+        credential_type: int = KEYCODE_CREDENTIAL_PIN,
+        access_type: int = KEYCODE_ACCESS_ALWAYS,
+        start_time: int = 0,
+        end_time: int = 0,
+    ) -> None:
         """Program a PIN into a keypad slot.
 
-        The slot is cleared first, so any failure after the Clear can leave it empty.
+        Sends KeyCode_Set, KeyCode_Access, and KeyCode_Commit; the slot is not
+        cleared first, and clear_keycode does that for a caller that wants it.
         """
         validate_keycode_slot(slot)
+        validate_credential_type(credential_type)
         encode_keycode_pin(pin)
-        await self._run_on_lock("set_keycode", lambda lock: lock.set_keycode(slot, pin))
+        validate_keycode_access(access_type, start_time, end_time)
+        await self._run_on_lock(
+            "set_keycode",
+            lambda lock: lock.set_keycode(
+                slot,
+                pin,
+                credential_type=credential_type,
+                access_type=access_type,
+                start_time=start_time,
+                end_time=end_time,
+            ),
+        )
 
-    async def clear_keycode(self, slot: int) -> None:
-        """Clear a keypad slot."""
+    async def clear_keycode(
+        self,
+        slot: int,
+        pin: str | None = None,
+        *,
+        credential_type: int = KEYCODE_CREDENTIAL_PIN,
+    ) -> None:
+        """Clear a keypad slot; the PIN field is pin, or seven 0xFF when pin is None."""
         validate_keycode_slot(slot)
-        await self._run_on_lock("clear_keycode", lambda lock: lock.clear_keycode(slot))
+        validate_credential_type(credential_type)
+        if pin is not None:
+            encode_keycode_pin(pin)
+        await self._run_on_lock(
+            "clear_keycode",
+            lambda lock: lock.clear_keycode(slot, pin, credential_type=credential_type),
+        )
+
+    async def clear_all_keycodes(self) -> None:
+        """Clear the lock's keypad PINs with KeyCode_ClearAll."""
+        await self._run_on_lock(
+            "clear_all_keycodes", lambda lock: lock.clear_all_keycodes()
+        )
+
+    async def set_keycode_schedule(
+        self,
+        slot: int,
+        credential_type: int = KEYCODE_CREDENTIAL_ALL,
+        *,
+        access_type: int = KEYCODE_ACCESS_ALWAYS,
+        start_time: int = 0,
+        end_time: int = 0,
+    ) -> None:
+        """Send the schedule frame for a slot."""
+        validate_keycode_slot(slot)
+        validate_credential_type(credential_type)
+        validate_keycode_access(access_type, start_time, end_time)
+        await self._run_on_lock(
+            "set_keycode_schedule",
+            lambda lock: lock.set_keycode_schedule(
+                slot,
+                credential_type,
+                access_type=access_type,
+                start_time=start_time,
+                end_time=end_time,
+            ),
+        )
 
     async def get_parameter(self, parameter: int) -> int:
         """Read one parameter from the lock and return the value it reports."""
@@ -1657,7 +1727,7 @@ class PushLock:
                 if leased is not None and leased._taken_back.done():
                     raise outcome  # noqa: TRY301
                 raise TimeoutError(  # noqa: TRY301
-                    f"{self.name}: lock did not answer {name}"
+                    f"{self.name}: lock did not answer {name}{_exc_detail(outcome)}"
                 ) from outcome
         except Exception as err:
             _LOGGER.debug(

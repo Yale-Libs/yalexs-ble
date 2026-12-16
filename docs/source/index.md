@@ -8,6 +8,7 @@ installation
 usage
 options
 lease
+keycodes
 ```
 
 ```{toctree}

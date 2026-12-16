@@ -26,7 +26,6 @@ from yalexs_ble import util
 from yalexs_ble.const import Commands, OperationError
 from yalexs_ble.lock import (
     _ack_matcher,
-    _keycode_response_matcher,
     _operation_response_matcher,
     _parameter_response_matcher,
 )
@@ -653,48 +652,23 @@ async def test_write_checksum_keeps_the_frame_valid_when_it_already_has_one() ->
     assert util._simple_checksum(command) == 0
 
 
-@pytest.mark.asyncio
-async def test_keycode_wait_skips_ack_and_wrong_slot() -> None:
-    """The ack and a result for another slot leave a GET wait armed."""
-    received: list[bytes] = []
-    session = _make_session(received)
-    matcher = _keycode_response_matcher(Commands.KEYCODE_GET.value, 200)
-    ack = with_checksum("aa390000c800000000000000000000000000")
-    other_slot = with_checksum("bb390000c900000000000000000000000000")
-    answer = bytes.fromhex("bb39004ec800135790ffffffff0000000000")
-
-    async def deliver(*_args: object, **_kwargs: object) -> None:
-        for frame in (ack, other_slot):
-            session._notify(0, bytearray(frame))
-            assert session._notify_future is not None
-        session._notify(0, bytearray(answer))
-
-    with patch.object(
-        session.client, "write_gatt_char", AsyncMock(side_effect=deliver)
-    ):
-        result = await session.execute(bytearray(18), "get_keycode", matcher)
-
-    assert result == answer
-    assert received == [ack, other_slot, answer]
-
-
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
         pytest.param(
             OperationError.KEYCODE_EXISTING_KEY,
-            "commit_keycode failed: KEYCODE_EXISTING_KEY (0x06)",
+            "KEYCODE_COMMIT failed: KEYCODE_EXISTING_KEY (0x06)",
             id="known",
         ),
-        pytest.param(0x5A, "commit_keycode failed: unknown error (0x5A)", id="raw"),
+        pytest.param(0x5A, "KEYCODE_COMMIT failed: unknown error (0x5A)", id="raw"),
     ],
 )
 def test_keycode_error_message_names_the_error(
     error: OperationError | int, expected: str
 ) -> None:
-    err = KeycodeError("commit_keycode", error)
+    err = KeycodeError(Commands.KEYCODE_COMMIT, error)
     assert str(err) == expected
-    assert err.command == "commit_keycode"
+    assert err.command is Commands.KEYCODE_COMMIT
     assert err.error == error
 
 

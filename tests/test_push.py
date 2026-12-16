@@ -34,6 +34,7 @@ from tests.helpers import (
     CLOCK_TIMESTAMP_BAD_ARGUMENTS,
     CLOCK_WRITE_ACK,
     CLOCK_WRITE_TIME,
+    KEYCODE_BAD_ARGUMENTS,
     PARAMETER_BAD_ARGUMENTS,
     RTC_FRAME,
     STATUS_TYPE_BAD_ARGUMENTS,
@@ -60,6 +61,7 @@ from tests.helpers import (
     bb_frame,
     call_method,
     connected_client,
+    keycode_reply,
     no_message_and_message,
     unity_frame,
     with_checksum,
@@ -86,7 +88,14 @@ from yalexs_ble.const import (
     StatusReply,
     StatusType,
 )
-from yalexs_ble.lock import RTC_SEND_LEAD, ActivityLogOverrunError, Lock
+from yalexs_ble.lock import (
+    KEYCODE_ACCESS_ALWAYS,
+    KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN,
+    KEYCODE_CREDENTIAL_PIN,
+    RTC_SEND_LEAD,
+    ActivityLogOverrunError,
+    Lock,
+)
 from yalexs_ble.push import (
     _AUTH_FAILURE_HISTORY,
     _LOCK_OPERATION,
@@ -2882,6 +2891,8 @@ def _keycode_push_lock() -> tuple[PushLock, MagicMock]:
     lock.get_keycode = AsyncMock(return_value="135790")
     lock.set_keycode = AsyncMock()
     lock.clear_keycode = AsyncMock()
+    lock.clear_all_keycodes = AsyncMock()
+    lock.set_keycode_schedule = AsyncMock()
     return push_lock, lock
 
 
@@ -2892,18 +2903,96 @@ async def test_push_lock_keycode_round_trip() -> None:
     with patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)):
         assert await push_lock.get_keycode(200) == "135790"
         await push_lock.set_keycode(200, "135790")
-        await push_lock.clear_keycode(200)
+        await push_lock.clear_keycode(200, "135790")
+        await push_lock.clear_all_keycodes()
+        await push_lock.set_keycode_schedule(200)
+        await push_lock.set_keycode_schedule(201, credential_type=0x00)
     lock.get_keycode.assert_awaited_once_with(200)
-    lock.set_keycode.assert_awaited_once_with(200, "135790")
-    lock.clear_keycode.assert_awaited_once_with(200)
+    lock.set_keycode.assert_awaited_once_with(
+        200,
+        "135790",
+        credential_type=KEYCODE_CREDENTIAL_PIN,
+        access_type=KEYCODE_ACCESS_ALWAYS,
+        start_time=0,
+        end_time=0,
+    )
+    lock.clear_keycode.assert_awaited_once_with(
+        200, "135790", credential_type=KEYCODE_CREDENTIAL_PIN
+    )
+    lock.clear_all_keycodes.assert_awaited_once_with()
+    assert lock.set_keycode_schedule.await_args_list == [
+        call(200, 0xFF, access_type=KEYCODE_ACCESS_ALWAYS, start_time=0, end_time=0),
+        call(201, 0x00, access_type=KEYCODE_ACCESS_ALWAYS, start_time=0, end_time=0),
+    ]
     assert push_lock._last_operation_complete_time != NEVER_TIME
     assert push_lock._disconnect_timer is not None
+
+
+_SCHEDULE = {
+    "access_type": 0x81,
+    "start_time": 1_760_000_000,
+    "end_time": 1_760_021_600,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "args", "kwargs", "expected"),
+    [
+        pytest.param(
+            "set_keycode",
+            (3, "112233"),
+            {"credential_type": KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN},
+            call(
+                3,
+                "112233",
+                credential_type=0x05,
+                access_type=KEYCODE_ACCESS_ALWAYS,
+                start_time=0,
+                end_time=0,
+            ),
+            id="set-keycode-inside-door-pin",
+        ),
+        pytest.param(
+            "clear_keycode",
+            (3, "112233"),
+            {"credential_type": KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN},
+            call(3, "112233", credential_type=0x05),
+            id="clear-keycode-inside-door-pin",
+        ),
+        pytest.param(
+            "set_keycode",
+            (3, "135790"),
+            _SCHEDULE,
+            call(3, "135790", credential_type=KEYCODE_CREDENTIAL_PIN, **_SCHEDULE),
+            id="set-keycode-with-a-schedule",
+        ),
+        pytest.param(
+            "set_keycode_schedule",
+            (3, 0x05),
+            _SCHEDULE,
+            call(3, 0x05, **_SCHEDULE),
+            id="set-keycode-schedule",
+        ),
+    ],
+)
+async def test_push_lock_keycode_passes_its_keywords_on(
+    method: str,
+    args: tuple[object, ...],
+    kwargs: dict[str, int],
+    expected: Any,
+) -> None:
+    """PushLock passes a keycode call's keywords on to Lock."""
+    push_lock, lock = _keycode_push_lock()
+    with patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)):
+        await getattr(push_lock, method)(*args, **kwargs)
+    assert getattr(lock, method).await_args_list == [expected]
 
 
 @pytest.mark.asyncio
 async def test_push_lock_keycode_error_propagates_without_retry() -> None:
     push_lock, lock = _keycode_push_lock()
-    lock.clear_keycode.side_effect = KeycodeError("clear_keycode", 0x06)
+    lock.clear_keycode.side_effect = KeycodeError(Commands.KEYCODE_CLEAR, 0x06)
     with (
         patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
         pytest.raises(KeycodeError),
@@ -2919,6 +3008,8 @@ async def test_push_lock_keycode_error_propagates_without_retry() -> None:
         ("get_keycode", (1,), "get_keycode"),
         ("set_keycode", (1, "135790"), "set_keycode"),
         ("clear_keycode", (1,), "clear_keycode"),
+        ("clear_all_keycodes", (), "clear_all_keycodes"),
+        ("set_keycode_schedule", (1,), "set_keycode_schedule"),
         ("get_status", (StatusType.RTC,), f"get_status 0x{StatusType.RTC:02X}"),
         ("sync_rtc", (), "sync_rtc"),
         ("set_rtc", (CLOCK_WRITE_TIME,), "set_rtc"),
@@ -2959,6 +3050,12 @@ async def test_push_lock_commands_require_running(
 _STOP_PATHS = [
     pytest.param(
         "clear_keycode", lambda p: p.clear_keycode(1), "clear_keycode", id="keycode"
+    ),
+    pytest.param(
+        "clear_all_keycodes",
+        lambda p: p.clear_all_keycodes(),
+        "clear_all_keycodes",
+        id="clear-all-keycodes",
     ),
     pytest.param(
         "force_lock", lambda p: p.lock(), "Lock operation", id="lock-operation"
@@ -3002,6 +3099,9 @@ async def test_a_call_after_a_call_stopped_in_flight_is_not_running(
     ensure_connected.assert_awaited_once()
     getattr(mock_lock, attr).assert_awaited_once()
     if attr == "clear_keycode":
+        mock_lock.clear_keycode.assert_awaited_once_with(
+            1, None, credential_type=KEYCODE_CREDENTIAL_PIN
+        )
         assert _failure_lines(caplog) == [
             (
                 logging.DEBUG,
@@ -3363,12 +3463,15 @@ async def test_a_call_stopped_after_the_last_write_is_unknown(
 
 
 @pytest.mark.asyncio
-async def test_push_lock_keycode_disconnects_on_a_running_lock_keep_their_type() -> (
-    None
-):
+@pytest.mark.parametrize(
+    ("name", "args"), [("clear_keycode", (1,)), ("clear_all_keycodes", ())]
+)
+async def test_push_lock_keycode_disconnects_on_a_running_lock_keep_their_type(
+    name: str, args: tuple[int, ...]
+) -> None:
     """Attempts that all disconnect on a running PushLock raise DisconnectedError."""
     push_lock, lock = _keycode_push_lock()
-    lock.clear_keycode.side_effect = DisconnectedError("link dropped")
+    getattr(lock, name).side_effect = DisconnectedError("link dropped")
 
     with (
         patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
@@ -3376,9 +3479,9 @@ async def test_push_lock_keycode_disconnects_on_a_running_lock_keep_their_type()
         patch("yalexs_ble.push.asyncio.sleep", AsyncMock()),
         pytest.raises(DisconnectedError, match="link dropped"),
     ):
-        await push_lock.clear_keycode(1)
+        await getattr(push_lock, name)(*args)
 
-    assert lock.clear_keycode.await_count == DEFAULT_ATTEMPTS
+    assert getattr(lock, name).await_count == DEFAULT_ATTEMPTS
 
 
 @pytest.mark.asyncio
@@ -3435,23 +3538,41 @@ def _latch_reauth(address: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("method", "args", "name"),
+    ("method", "args", "name", "detail"),
     [
-        ("set_keycode", (1, "135790"), "set_keycode"),
-        ("get_parameter", (0xB2,), "get_parameter 0xB2"),
-        ("set_parameter", (0xB2, 30), "set_parameter 0xB2"),
-        ("get_unity_parameter", (0x01,), "get_unity_parameter 0x01"),
-        ("set_unity_parameter", (0x0D, 0xFF), "set_unity_parameter 0x0D"),
-        ("get_status", (StatusType.RTC,), "get_status 0x0A"),
-        ("sync_rtc", (), "sync_rtc"),
-        ("set_rtc", (CLOCK_WRITE_TIME,), "set_rtc"),
-        ("set_timezone_info", (ZONE_PAYLOAD,), "set_timezone_info"),
+        (
+            "set_keycode",
+            (1, "135790"),
+            "set_keycode",
+            ": no KEYCODE_SET reply",
+        ),
+        (
+            "set_keycode_schedule",
+            (1,),
+            "set_keycode_schedule",
+            ": no KEYCODE_ACCESS reply",
+        ),
+        (
+            "clear_all_keycodes",
+            (),
+            "clear_all_keycodes",
+            ": no KEYCODE_CLEAR_ALL reply",
+        ),
+        ("get_parameter", (0xB2,), "get_parameter 0xB2", ""),
+        ("set_parameter", (0xB2, 30), "set_parameter 0xB2", ""),
+        ("get_unity_parameter", (0x01,), "get_unity_parameter 0x01", ""),
+        ("set_unity_parameter", (0x0D, 0xFF), "set_unity_parameter 0x0D", ""),
+        ("get_status", (StatusType.RTC,), "get_status 0x0A", ""),
+        ("sync_rtc", (), "sync_rtc", ""),
+        ("set_rtc", (CLOCK_WRITE_TIME,), "set_rtc", ""),
+        ("set_timezone_info", (ZONE_PAYLOAD,), "set_timezone_info", ""),
     ],
 )
 async def test_push_lock_command_timeout_keeps_the_connection(
     method: str,
     args: tuple[object, ...],
     name: str,
+    detail: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     push_lock, lock, _session, client = _keycode_real_session(
@@ -3475,7 +3596,7 @@ async def test_push_lock_command_timeout_keeps_the_connection(
         ) as idle_timer,
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.3)),
         _patched_host_clock(_HOST_TIME),
-        pytest.raises(TimeoutError, match=f"did not answer {name}$") as raised,
+        pytest.raises(TimeoutError, match=f"did not answer {name}{detail}$") as raised,
     ):
         push_lock._reset_disconnect_timer()
         await getattr(push_lock, method)(*args)
@@ -3492,7 +3613,7 @@ async def test_push_lock_command_timeout_keeps_the_connection(
         (
             logging.DEBUG,
             f"Test Lock: {name} failed: TimeoutError: "
-            f"Test Lock: lock did not answer {name}",
+            f"Test Lock: lock did not answer {name}{detail}",
         )
     ]
 
@@ -3510,13 +3631,147 @@ async def test_push_lock_keycode_write_that_hangs_ends_the_link() -> None:
     with (
         patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
         patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
-        pytest.raises(TimeoutError, match="did not answer get_keycode"),
+        pytest.raises(
+            TimeoutError, match="did not answer get_keycode: no KEYCODE_GET reply"
+        ),
     ):
         await push_lock.get_keycode(200)
     await asyncio.sleep(0)
 
     assert client.write_gatt_char.await_count == 1
     client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("opcode", "other"),
+    [
+        # Replies for set_keycode(8, "135790") with PIN 246801, access type 0x01
+        # and slot 7.
+        pytest.param(
+            Commands.KEYCODE_SET, "bb270000246801ffffffff00000000000000", id="Set-pin"
+        ),
+        pytest.param(
+            Commands.KEYCODE_ACCESS,
+            "bb2b00000000000000000000010000000000",
+            id="Access-schedule",
+        ),
+        pytest.param(
+            Commands.KEYCODE_COMMIT,
+            "bb2c0000135790ffffffff07000000000000",
+            id="Commit-slot",
+        ),
+    ],
+)
+async def test_push_lock_keycode_timeout_after_a_reply_with_other_fields(
+    opcode: Commands, other: str
+) -> None:
+    push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:37")
+    session.cipher_encrypt = MagicMock(update=bytes)
+
+    async def answer(_char: object, command: bytes, _response: bool) -> None:
+        if command[0x01] == opcode:
+            session._notify(0, bytearray(with_checksum(other)))
+        else:
+            session._notify(0, bytearray(keycode_reply(command)))
+
+    client.write_gatt_char = AsyncMock(side_effect=answer)
+
+    with (
+        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+        patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
+        pytest.raises(
+            TimeoutError,
+            match=f"did not answer set_keycode: no matching {opcode.name} reply$",
+        ) as raised,
+    ):
+        await push_lock.set_keycode(8, "135790")
+
+    assert isinstance(raised.value.__cause__, TimeoutError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "args", "frame", "opcode"),
+    [
+        pytest.param(
+            "get_keycode",
+            (200,),
+            "aa390000c800000000000000000000000000",
+            "KEYCODE_GET",
+            id="ack",
+        ),
+        pytest.param(
+            "get_keycode",
+            (200,),
+            "bb280000ffffffffffffffc8000000000000",
+            "KEYCODE_GET",
+            id="Clear-reply",
+        ),
+        pytest.param(
+            "clear_all_keycodes",
+            (),
+            "aa2900000000000000000000000000000000",
+            "KEYCODE_CLEAR_ALL",
+            id="ClearAll-ack",
+        ),
+        pytest.param(
+            "clear_all_keycodes",
+            (),
+            "bb280000ffffffffffffffc8000000000000",
+            "KEYCODE_CLEAR_ALL",
+            id="ClearAll-Clear-reply",
+        ),
+    ],
+)
+async def test_push_lock_keycode_timeout_after_frames_of_other_opcodes(
+    method: str, args: tuple[int, ...], frame: str, opcode: str
+) -> None:
+    push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:38")
+
+    async def deliver(*_args: object) -> None:
+        session._notify(0, bytearray(with_checksum(frame)))
+
+    client.write_gatt_char = AsyncMock(side_effect=deliver)
+
+    with (
+        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+        patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
+        pytest.raises(
+            TimeoutError, match=f"did not answer {method}: no {opcode} reply"
+        ),
+    ):
+        await getattr(push_lock, method)(*args)
+
+
+@pytest.mark.asyncio
+async def test_push_lock_keycode_timeout_reads_only_its_own_wait() -> None:
+    """A reply with other fields in one wait is not reported by the next."""
+    push_lock, lock, session, client = _keycode_real_session("aa:bb:cc:dd:ee:39")
+    other_slot = with_checksum("bb390000c900000000000000000000000000")
+    answer = with_checksum("bb390000c800135790ffffffff0000000000")
+    writes = 0
+
+    async def answer_the_first(*_args: object) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == 1:
+            session._notify(0, bytearray(other_slot))
+            session._notify(0, bytearray(answer))
+
+    client.write_gatt_char = AsyncMock(side_effect=answer_the_first)
+
+    with (
+        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+        patch("yalexs_ble.util.asyncio_timeout", _timeout_of(0.05)),
+    ):
+        assert await push_lock.get_keycode(200) == "135790"
+        with pytest.raises(
+            TimeoutError, match="did not answer get_keycode: no KEYCODE_GET reply"
+        ):
+            await push_lock.get_keycode(200)
+
+    assert writes == 2
 
 
 @pytest.mark.asyncio
@@ -3550,51 +3805,6 @@ async def test_push_lock_keycode_leaves_a_scheduled_update_armed() -> None:
     assert scheduled is not None
     assert push_lock._cancel_deferred_update is scheduled
     assert not scheduled.cancelled()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("slot", [0, 0x10000])
-@pytest.mark.parametrize(
-    ("name", "args"),
-    [("get_keycode", ()), ("set_keycode", ("135790",)), ("clear_keycode", ())],
-)
-async def test_push_lock_keycode_refuses_a_bad_slot_without_connecting(
-    name: str, args: tuple[str, ...], slot: int, caplog: pytest.LogCaptureFixture
-) -> None:
-    push_lock, lock = _keycode_push_lock()
-
-    with (
-        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-        patch.object(
-            push_lock, "_ensure_connected", AsyncMock(return_value=lock)
-        ) as ensure_connected,
-        pytest.raises(ValueError, match="slot out of range"),
-    ):
-        await getattr(push_lock, name)(slot, *args)
-
-    ensure_connected.assert_not_awaited()
-    assert not caplog.records
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("pin", ["", "12a4", "1" * 15])
-async def test_push_lock_keycode_refuses_a_bad_pin_without_connecting(
-    pin: str, caplog: pytest.LogCaptureFixture
-) -> None:
-    push_lock, lock = _keycode_push_lock()
-
-    with (
-        caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"),
-        patch.object(
-            push_lock, "_ensure_connected", AsyncMock(return_value=lock)
-        ) as ensure_connected,
-        pytest.raises(ValueError, match="PIN must be"),
-    ):
-        await push_lock.set_keycode(1, pin)
-
-    ensure_connected.assert_not_awaited()
-    lock.set_keycode.assert_not_awaited()
-    assert not caplog.records
 
 
 @pytest.mark.asyncio
@@ -5559,7 +5769,7 @@ async def test_a_retryable_failure_under_precedence_ends_the_attempts(
     "error",
     [
         BleakNotFoundError("the lock was not found"),
-        KeycodeError("force_lock", 0x06),
+        KeycodeError(Commands.KEYCODE_COMMIT, 0x06),
         TypeError("the attempt failed"),
         AuthError("the attempt failed"),
     ],
@@ -11173,6 +11383,7 @@ async def test_a_lock_marked_closing_refuses_both_sessions_writes() -> None:
         *ZONE_PAYLOAD_BAD_ARGUMENTS,
         *PARAMETER_BAD_ARGUMENTS,
         *UNITY_PARAMETER_BAD_ARGUMENTS,
+        *KEYCODE_BAD_ARGUMENTS,
     ],
 )
 async def test_push_commands_refuse_a_bad_argument(
@@ -11267,10 +11478,13 @@ async def test_a_unity_parameter_error_byte_raises_unity_parameter_error(
         await getattr(push_lock, method)(*args)
 
     push_lock._running = False
-    assert raised.value.command == method
+    assert raised.value.command is opcode
     assert raised.value.parameter == parameter
     assert raised.value.error == error
-    message = f"Lock reported error 0x{error:02X} for Unity parameter 0x{parameter:02X}"
+    message = (
+        f"{opcode.name} failed: error 0x{error:02X} "
+        f"for Unity parameter 0x{parameter:02X}"
+    )
     assert _failure_lines(caplog) == [
         (
             logging.DEBUG,
