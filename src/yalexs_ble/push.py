@@ -74,6 +74,7 @@ from .session import (
 from .util import (
     _exc_cause,
     _exc_detail,
+    _exc_type_and_cause,
     asyncio_timeout,
     encode_keycode_pin,
     is_disconnected_error,
@@ -1493,11 +1494,7 @@ class PushLock:
                 ) from outcome
         except Exception as err:
             _LOGGER.debug(
-                "%s: %s failed: %s%s",
-                self.name,
-                name,
-                type(err).__name__,
-                _exc_detail(err),
+                "%s: %s failed: %s", self.name, name, _exc_type_and_cause(err)
             )
             raise
         return outcome
