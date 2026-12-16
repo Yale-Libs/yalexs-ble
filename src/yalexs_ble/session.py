@@ -78,16 +78,6 @@ class ResponseError(YaleXSBLEError):
     """Error during response."""
 
 
-class KeycodeError(YaleXSBLEError):
-    """The lock reported a non-zero result for a keycode command."""
-
-    def __init__(self, command: Commands, error: OperationError | int) -> None:
-        self.command = command
-        self.error = error
-        name = error.name if isinstance(error, OperationError) else "unknown error"
-        super().__init__(f"{command.name} failed: {name} (0x{error:02X})")
-
-
 class NotRunningError(YaleXSBLEError):
     """The PushLock was not running when sending a command or at its first update."""
 

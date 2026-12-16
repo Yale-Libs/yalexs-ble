@@ -77,7 +77,6 @@ from .push import ConfigureReport, PushLock
 from .session import (
     AuthError,
     DisconnectedError,
-    KeycodeError,
     NotRunningError,
     OperationFailedError,
     OperationIncompleteError,
@@ -134,7 +133,6 @@ __all__ = [
     "HomekeyOperation",
     "InvalidCredentialEntry",
     "JamState",
-    "KeycodeError",
     "KeypadClose",
     "KeypadInfo",
     "KeypadOpen",

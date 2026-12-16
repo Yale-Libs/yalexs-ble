@@ -62,16 +62,10 @@ class Commands(IntEnum):
     UNLOCK = 0x0A
     LOCK = 0x0B
     SETRTC = 0x10
-    KEYCODE_SET = 0x27
-    KEYCODE_CLEAR = 0x28
-    KEYCODE_CLEAR_ALL = 0x29
-    KEYCODE_ACCESS = 0x2B
-    KEYCODE_COMMIT = 0x2C
     GETLOG = 0x2D
     TIMEZONE_INFO = 0x30
     SETUNITY = 0x34
     GETUNITY = 0x35
-    KEYCODE_GET = 0x39
 
 
 class Magic(IntEnum):

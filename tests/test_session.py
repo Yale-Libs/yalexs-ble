@@ -23,7 +23,7 @@ from tests.helpers import (
     with_checksum,
 )
 from yalexs_ble import util
-from yalexs_ble.const import Commands, OperationError
+from yalexs_ble.const import Commands
 from yalexs_ble.lock import (
     _ack_matcher,
     _operation_response_matcher,
@@ -38,7 +38,6 @@ from yalexs_ble.session import (
     RESPONSE_FRAME_LEN,
     AuthError,
     DisconnectedError,
-    KeycodeError,
     OperationIncompleteError,
     OperationProgress,
     ResponseError,
@@ -650,26 +649,6 @@ async def test_write_checksum_keeps_the_frame_valid_when_it_already_has_one() ->
     session._write_checksum(command)
     assert command[0x03] == first
     assert util._simple_checksum(command) == 0
-
-
-@pytest.mark.parametrize(
-    ("error", "expected"),
-    [
-        pytest.param(
-            OperationError.KEYCODE_EXISTING_KEY,
-            "KEYCODE_COMMIT failed: KEYCODE_EXISTING_KEY (0x06)",
-            id="known",
-        ),
-        pytest.param(0x5A, "KEYCODE_COMMIT failed: unknown error (0x5A)", id="raw"),
-    ],
-)
-def test_keycode_error_message_names_the_error(
-    error: OperationError | int, expected: str
-) -> None:
-    err = KeycodeError(Commands.KEYCODE_COMMIT, error)
-    assert str(err) == expected
-    assert err.command is Commands.KEYCODE_COMMIT
-    assert err.error == error
 
 
 async def _spin_until_written(client: MagicMock, writes: int = 1) -> None:
