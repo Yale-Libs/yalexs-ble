@@ -1084,7 +1084,7 @@ async def test_a_poll_is_not_answered_by_a_frame_of_another_subtype(
 async def test_unread_event_count_returns_the_unsigned_four_byte_count(
     frame: bytes, unread: int
 ) -> None:
-    """The count read sends GETSTATUS LOCK_EVENTS_UNREAD and returns [8:12] unsigned."""
+    """The LOCK_EVENTS_UNREAD poll returns [8:12] unsigned, from one request."""
     lock, session = _connected_lock()
     write = _answered_by(session, frame)
     session.client.write_gatt_char = write
