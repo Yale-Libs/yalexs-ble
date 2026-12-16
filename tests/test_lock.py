@@ -850,7 +850,7 @@ SECUREMODE_ACK = bytes.fromhex("aa0b00450400000000000000000000000200")
 # A LOCK_EVENTS_UNREAD reply captured on 2026-07-26 from a Yale lock: 242 records.
 DEPTH_FRAME = bytes.fromhex("bb02004609000000f2000000000000000200")
 # Built to the same layout with 0xDEADBEEF in the count at byte[8:12].
-NEGATIVE_DEPTH_FRAME = with_checksum("bb02000009000000efbeadde000000000200")
+TOP_BIT_DEPTH_FRAME = with_checksum("bb02000009000000efbeadde000000000200")
 # The answer to status type 0x08, captured on 2026-07-26 from a Yale lock: the
 # filler 0xDEADBEEF at byte[8:12].
 LOCK_EVENTS_FRAME = bytes.fromhex("bb02000108000000efbeadde000000000200")
@@ -1078,25 +1078,18 @@ async def test_a_poll_is_not_answered_by_a_frame_of_another_subtype(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("frame", "unread"),
-    [(DEPTH_FRAME, 242), (NEGATIVE_DEPTH_FRAME, -559038737)],
+    [(DEPTH_FRAME, 242), (TOP_BIT_DEPTH_FRAME, 0xDEADBEEF)],
     ids=["captured", "top-bit-set"],
 )
-async def test_unread_event_count_returns_the_signed_four_byte_count(
+async def test_unread_event_count_returns_the_unsigned_four_byte_count(
     frame: bytes, unread: int
 ) -> None:
-    """The count read sends GETSTATUS LOCK_EVENTS_UNREAD and reads [8:12] signed.
-
-    A negative count is not a depth and raises instead of returning.
-    """
+    """The count read sends GETSTATUS LOCK_EVENTS_UNREAD and returns [8:12] unsigned."""
     lock, session = _connected_lock()
     write = _answered_by(session, frame)
     session.client.write_gatt_char = write
 
-    if unread < 0:
-        with pytest.raises(ResponseError, match=f"{unread} is not a depth"):
-            await lock.unread_event_count()
-    else:
-        assert await lock.unread_event_count() == unread
+    assert await lock.unread_event_count() == unread
     (write_call,) = write.await_args_list
     written = write_call.args[1]
     assert (written[0x01], written[0x04]) == (

@@ -4316,18 +4316,18 @@ async def test_a_drain_that_stops_early_leaves_the_rest_of_the_backlog() -> None
     ("error", "cause"),
     [
         (
-            ResponseError("Unread count -559038737 is not a depth"),
-            "Unread count -559038737 is not a depth",
+            ResponseError("Incorrect flag in response: 170"),
+            "Incorrect flag in response: 170",
         ),
         (TimeoutError(), "TimeoutError"),
     ],
-    ids=["not-a-depth", "unanswered"],
+    ids=["rejected-frame", "unanswered"],
 )
-async def test_a_count_that_is_not_a_depth_or_unanswered_ends_the_drain_as_a_failure(
+async def test_a_rejected_or_unanswered_count_ends_the_drain_as_a_failure(
     error: Exception, cause: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A count that is not a depth, or no answer to the count, skips GetLog, stays
-    owed, and fails the drain."""
+    """A count whose reply frame is rejected, or no answer to the count, skips
+    GetLog, stays owed, and fails the drain."""
     push_lock, mock_lock, received = _activity_push_lock([], count=0)
     mock_lock.unread_event_count = AsyncMock(side_effect=error)
     with caplog.at_level(logging.DEBUG, logger="yalexs_ble.push"):

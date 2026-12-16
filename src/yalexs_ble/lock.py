@@ -959,17 +959,11 @@ class Lock:
 
     @raise_if_not_connected
     async def unread_event_count(self) -> int:
-        """Read the activity log's unread count; the read removes no record.
-
-        A negative count, signed at bytes 8 to 11, is not a depth and raises.
-        """
+        """Return the activity log's unread count as read."""
         response = await self._poll_status(
             StatusType.LOCK_EVENTS_UNREAD, "unread_event_count"
         )
-        count = util._bytes_to_int(response[0x08:0x0C], signed=True)
-        if count < 0:
-            raise ResponseError(f"Unread count {count} is not a depth")
-        return count
+        return util._bytes_to_int(response[0x08:0x0C])
 
     @raise_if_not_connected
     async def battery(self) -> BatteryState:
