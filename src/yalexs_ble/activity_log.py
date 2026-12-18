@@ -25,6 +25,7 @@ from .const import (
     LockOperationType,
     LockStatus,
     LogType,
+    Magic,
     MatterEventType,
     MatterRegistrationStatus,
     OpCode,
@@ -757,7 +758,7 @@ def parse_log_event_packet(
     response_packet = bytes(response_packet)
     if (
         len(response_packet) != RESPONSE_FRAME_LEN
-        or response_packet[0] != 0xBB
+        or response_packet[0] != Magic.RESPONSE
         or response_packet[1] != Commands.GETLOG
     ):
         raise ValueError(

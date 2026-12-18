@@ -23,6 +23,10 @@ async def run():
         serial_to_local_name(LOCK_SERIAL), key=LOCK_KEY, key_index=LOCK_KEY_INDEX
     )
     _LOGGER.info("Expected local_name: %s", push_lock.local_name)
+    # Called before start(); None keeps each option at its default, so this call
+    # changes nothing and its INFO line says which of the two names this version
+    # knows.
+    push_lock.configure({"battery_reporting": None, "door_sense": None})
 
     def new_state(
         new_state: LockState, lock_info: LockInfo, connection_info: ConnectionInfo
