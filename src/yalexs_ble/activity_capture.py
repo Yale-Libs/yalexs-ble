@@ -1,0 +1,91 @@
+"""Log each GetLog reply a drain reads, with its decode.
+
+Each lock's lines are debug lines on the child logger of this module's logger
+named for the lock's Bluetooth address, in lower case without colons, for example
+yalexs_ble.activity_capture.aabbccddeeff for AA:BB:CC:DD:EE:FF. Debug enabled for
+that logger turns the lines on, as for any logger.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+import logging
+import time
+from datetime import UTC, datetime
+from enum import Enum
+
+from .activity_log import LogRecord, _parse_log_event_packet
+from .const import DoorStatus, LockStatus, LogRead
+
+_LOGGER = logging.getLogger(__name__)
+
+
+@functools.cache
+def logger_for(address: str) -> logging.Logger:
+    """Return the capture logger of the lock at address."""
+    return _LOGGER.getChild(address.replace(":", "").lower())
+
+
+def log_record(
+    logger: logging.Logger,
+    name: str,
+    read: LogRead,
+    since_change: float | None,
+    lock: LockStatus,
+    door: DoorStatus,
+) -> None:
+    """Log read's timing, lock and door status, flag, and decode at debug on logger.
+
+    since_change is the seconds since the last settled lock change, or None.
+    """
+    captured = time.time()
+    record = _parse_log_event_packet(read.reply)
+    time_stamp: int | None = getattr(record, "time_stamp", None)
+    fields = [
+        ("captured", _time(captured)),
+        ("log_type", f"0x{read.reply[0x04]:02X}"),
+        ("lock_time", "-" if time_stamp is None else _time(time_stamp)),
+        ("lag", "-" if time_stamp is None else f"{captured - time_stamp:.3f}"),
+        ("since_change", "-" if since_change is None else f"{since_change:.3f}"),
+        ("lock", lock.name),
+        ("door", door.name),
+        ("backlog", str(read.backlog)),
+        ("raw", read.reply.hex()),
+        ("record", _decoded_field(record)),
+    ]
+    logger.debug(
+        "%s: activity record %s",
+        name,
+        " ".join(f"{key}={value}" for key, value in fields),
+    )
+
+
+def _decoded_field(decoded: LogRecord) -> str:
+    """Return the record formatted as one token."""
+    values = ",".join(
+        f"{field.name}={_value(field.name, getattr(decoded, field.name))}"
+        for field in dataclasses.fields(decoded)
+        if field.name != "raw"
+    )
+    return f"{type(decoded).__name__}({values})"
+
+
+def _value(name: str, value: object) -> str:
+    """Format the value of the record field name as one token."""
+    if value is None:
+        return "-"
+    if isinstance(value, Enum):
+        return value.name
+    if isinstance(value, int) and (name == "time_stamp" or name.endswith("_time")):
+        return _time(value)
+    return str(value)
+
+
+def _time(seconds: float) -> str:
+    """Format seconds since 1970 UTC as local ISO 8601 time with milliseconds."""
+    return (
+        datetime.fromtimestamp(seconds, UTC)
+        .astimezone()
+        .isoformat(timespec="milliseconds")
+    )
