@@ -427,8 +427,15 @@ def test_parse_unknown_error_code_is_jammed_and_logs_unknown(
         bytes.fromhex("cc00000000000000000000000000000000"),
         bytes.fromhex("bb0500000000000000000000000000000000"),
         bytes.fromhex("aa2e00282800000000000000000000000200"),
+        # A KeyCode_Get reply: no keycode opcode is in NO_STATE_OPCODES.
+        bytes.fromhex("bb390000c800135790ffffffff0000000000"),
     ],
-    ids=["unhandled-0xcc-flag", "unhandled-0xbb-opcode", "unhandled-0xaa-opcode"],
+    ids=[
+        "unhandled-0xcc-flag",
+        "unhandled-0xbb-opcode",
+        "unhandled-0xaa-opcode",
+        "keycode-get-reply-0x39",
+    ],
 )
 def test_parse_bogus_frame_is_none_and_logs_unknown(
     frame: bytes, caplog: pytest.LogCaptureFixture
