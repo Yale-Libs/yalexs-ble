@@ -126,7 +126,7 @@ The drain never connects to the lock. Each `GetLog` waits its turn as a command 
 
 A drain keeps the link up. Each read restarts the idle-disconnect timer and the keep-alive, and the first connection stays up until its drain ends.
 
-Calling the function that `start()` returned stops the `PushLock` and cancels a running drain. A callback being awaited then sees `asyncio.CancelledError`. The callbacks stay registered.
+Calling the function that `start()` returned stops the `PushLock` and cancels a running drain. A callback being awaited then sees `asyncio.CancelledError`. A read under way is cancelled too: its reply does not reach a callback, and the lock has already removed that record from its log. The callbacks stay registered.
 
 ## The backlog
 
@@ -220,7 +220,7 @@ A read that times out or raises a Bluetooth error or a `ResponseError` fails the
 
 The library stops reading the log for an hour (`ACTIVITY_DRAIN_FAILURE_BACKOFF`) after three failed drains in a row, and logs a warning. It also stops for an hour and logs a warning when a drain reads 128 replies (`ACTIVITY_DRAIN_MARGIN`) in a row without a `GetLogError` whose dirty bit is clear. For a drain that reads the backlog, the limit is the unread count plus 128 replies. After each such hour, the stopped drain goes on and reads up to 128 more replies.
 
-When a drain that reads the backlog finds an unread count of 1024 or more (`UNREAD_COUNT_LIMIT`), it sends `ClearLog`, logs a warning and reads the count again. The lock discards the records it clears, so no callback receives them. The drain then reads the backlog that the second count gives. If that count is still 1024 or more, the drain fails with a `ResponseError`, and the next drain reads the count again.
+When a drain that reads the backlog finds an unread count of 1024 or more (`UNREAD_COUNT_LIMIT`), it sends `ClearLog` and reads the count again. The lock discards the records it clears, so no callback receives them. When the second count is below 1024, the drain logs a warning and reads the backlog that count gives. If it is still 1024 or more, the drain fails with a `ResponseError`, and the next drain reads the count again.
 
 ## What raises
 
